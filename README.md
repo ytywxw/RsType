@@ -52,7 +52,9 @@ Kylin V10 默认用 fcitx4 并已设置 `GTK_IM_MODULE=fcitx`、`QT_IM_MODULE=fc
 ./scripts/switch-desktop.sh disable
 ```
 
-切换后：`profile` 的输入法分组只保留 `rstype`，**新输入框默认就是 RsType，直接打中文即可**；单按 **Shift** 切中/英（不是 Ctrl+Space）。Chromium / Electron / VS Code 等程序需完全退出重开。
+切换后：`profile` 的输入法分组只保留 `rstype`，**新输入框默认就是 RsType，直接打中文即可**；单按 **Shift** 切中/英（不是 Ctrl+Space）。
+
+> ⚠ **切换前已打开的图形应用必须完全退出重开**（WPS、蓝信、浏览器、终端、WorkBuddy 等）：它们在 fcitx4 运行时建立并缓存了输入法客户端连接，fcitx4 退出后这些连接会处于「经典协议 + portal 签名」的混合状态，按键会被 fcitx5 拒绝（D-Bus `InvalidArgs: 'uuubu' expecting 'uuuiu'`），表现为打不出中文、拼音直接上屏。新启动的应用（GTK3 / Qt5 / Electron 均已实测）不受影响。最省事的做法是切换后注销重登一次。
 > 注意：不要把 `keyboard-us` 放在分组第一项——fcitx5 新建输入框默认使用分组第一项，放第一项会导致每个新窗口都先变成英文键盘（表现为「不能正常打字」）。
 可选（仅以后做 emoji 功能时需要）：`sudo apt install fonts-noto-color-emoji`。
 

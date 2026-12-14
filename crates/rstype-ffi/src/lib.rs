@@ -7,8 +7,9 @@
 
 use std::ffi::{c_char, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rstype_config::Config;
 use rstype_core::lexicon::Lexicon;
@@ -61,7 +62,13 @@ fn demo_lexicon() -> Lexicon {
     b.finish()
 }
 
-fn load_lexicon(data_dir: Option<&std::path::Path>) -> Arc<Lexicon> {
+/// 进程级词库缓存：每个输入框都会创建一个引擎实例，但 42MB 词库只应从磁盘加载一次。
+fn lexicon_cache() -> &'static Mutex<HashMap<PathBuf, Arc<Lexicon>>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<Lexicon>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn load_lexicon(data_dir: Option<&Path>) -> Arc<Lexicon> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(d) = data_dir {
         candidates.push(d.join("lexicon.bin"));
@@ -69,10 +76,18 @@ fn load_lexicon(data_dir: Option<&std::path::Path>) -> Arc<Lexicon> {
     candidates.extend(paths::lexicon_candidates());
     for p in candidates {
         if p.exists() {
+            let key = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            if let Some(hit) = lexicon_cache().lock().ok().and_then(|c| c.get(&key).cloned()) {
+                return hit;
+            }
             match Lexicon::load(&p) {
                 Ok(l) => {
                     eprintln!("rstype: 已加载词库 {}", p.display());
-                    return Arc::new(l);
+                    let arc = Arc::new(l);
+                    if let Ok(mut c) = lexicon_cache().lock() {
+                        c.insert(key, arc.clone());
+                    }
+                    return arc;
                 }
                 Err(e) => eprintln!("rstype: 词库 {} 加载失败: {e}", p.display()),
             }

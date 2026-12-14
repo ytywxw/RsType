@@ -102,7 +102,9 @@ start_rstype() {
         echo "✓ fcitx5 已启动:"
         pgrep -a -x fcitx5 | sed 's/^/    /'
         echo "  提示：现在任意输入框可直接打中文（不用按 Ctrl+Space）；按 Shift 切中/英。"
-        echo "  Chromium/Electron/VS Code 等应用请完全退出后重开。"
+        echo "  ⚠ 切换前就已打开的图形应用（WPS / 蓝信 / 浏览器 / Electron 应用 / 终端等）"
+        echo "    仍持有旧 fcitx4 会话状态，可能打不出中文或直接把拼音上屏；请把它们彻底退出再重开。"
+        echo "    尤其是 WorkBuddy 本身：关闭后从桌面图标重新打开（聊天记录不会丢）。"
     else
         echo "✗ fcitx5 没有启动，请直接运行 $LAUNCHER -r -d 查看报错" >&2
         return 1
