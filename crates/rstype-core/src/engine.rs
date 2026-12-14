@@ -135,6 +135,61 @@ fn collect_path(path: &Option<Rc<PathNode>>) -> (String, Vec<usize>, Vec<String>
     (text, breaks, words)
 }
 
+/// 输入串是否完全由完整拼音音节组成；返回最少音节数。
+fn full_pinyin_syllables(s: &str) -> Option<usize> {
+    let n = s.len();
+    let mut dp: Vec<Option<usize>> = vec![None; n + 1];
+    dp[0] = Some(0);
+    for i in 0..n {
+        let Some(c) = dp[i] else { continue };
+        for syl in syllable::SYLLABLES {
+            if s[i..].starts_with(syl) {
+                let j = i + syl.len();
+                if dp[j].map_or(true, |v| c + 1 < v) {
+                    dp[j] = Some(c + 1);
+                }
+            }
+        }
+    }
+    dp[n]
+}
+
+/// 检测「拼音前缀 + 英文后缀」的中英混打切分，如 woaigithub → (woai, github)。
+/// 规则：
+/// - 整个输入本身是英文词时不切（hello 保持英文整词）；
+/// - 前缀必须是完整拼音音节；后缀不能是完整拼音；
+/// - 后缀是词库里的英文词，或前缀至少 2 个音节（允许 vscode 这类未收录的英文词）。
+fn mixed_split<'a>(norm: &'a str, lex: &Lexicon) -> Option<(&'a str, &'a str)> {
+    if lex.en_exact(norm).is_some() {
+        return None;
+    }
+    // 整个输入能完整切成拼音时不做中英切分（woxiangqubeijing 不应拆成 …ji + NG）
+    if full_pinyin_syllables(norm).is_some() {
+        return None;
+    }
+    let n = norm.len();
+    if n < 3 {
+        return None;
+    }
+    for s in (1..n).rev() {
+        if n - s < 2 {
+            continue;
+        }
+        let prefix = &norm[..s];
+        let suffix = &norm[s..];
+        let Some(pre_syl) = full_pinyin_syllables(prefix) else { continue };
+        if full_pinyin_syllables(suffix).is_some() {
+            continue;
+        }
+        let known = lex.en_exact(suffix).is_some();
+        if !known && pre_syl < 2 {
+            continue;
+        }
+        return Some((prefix, suffix));
+    }
+    None
+}
+
 pub struct Engine {
     lexicon: Arc<Lexicon>,
     options: Options,
@@ -472,9 +527,50 @@ impl Engine {
         phrase_cands.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
         self.candidates.extend(phrase_cands);
 
+        // 1.5) 中英混打：拼音前缀 + 英文后缀（woaigithub → 我爱GitHub）
+        let mut mixed = false;
+        if let Some((prefix, suffix)) = mixed_split(&norm, &self.lexicon) {
+            let pre = self.decode(prefix, &[]);
+            if let Some(first) = pre.sentences.first() {
+                let cn = first.text.clone();
+                let canon = self.lexicon.en_exact(suffix).map(|w| w.text.clone());
+                if let Some(en) = canon {
+                    let text = format!("{cn}{en}");
+                    if seen.insert(text.clone()) {
+                        self.candidates.push(Candidate {
+                            text,
+                            kind: CandidateKind::Word,
+                            comment: None,
+                            score: 8.0,
+                        });
+                        mixed = true;
+                    }
+                }
+                let raw = format!("{cn}{suffix}");
+                if seen.insert(raw.clone()) {
+                    self.candidates.push(Candidate {
+                        text: raw,
+                        kind: CandidateKind::Word,
+                        comment: None,
+                        score: 7.9,
+                    });
+                    mixed = true;
+                }
+                if mixed {
+                    let mut b = pre.best_breaks.clone();
+                    if b.last() != Some(&norm.len()) {
+                        b.push(norm.len());
+                    }
+                    self.breaks = b;
+                }
+            }
+        }
+
         // 2) 整句解码（词网格 + 束搜索），同时得到首词候选
         let decoded = self.decode(&norm, &boundaries);
-        self.breaks = decoded.best_breaks;
+        if !mixed {
+            self.breaks = decoded.best_breaks;
+        }
         let best_cn_score = decoded.sentences.first().map(|s| s.score).unwrap_or(f64::NEG_INFINITY);
 
         // 2.5) 英文整词精确匹配（中英混打：github → GitHub、hello → hello）
@@ -486,12 +582,16 @@ impl Engine {
             score: EN_SCORE + (w.weight as f64 + 1.0).ln() * 0.01,
         });
         let promote_en = en_exact.is_some() && best_cn_score < EN_PROMOTE_CN_BELOW;
+        if promote_en && !mixed {
+            // 英文整词置顶时，预编辑按整串英文显示（不再按拼音强行切分）
+            self.breaks = vec![norm.len()];
+        }
         if promote_en {
             if let Some(w) = &en_exact {
                 self.candidates.push(w.clone());
             }
             // 中文整句明显不成立（hello→和玲珑 之类），不展示这些噪声整句
-        } else {
+        } else if !mixed {
             for s in decoded.sentences {
                 if !seen.insert(s.text.clone()) {
                     continue;
@@ -1084,5 +1184,32 @@ mod tests {
         }
         assert_eq!(e.move_cursor(1), Action::Update);
         assert_eq!(e.cursor(), 1);
+    }
+
+    #[test]
+    fn mixed_pinyin_english() {
+        let mut b = crate::lexicon::Builder::new();
+        b.insert("我", &s("wo"), 500_000);
+        b.insert("爱", &s("ai"), 400_000);
+        b.insert("我爱", &s("wo ai"), 600_000);
+        b.insert_en("GitHub", 1000);
+        let lex = std::sync::Arc::new(b.finish());
+        let mut e = Engine::new(lex, Options::default());
+        type_str(&mut e, "woaigithub");
+        let texts: Vec<String> = e.candidates().iter().take(3).map(|c| c.text.clone()).collect();
+        assert_eq!(texts[0], "我爱GitHub", "{texts:?}");
+        assert!(texts.contains(&"我爱github".to_string()), "{texts:?}");
+    }
+
+    #[test]
+    fn full_pinyin_is_not_split_as_mixed() {
+        let mut b = crate::lexicon::Builder::new();
+        b.insert_en("NG", 1000);
+        let lex = b.finish();
+        assert!(mixed_split("woxiangqubeijing", &lex).is_none());
+        assert!(mixed_split("women", &lex).is_none());
+        assert!(mixed_split("woaigithub", &lex).is_some());
+        assert_eq!(full_pinyin_syllables("woxiangqubeijing"), Some(5));
+        assert!(full_pinyin_syllables("github").is_none());
     }
 }

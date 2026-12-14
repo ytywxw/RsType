@@ -32,10 +32,10 @@ const DEFAULT_EN_WEIGHT: u32 = 1000;
 /// 字表（8105）里的字频来自 25 亿字语料，量级与词库（base/ext）的词频不一致（约大一个数量级）。
 /// 不缩放会让「中+个」这类二字拆分在打分时压过真正的词（如 zhongg 时「中国」输给「中个」）。
 const CHAR_TABLE_SCALE: f64 = 0.1;
-/// 二元语法：句末 EOS 的基础概率（约每 17 个词出现一次句末）。
-const EOS_PU: f64 = 0.06;
 /// 二元语法加成上限（避免语料稀疏造成的极端值）。
 const BIGRAM_CAP: f64 = 3.0;
+/// 保留的二元语法条数上限（按加成从高到低截断）。
+const BIGRAM_MAX_KEEP: usize = 600_000;
 /// 词库 unigram 的分母（与 rstype-core 的 LN_TOTAL = ln(1e8) 保持一致）。
 const UNIGRAM_TOTAL: f64 = 1.0e8;
 
@@ -52,6 +52,7 @@ struct Stats {
     bigram_tokens: usize,
     bigram_pairs: usize,
     bigram_kept: usize,
+    bigram_eos: usize,
 }
 
 fn main() -> ExitCode {
@@ -149,10 +150,11 @@ fn build(
         let bigrams = train_bigrams(corpus_path, &weights, min_bigram, &mut stats)?;
         builder.set_bigrams(bigrams);
         println!(
-            "  语料 {}：汉字 {}，词 {}，词对 {}（保留 {}），耗时 {:.1}s",
+            "  语料 {}：汉字 {}，词 {}，句末 {}，词对 {}（保留 {}），耗时 {:.1}s",
             corpus_path.display(),
             stats.corpus_chars,
             stats.bigram_tokens,
+            stats.bigram_eos,
             stats.bigram_pairs,
             stats.bigram_kept,
             t_c.elapsed().as_secs_f64()
@@ -389,13 +391,16 @@ fn train_bigrams(
 
     let mut run: Vec<char> = Vec::new();
     let mut words: Vec<String> = Vec::new();
+    let mut eos_events: u64 = 0;
     let flush = |run: &mut Vec<char>,
                  words: &mut Vec<String>,
                  counts: &mut Vec<u32>,
                  pair_counts: &mut HashMap<u64, u32>,
                  ids: &mut HashMap<String, u32>,
                  id_text: &mut Vec<String>,
-                 tokens: &mut u64| {
+                 tokens: &mut u64,
+                 eos_events: &mut u64,
+                 eos: bool| {
         if run.is_empty() {
             return;
         }
@@ -415,8 +420,9 @@ fn train_bigrams(
             }
             prev_id = id;
         }
-        // 句末词对（词, EOS）
-        if prev_id != 0 {
+        // 只有句末标点/换行才算句末（逗号、顿号等停顿不记 EOS，避免「公园，把…」污染句末统计）
+        if eos && prev_id != 0 {
+            *eos_events += 1;
             *pair_counts.entry(((prev_id as u64) << 32) | 0u64).or_insert(0) += 1;
         }
     };
@@ -426,12 +432,22 @@ fn train_bigrams(
             run.push(ch);
             stats.corpus_chars += 1;
         } else {
-            flush(&mut run, &mut words, &mut counts, &mut pair_counts, &mut ids, &mut id_text, &mut tokens);
+            let eos = matches!(ch, '。' | '！' | '？' | '!' | '?' | '…' | '\n');
+            flush(
+                &mut run, &mut words, &mut counts, &mut pair_counts, &mut ids, &mut id_text,
+                &mut tokens, &mut eos_events, eos,
+            );
         }
     }
-    flush(&mut run, &mut words, &mut counts, &mut pair_counts, &mut ids, &mut id_text, &mut tokens);
+    flush(
+        &mut run, &mut words, &mut counts, &mut pair_counts, &mut ids, &mut id_text,
+        &mut tokens, &mut eos_events, true,
+    );
     stats.bigram_tokens = tokens as usize;
     stats.bigram_pairs = pair_counts.len();
+    // 句末概率由语料统计得到（句末事件数 / 总词数）
+    let p_eos = (eos_events as f64 / tokens.max(1) as f64).clamp(0.005, 0.5);
+    stats.bigram_eos = eos_events as usize;
 
     let mut out: Vec<(u64, f32)> = Vec::with_capacity(pair_counts.len());
     for (&key, &c) in pair_counts.iter() {
@@ -447,7 +463,7 @@ fn train_bigrams(
         // 加 1 平滑的条件概率 P(b|a) = c / (C(a) + 1)
         let p_bi = c as f64 / (ca + 1.0);
         let pu = if b == 0 {
-            EOS_PU
+            p_eos
         } else {
             let w = weights.get(&id_text[b]).copied().unwrap_or(100) as f64;
             (w + 1.0) / UNIGRAM_TOTAL
@@ -469,8 +485,8 @@ fn train_bigrams(
         ));
     }
     out.sort_unstable_by(|x, y| y.1.partial_cmp(&x.1).unwrap_or(std::cmp::Ordering::Equal));
-    // 上限 40 万条，按加成从高到低截断
-    out.truncate(400_000);
+    // 按加成从高到低截断
+    out.truncate(BIGRAM_MAX_KEEP);
     out.sort_unstable_by_key(|x| x.0);
     stats.bigram_kept = out.len();
     Ok(out)

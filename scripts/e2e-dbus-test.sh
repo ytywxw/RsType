@@ -89,6 +89,7 @@ run_case "长句"            "xiangquzijieshangban " --expect "想去字节上�
 run_case "简拼"            "bjdx "               --expect "北京大学"
 run_case "半成品"          "zhongg "             --expect "中国"
 run_case "中英混打"        "github "             --expect "GitHub"
+run_case "中英混打前缀"    "woaigithub "         --expect "我爱GitHub"
 run_case "隔音符"          "xi'an "              --expect "西安"
 run_case "数字选词"        "shurufa2 "           --expect "输入"
 run_case "中文标点"        "nihao ,"             --expect "你好" "，"
