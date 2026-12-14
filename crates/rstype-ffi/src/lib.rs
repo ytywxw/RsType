@@ -27,6 +27,7 @@ pub struct RsEngine {
     /// 单按 Shift 切中/英模式：0 左右 1 仅左 2 仅右 3 关闭（与 rstype.conf 的 ShiftToggle 对应）。
     shift_toggle: u32,
     user_path: PathBuf,
+    data_dir: Option<PathBuf>,
     lexicon: Arc<Lexicon>,
     preedit_cache: CString,
     commit_cache: CString,
@@ -74,10 +75,27 @@ fn demo_lexicon() -> Lexicon {
     b.finish()
 }
 
-/// 进程级词库缓存：每个输入框都会创建一个引擎实例，但 42MB 词库只应从磁盘加载一次。
-fn lexicon_cache() -> &'static Mutex<HashMap<PathBuf, Arc<Lexicon>>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<Lexicon>>>> = OnceLock::new();
+/// 进程级词库缓存：(词库路径 → (mtime+大小, 词库))。
+/// 每个输入框都会创建一个引擎实例，但 50MB 词库只应从磁盘加载一次；
+/// 同时记录文件 mtime/大小，lexicon.bin 被替换后重载配置即可热更新，无需重启 fcitx5。
+fn lexicon_cache() -> &'static Mutex<HashMap<PathBuf, ((u64, u64), Arc<Lexicon>)>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, ((u64, u64), Arc<Lexicon>)>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn file_stamp(path: &Path) -> (u64, u64) {
+    match std::fs::metadata(path) {
+        Ok(m) => {
+            let mtime = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+            (mtime, m.len())
+        }
+        Err(_) => (0, 0),
+    }
 }
 
 fn load_lexicon(data_dir: Option<&Path>) -> Arc<Lexicon> {
@@ -89,7 +107,12 @@ fn load_lexicon(data_dir: Option<&Path>) -> Arc<Lexicon> {
     for p in candidates {
         if p.exists() {
             let key = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
-            if let Some(hit) = lexicon_cache().lock().ok().and_then(|c| c.get(&key).cloned()) {
+            let stamp = file_stamp(&p);
+            if let Some(hit) = lexicon_cache()
+                .lock()
+                .ok()
+                .and_then(|c| c.get(&key).filter(|(s, _)| *s == stamp).map(|(_, l)| l.clone()))
+            {
                 return hit;
             }
             match Lexicon::load(&p) {
@@ -97,7 +120,7 @@ fn load_lexicon(data_dir: Option<&Path>) -> Arc<Lexicon> {
                     eprintln!("rstype: 已加载词库 {}", p.display());
                     let arc = Arc::new(l);
                     if let Ok(mut c) = lexicon_cache().lock() {
-                        c.insert(key, arc.clone());
+                        c.insert(key, (stamp, arc.clone()));
                     }
                     return arc;
                 }
@@ -145,6 +168,10 @@ impl RsEngine {
         self.engine.set_phrases(phrases);
         let user = UserModel::load(&self.user_path);
         *self.engine.user_mut() = user;
+        // 词库文件若已更新（mtime/大小变化），这里会重新加载并热替换
+        let lexicon = load_lexicon(self.data_dir.as_deref());
+        self.lexicon = lexicon.clone();
+        self.engine.set_lexicon(lexicon);
     }
 }
 
@@ -193,6 +220,7 @@ pub unsafe extern "C" fn rstype_engine_new(
             config_path: cfg_path,
             shift_toggle,
             user_path,
+            data_dir,
             lexicon,
             preedit_cache: CString::new("").unwrap(),
             commit_cache: CString::new("").unwrap(),

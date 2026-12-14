@@ -32,12 +32,18 @@ const DEFAULT_EN_WEIGHT: u32 = 1000;
 /// 字表（8105）里的字频来自 25 亿字语料，量级与词库（base/ext）的词频不一致（约大一个数量级）。
 /// 不缩放会让「中+个」这类二字拆分在打分时压过真正的词（如 zhongg 时「中国」输给「中个」）。
 const CHAR_TABLE_SCALE: f64 = 0.1;
-/// 二元语法加成上限（避免语料稀疏造成的极端值）。
-const BIGRAM_CAP: f64 = 3.0;
+/// 二元语法加成上限（避免语料稀疏造成的极端值；口语短句需要足够大的加成压过错误分词）。
+const BIGRAM_CAP: f64 = 4.0;
 /// 保留的二元语法条数上限（按加成从高到低截断）。
-const BIGRAM_MAX_KEEP: usize = 600_000;
+const BIGRAM_MAX_KEEP: usize = 1_200_000;
+/// 二元语法置信度阻尼：出现 c 次的词对，加成乘以 c/(c+K)，抑制只出现一两次的偶然搭配。
+const BIGRAM_CONF_K: f64 = 3.0;
 /// 词库 unigram 的分母（与 rstype-core 的 LN_TOTAL = ln(1e8) 保持一致）。
 const UNIGRAM_TOTAL: f64 = 1.0e8;
+/// 词典先验在语料校准后的占比：语料没覆盖到的词仍保留一部分词典权重，避免专业词/冷僻字直接归零。
+const DEFAULT_PRIOR_WEIGHT: f64 = 0.08;
+/// 词典里没有的词（极少数语料单字）的默认先验权重。
+const UNKNOWN_DICT_WEIGHT: u64 = 100;
 
 #[derive(Default, Debug)]
 struct Stats {
@@ -86,6 +92,7 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     let mut with_tencent = true;
     let mut corpus: Option<PathBuf> = None;
     let mut min_bigram: u32 = 2;
+    let mut prior: f64 = DEFAULT_PRIOR_WEIGHT;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -105,6 +112,14 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
                 min_bigram = args.get(i + 1).and_then(|x| x.parse().ok()).unwrap_or(2);
                 i += 2;
             }
+            "--prior" => {
+                prior = args
+                    .get(i + 1)
+                    .and_then(|x| x.parse::<f64>().ok())
+                    .map(|v| v.clamp(0.0, 0.9))
+                    .unwrap_or(DEFAULT_PRIOR_WEIGHT);
+                i += 2;
+            }
             "--no-en" => {
                 with_en = false;
                 i += 1;
@@ -118,7 +133,7 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     }
     let rime_dir = rime_dir.ok_or("缺少 --rime-dir")?;
     let out = out.ok_or("缺少 --out")?;
-    build(&rime_dir, &out, with_en, with_tencent, corpus.as_deref(), min_bigram)
+    build(&rime_dir, &out, with_en, with_tencent, corpus.as_deref(), min_bigram, prior)
 }
 
 fn build(
@@ -128,11 +143,11 @@ fn build(
     with_tencent: bool,
     corpus: Option<&Path>,
     min_bigram: u32,
+    prior: f64,
 ) -> Result<(), String> {
     let t0 = Instant::now();
     let mut builder = Builder::new();
     let mut stats = Stats::default();
-    let mut weights: HashMap<String, u32> = HashMap::new();
 
     for rel in DEFAULT_CN_DICTS {
         if *rel == "cn_dicts/tencent.dict.yaml" && !with_tencent {
@@ -143,20 +158,39 @@ fn build(
             eprintln!("跳过（不存在）: {}", path.display());
             continue;
         }
-        load_cn_dict(&path, &mut builder, &mut stats, &mut weights)?;
+        load_cn_dict(&path, &mut builder, &mut stats)?;
     }
+    // 每个文本按读音合并后的原始词典权重之和（先验与第一遍分词用）
+    let dict_totals = builder.text_weight_totals();
     if let Some(corpus_path) = corpus {
         let t_c = Instant::now();
-        let bigrams = train_bigrams(corpus_path, &weights, min_bigram, &mut stats)?;
+        let text = fs::read_to_string(corpus_path)
+            .map_err(|e| format!("读取语料 {} 失败: {e}", corpus_path.display()))?;
+        // 第一遍：按词典权重（归一化为概率）分词，统计词频，用来校准 unigram
+        //（词典权重普遍饱和，不能直接当频率用）。
+        let dict_total: f64 = dict_totals.values().map(|&w| w as f64).sum::<f64>().max(1.0);
+        let pass1 = run_corpus_pass(&text, &dict_totals, dict_total, false);
+        let w1 = calibrate(&pass1, &dict_totals, prior);
+        // 第二遍：用校准后的 unigram 重新分词，此时「该|上班|了」这类口语切分才稳定，
+        // 同时统计词对与句末事件。
+        let pass2 = run_corpus_pass(&text, &w1, UNIGRAM_TOTAL, true);
+        let w2 = calibrate(&pass2, &dict_totals, prior);
+        stats.corpus_chars = pass2.chars;
+        stats.bigram_tokens = pass2.tokens as usize;
+        stats.bigram_eos = pass2.eos_events as usize;
+        stats.bigram_pairs = pass2.pair_counts.len();
+        let bigrams = build_bigrams(&pass2, &w2, min_bigram, &mut stats);
+        builder.reweight_split(&w2);
         builder.set_bigrams(bigrams);
         println!(
-            "  语料 {}：汉字 {}，词 {}，句末 {}，词对 {}（保留 {}），耗时 {:.1}s",
+            "  语料 {}：汉字 {}，词 {}，句末 {}，词对 {}（保留 {}），先验占比 {}，耗时 {:.1}s",
             corpus_path.display(),
             stats.corpus_chars,
             stats.bigram_tokens,
             stats.bigram_eos,
             stats.bigram_pairs,
             stats.bigram_kept,
+            prior,
             t_c.elapsed().as_secs_f64()
         );
     }
@@ -198,12 +232,7 @@ fn read_body(path: &Path) -> io::Result<String> {
     Ok(text)
 }
 
-fn load_cn_dict(
-    path: &Path,
-    builder: &mut Builder,
-    stats: &mut Stats,
-    weights: &mut HashMap<String, u32>,
-) -> Result<(), String> {
+fn load_cn_dict(path: &Path, builder: &mut Builder, stats: &mut Stats) -> Result<(), String> {
     let text = read_body(path).map_err(|e| format!("读取 {} 失败: {e}", path.display()))?;
     stats.files_loaded += 1;
     let scale = if path.to_string_lossy().contains("8105") { CHAR_TABLE_SCALE } else { 1.0 };
@@ -256,11 +285,6 @@ fn load_cn_dict(
             continue;
         }
         builder.insert(word, &syllables, weight);
-        // 记录文本 → 最大权重，供二元语法计算 P(unigram) 使用
-        let w = weights.entry(word.to_string()).or_insert(0);
-        if weight > *w {
-            *w = weight;
-        }
         inserted += 1;
     }
     stats.cn_inserted += inserted;
@@ -318,13 +342,18 @@ fn is_han(c: char) -> bool {
     matches!(c as u32, 0x4e00..=0x9fff | 0x3400..=0x4dbf)
 }
 
-/// 用词库权重对一段纯汉字做 Viterbi 分词（最大化 sum ln(weight+1)）。
-fn segment_han(run: &[char], weights: &HashMap<String, u32>, out: &mut Vec<String>) {
+/// 用 unigram 权重对一段纯汉字做 Viterbi 分词（最大化 sum ln P(word)）。
+///
+/// `weight_total` 是权重归一化分母：P(w) = (weight+1)/total，评分 = sum(ln(weight+1) - ln(total))。
+/// 必须按概率打分（每个 token 都要减 ln(total)），否则会把「处理」拆成「处+理」——
+/// 因为不归一化时多切一个词就多一份 ln(weight) 正分。
+fn segment_han(run: &[char], weights: &HashMap<String, u64>, weight_total: f64, out: &mut Vec<String>) {
     let n = run.len();
     if n == 0 {
         return;
     }
     const MAX_LEN: usize = 8;
+    let log_total = weight_total.max(2.0).ln();
     let mut best = vec![f64::NEG_INFINITY; n + 1];
     let mut next = vec![0usize; n + 1];
     let mut buf = String::new();
@@ -344,7 +373,7 @@ fn segment_han(run: &[char], weights: &HashMap<String, u32>, out: &mut Vec<Strin
                     None => continue,
                 }
             };
-            let cand = (w + 1.0).ln() + best[j + 1];
+            let cand = (w + 1.0).ln() - log_total + best[j + 1];
             if cand > best[i] {
                 best[i] = cand;
                 next[i] = j + 1;
@@ -365,111 +394,148 @@ fn segment_han(run: &[char], weights: &HashMap<String, u32>, out: &mut Vec<Strin
     }
 }
 
-fn train_bigrams(
-    path: &Path,
-    weights: &HashMap<String, u32>,
-    min_count: u32,
-    stats: &mut Stats,
-) -> Result<Vec<(u64, f32)>, String> {
-    let text = fs::read_to_string(path).map_err(|e| format!("读取语料 {} 失败: {e}", path.display()))?;
+/// 一遍语料扫描的统计结果：词频（校准 unigram 用）与词对/句末计数（训练 bigram 用）。
+struct PassStats {
+    tokens: u64,
+    eos_events: u64,
+    chars: usize,
+    ids: HashMap<String, u32>,
+    id_text: Vec<String>,
+    id_counts: Vec<u32>,
+    pair_counts: HashMap<u64, u32>,
+}
 
-    let mut ids: HashMap<String, u32> = HashMap::new();
-    let mut id_text: Vec<String> = vec![String::new()]; // 0 = EOS
-    let mut counts: Vec<u32> = vec![0]; // 每个词的总出现次数
-    let mut pair_counts: HashMap<u64, u32> = HashMap::new();
-    let mut tokens: u64 = 0;
+impl PassStats {
+    fn new() -> Self {
+        Self {
+            tokens: 0,
+            eos_events: 0,
+            chars: 0,
+            ids: HashMap::new(),
+            id_text: vec![String::new()], // 0 = EOS
+            id_counts: vec![0],
+            pair_counts: HashMap::new(),
+        }
+    }
 
-    let mut intern = |word: &str, ids: &mut HashMap<String, u32>, id_text: &mut Vec<String>| -> u32 {
-        if let Some(&id) = ids.get(word) {
+    fn intern(&mut self, word: &str) -> u32 {
+        if let Some(&id) = self.ids.get(word) {
             return id;
         }
-        let id = id_text.len() as u32;
-        id_text.push(word.to_string());
-        ids.insert(word.to_string(), id);
+        let id = self.id_text.len() as u32;
+        self.id_text.push(word.to_string());
+        self.ids.insert(word.to_string(), id);
+        if self.id_counts.len() <= id as usize {
+            self.id_counts.resize(id as usize + 1, 0);
+        }
         id
-    };
+    }
+}
 
+fn flush_run(
+    ps: &mut PassStats,
+    run: &mut Vec<char>,
+    words: &mut Vec<String>,
+    weights: &HashMap<String, u64>,
+    weight_total: f64,
+    want_pairs: bool,
+    eos: bool,
+) {
+    if run.is_empty() {
+        return;
+    }
+    words.clear();
+    segment_han(run, weights, weight_total, words);
+    run.clear();
+    let mut prev_id: u32 = 0;
+    for w in words.iter() {
+        let id = ps.intern(w);
+        ps.id_counts[id as usize] += 1;
+        ps.tokens += 1;
+        if want_pairs && prev_id != 0 {
+            *ps.pair_counts.entry(((prev_id as u64) << 32) | id as u64).or_insert(0) += 1;
+        }
+        prev_id = id;
+    }
+    // 只有句末标点/换行才算句末（逗号、顿号等停顿不记 EOS，避免「公园，把…」污染句末统计）
+    if eos && prev_id != 0 {
+        ps.eos_events += 1;
+        if want_pairs {
+            *ps.pair_counts.entry((prev_id as u64) << 32).or_insert(0) += 1;
+        }
+    }
+}
+
+fn run_corpus_pass(text: &str, weights: &HashMap<String, u64>, weight_total: f64, want_pairs: bool) -> PassStats {
+    let mut ps = PassStats::new();
     let mut run: Vec<char> = Vec::new();
     let mut words: Vec<String> = Vec::new();
-    let mut eos_events: u64 = 0;
-    let flush = |run: &mut Vec<char>,
-                 words: &mut Vec<String>,
-                 counts: &mut Vec<u32>,
-                 pair_counts: &mut HashMap<u64, u32>,
-                 ids: &mut HashMap<String, u32>,
-                 id_text: &mut Vec<String>,
-                 tokens: &mut u64,
-                 eos_events: &mut u64,
-                 eos: bool| {
-        if run.is_empty() {
-            return;
-        }
-        words.clear();
-        segment_han(run, weights, words);
-        run.clear();
-        let mut prev_id: u32 = 0;
-        for w in words.iter() {
-            let id = intern(w, ids, id_text);
-            if counts.len() <= id as usize {
-                counts.resize(id as usize + 1, 0);
-            }
-            counts[id as usize] += 1;
-            *tokens += 1;
-            if prev_id != 0 {
-                *pair_counts.entry(((prev_id as u64) << 32) | id as u64).or_insert(0) += 1;
-            }
-            prev_id = id;
-        }
-        // 只有句末标点/换行才算句末（逗号、顿号等停顿不记 EOS，避免「公园，把…」污染句末统计）
-        if eos && prev_id != 0 {
-            *eos_events += 1;
-            *pair_counts.entry(((prev_id as u64) << 32) | 0u64).or_insert(0) += 1;
-        }
-    };
-
     for ch in text.chars() {
         if is_han(ch) {
             run.push(ch);
-            stats.corpus_chars += 1;
+            ps.chars += 1;
         } else {
             let eos = matches!(ch, '。' | '！' | '？' | '!' | '?' | '…' | '\n');
-            flush(
-                &mut run, &mut words, &mut counts, &mut pair_counts, &mut ids, &mut id_text,
-                &mut tokens, &mut eos_events, eos,
-            );
+            flush_run(&mut ps, &mut run, &mut words, weights, weight_total, want_pairs, eos);
         }
     }
-    flush(
-        &mut run, &mut words, &mut counts, &mut pair_counts, &mut ids, &mut id_text,
-        &mut tokens, &mut eos_events, true,
-    );
-    stats.bigram_tokens = tokens as usize;
-    stats.bigram_pairs = pair_counts.len();
-    // 句末概率由语料统计得到（句末事件数 / 总词数）
-    let p_eos = (eos_events as f64 / tokens.max(1) as f64).clamp(0.005, 0.5);
-    stats.bigram_eos = eos_events as usize;
+    flush_run(&mut ps, &mut run, &mut words, weights, weight_total, want_pairs, true);
+    ps
+}
 
-    let mut out: Vec<(u64, f32)> = Vec::with_capacity(pair_counts.len());
-    for (&key, &c) in pair_counts.iter() {
+/// 把词典权重与语料词频融合成校准后的 unigram 权重（引擎语义：P(w) ≈ weight / 1e8）。
+///
+/// P(w) = (1 - prior) * count / tokens + prior * dict_weight / Σdict_weight
+///
+/// 词典里 rime-ice 的权重是相对分且大量词条饱和在 50 万，直接 ln(w+1)-ln(1e8) 会把
+/// 「明天 / 清楚 / 处理」都当成一样常用；融合后常用词的相对频率来自真实语料，
+/// 没在语料里出现的词靠先验兜底，不至于被抹成 0。
+fn calibrate(ps: &PassStats, dict_totals: &HashMap<String, u64>, prior: f64) -> HashMap<String, u64> {
+    let w_total: f64 = dict_totals.values().map(|&w| w as f64).sum::<f64>().max(1.0);
+    let tokens = ps.tokens.max(1) as f64;
+    let to_weight = |p: f64| -> u64 { (p * UNIGRAM_TOTAL).round().max(1.0).min(u32::MAX as f64) as u64 };
+    let mut out: HashMap<String, u64> = HashMap::with_capacity(dict_totals.len() + ps.id_text.len());
+    for (w, &dw) in dict_totals {
+        out.insert(w.clone(), to_weight(prior * dw as f64 / w_total));
+    }
+    for id in 1..ps.id_text.len() {
+        let c = ps.id_counts.get(id).copied().unwrap_or(0) as f64;
+        let w = &ps.id_text[id];
+        let dw = dict_totals.get(w).copied().unwrap_or(UNKNOWN_DICT_WEIGHT) as f64;
+        let p = (1.0 - prior) * c / tokens + prior * dw / w_total;
+        out.insert(w.clone(), to_weight(p));
+    }
+    out
+}
+
+fn build_bigrams(ps: &PassStats, final_weights: &HashMap<String, u64>, min_count: u32, stats: &mut Stats) -> Vec<(u64, f32)> {
+    // 句末概率由语料统计得到（句末事件数 / 总词数）
+    let p_eos = (ps.eos_events as f64 / ps.tokens.max(1) as f64).clamp(0.005, 0.5);
+    let p_uni = |w: &str| -> f64 {
+        let wt = final_weights.get(w).copied().unwrap_or(1) as f64;
+        (wt + 1.0) / UNIGRAM_TOTAL
+    };
+    let mut out: Vec<(u64, f32)> = Vec::with_capacity(ps.pair_counts.len());
+    for (&key, &c) in ps.pair_counts.iter() {
         if c < min_count {
             continue;
         }
         let a = (key >> 32) as usize;
         let b = (key & 0xffff_ffff) as usize;
-        let ca = counts.get(a).copied().unwrap_or(0) as f64;
+        let ca = ps.id_counts.get(a).copied().unwrap_or(0) as f64;
         if ca <= 0.0 {
             continue;
         }
         // 加 1 平滑的条件概率 P(b|a) = c / (C(a) + 1)
         let p_bi = c as f64 / (ca + 1.0);
-        let pu = if b == 0 {
-            p_eos
-        } else {
-            let w = weights.get(&id_text[b]).copied().unwrap_or(100) as f64;
-            (w + 1.0) / UNIGRAM_TOTAL
-        };
-        let r = p_bi / pu;
-        let mut bonus = (1.0 + r).ln();
+        let pu = if b == 0 { p_eos } else { p_uni(&ps.id_text[b]) };
+        if pu <= 0.0 {
+            continue;
+        }
+        let ratio = p_bi / pu;
+        // 置信度阻尼：只出现一两次的词对可能只是偶然相邻，不让它拿到满额加成。
+        let conf = c as f64 / (c as f64 + BIGRAM_CONF_K);
+        let mut bonus = (1.0 + ratio).ln() * conf;
         if !bonus.is_finite() || bonus < 0.0 {
             bonus = 0.0;
         }
@@ -479,17 +545,15 @@ fn train_bigrams(
         if bonus <= 1e-4 {
             continue;
         }
-        out.push((
-            rstype_core::lexicon::bigram_hash(&id_text[a], &id_text[b]),
-            bonus as f32,
-        ));
+        let next = if b == 0 { "" } else { ps.id_text[b].as_str() };
+        out.push((rstype_core::lexicon::bigram_hash(&ps.id_text[a], next), bonus as f32));
     }
     out.sort_unstable_by(|x, y| y.1.partial_cmp(&x.1).unwrap_or(std::cmp::Ordering::Equal));
     // 按加成从高到低截断
     out.truncate(BIGRAM_MAX_KEEP);
     out.sort_unstable_by_key(|x| x.0);
     stats.bigram_kept = out.len();
-    Ok(out)
+    out
 }
 
 fn cmd_check(args: &[String]) -> Result<(), String> {
@@ -517,7 +581,15 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
     let _ = checks;
     let en = lex.en_exact("github");
     println!("  github -> {:?}", en.map(|w| (&w.text, w.weight)));
-    for (a, b) in [("公园", "吧"), ("公园", "把"), ("该", "上班"), ("盖", "上"), ("盖", "办"), ("是", "用"), ("使用", "什么")] {
+    for (a, b) in [
+        ("公园", "吧"),
+        ("公园", "把"),
+        ("该", "上班了"),
+        ("明天", "盖上"),
+        ("处理", "一下"),
+        ("清楚", "了"),
+        ("了", ""),
+    ] {
         println!("  bigram({a},{b}) = {:.3}", lex.bigram_bonus(a, b));
     }
     // 音节表完整性
@@ -529,4 +601,46 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
     }
     assert!(missing.is_empty());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn segment_keeps_word_with_normalized_scores() {
+        let mut w: HashMap<String, u64> = HashMap::new();
+        w.insert("处".to_string(), 500_000);
+        w.insert("理".to_string(), 500_000);
+        w.insert("处理".to_string(), 501_532);
+        let total: f64 = w.values().map(|&x| x as f64).sum();
+        let run: Vec<char> = "处理".chars().collect();
+        let mut out = Vec::new();
+        segment_han(&run, &w, total, &mut out);
+        assert_eq!(out, vec!["处理".to_string()]);
+        let run2: Vec<char> = "处".chars().collect();
+        out.clear();
+        segment_han(&run2, &w, total, &mut out);
+        assert_eq!(out, vec!["处".to_string()]);
+    }
+
+    #[test]
+    fn calibrate_blends_corpus_and_prior() {
+        let mut dict_totals: HashMap<String, u64> = HashMap::new();
+        dict_totals.insert("明天".to_string(), 500_000);
+        dict_totals.insert("清楚".to_string(), 500_252);
+        let mut ps = PassStats::new();
+        // 语料里「明天」出现 90 次、「清楚」出现 10 次
+        let id_a = ps.intern("明天");
+        let id_b = ps.intern("清楚");
+        ps.id_counts[id_a as usize] = 90;
+        ps.id_counts[id_b as usize] = 10;
+        ps.tokens = 100;
+        let w = calibrate(&ps, &dict_totals, 0.08);
+        let wa = w["明天"];
+        let wb = w["清楚"];
+        assert!(wa > wb * 5, "wa={wa} wb={wb}");
+        // 语料未出现的词典词仍保留先验，不会归零
+        assert!(w["清楚"] >= 1);
+    }
 }

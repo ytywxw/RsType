@@ -131,6 +131,12 @@ fn cmd_demo(lexicon_arg: &Option<PathBuf>, config_arg: &Option<PathBuf>) -> Resu
         ("github", "GitHub（中英混打）"),
         ("xi'an", "西安（隔音符）"),
         ("weixin", "微信"),
+        ("qingchuli", "请处理"),
+        ("qingchuliyixia", "请处理一下"),
+        ("mingtiangaishangbanle", "明天该上班了"),
+        ("gaishangbanle", "该上班了"),
+        ("nizaiganma", "你在干嘛"),
+        ("jintiantianqizhenhaowomenyiqiqugongyuanba", "今天天气真好我们一起去公园吧"),
     ];
     let mut failed = 0;
     for (input, expect) in cases {

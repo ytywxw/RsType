@@ -70,8 +70,62 @@ fi
 if [ -d "$DEST/novels" ] && ls "$DEST"/novels/*.txt >/dev/null 2>&1; then
     cat "$DEST"/novels/*.txt > "$DEST/corpus_novels.txt"
 fi
+
+# 口语对话语料：LCCC（清华大学 COAI 实验室，微博多轮对话，CC-BY / 研究用途）。
+# 只取 base_train 压缩流的前 ~64MB（约 4200 万字的口语对话），解压时允许尾部截断。
+LCCC_DIR="$DEST/lccc"
+LCCC_GZ="$LCCC_DIR/base_part.gz"
+LCCC_TXT="$DEST/corpus_lccc.txt"
+mkdir -p "$LCCC_DIR"
+if [ ! -s "$LCCC_TXT" ] || [ "$(stat -c%s "$LCCC_TXT" 2>/dev/null || echo 0)" -lt 5000000 ]; then
+    if [ ! -s "$LCCC_GZ" ] || [ "$(stat -c%s "$LCCC_GZ" 2>/dev/null || echo 0)" -lt 60000000 ]; then
+        echo "下载 LCCC 口语对话语料（前 64MB，约 4200 万字）..."
+        curl -sL --noproxy '*' -m 280 -r 0-67108863 -o "$LCCC_GZ" \
+            "https://hf-mirror.com/datasets/silver/lccc/resolve/main/lccc_base_train.jsonl.gz" || true
+    fi
+    if [ -s "$LCCC_GZ" ]; then
+        /usr/bin/python3 - "$LCCC_GZ" "$LCCC_TXT" <<'PY'
+import sys, zlib, json
+src, out = sys.argv[1], sys.argv[2]
+d = zlib.decompressobj(16 + zlib.MAX_WBITS)
+raw = bytearray()
+with open(src, "rb") as f:
+    while True:
+        chunk = f.read(1 << 20)
+        if not chunk:
+            break
+        try:
+            raw += d.decompress(chunk)
+        except zlib.error:
+            break  # 截断的 gzip 流：保留已解压部分
+text = raw.decode("utf-8", "ignore")
+lines = text.splitlines()
+if lines and not text.endswith("\n"):
+    lines = lines[:-1]
+kept = chars = 0
+with open(out, "w", encoding="utf-8") as w:
+    for line in lines:
+        try:
+            turns = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(turns, list):
+            continue
+        for t in turns:
+            if not isinstance(t, str):
+                continue
+            s = t.replace(" ", "").strip()
+            if s:
+                w.write(s + "\n")
+                kept += 1
+                chars += len(s)
+print(f"LCCC 口语语料: {kept} 句，{chars} 字符")
+PY
+    fi
+fi
+
 : > "$DEST/corpus_all.txt"
-for f in "$DEST/corpus_wiki.txt" "$DEST/corpus_novels.txt" "$DEST/corpus_sft.txt"; do
+for f in "$DEST/corpus_wiki.txt" "$DEST/corpus_novels.txt" "$DEST/corpus_sft.txt" "$DEST/corpus_lccc.txt"; do
     [ -s "$f" ] && cat "$f" >> "$DEST/corpus_all.txt"
 done
 echo "语料就绪: $DEST/corpus_all.txt ($(du -h "$DEST/corpus_all.txt" | cut -f1))"

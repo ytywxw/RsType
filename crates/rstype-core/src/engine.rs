@@ -19,6 +19,9 @@ const EXACT_WORD_BONUS: f64 = 0.6;
 const PREFIX_PENALTY: f64 = 2.0;
 /// 整句候选与首选分差超过该值就不再展示（避免「我们嗯」这类垃圾整句占满前排）。
 const SENTENCE_GAP: f64 = 3.0;
+/// 首词/单字候选若只覆盖输入的一部分（end < n），每少覆盖一个音节扣一点分：
+/// 让「输入」优先于「书」（shurufa），而不是让高频单字把多音节词挤到第二页。
+const PARTIAL_UNCOVERED_PENALTY: f64 = 3.0;
 /// 英文整词精确匹配的分数；当中文最佳整句低于此阈值时，英文整词排到第一。
 const EN_SCORE: f64 = 5.0;
 const EN_PROMOTE_CN_BELOW: f64 = -8.0;
@@ -228,6 +231,14 @@ impl Engine {
     pub fn with_phrases(mut self, phrases: Phrases) -> Self {
         self.phrases = phrases;
         self
+    }
+
+    /// 热替换词库（设置窗口/重载配置时重新读取 lexicon.bin 用）。
+    pub fn set_lexicon(&mut self, lexicon: Arc<Lexicon>) {
+        self.lexicon = lexicon;
+        if !self.input.is_empty() {
+            self.recompute();
+        }
     }
 
     pub fn user(&self) -> &UserModel {
@@ -667,6 +678,7 @@ impl Engine {
         let mut cache: Vec<Option<Vec<WordMatch>>> = vec![None; n + 1];
         let mut first_words: HashMap<String, FirstWord> = HashMap::new();
         let mut first_chars: HashMap<String, FirstWord> = HashMap::new();
+        let total_syllables = full_pinyin_syllables(norm).unwrap_or(0);
         let prof = std::env::var_os("RSTYPE_PROFILE").is_some();
         let mut t_explore = std::time::Duration::ZERO;
         let mut t_emit = std::time::Duration::ZERO;
@@ -689,6 +701,8 @@ impl Engine {
                     eprintln!("  pos {pos:2}: states={nstates_total:4} matches={:3} bucket_after={:5} explore={:?}", matches.len(), buckets[pos].len(), t0.elapsed());
                 }
                 if pos == 0 {
+                    let max_breaks = matches.iter().map(|m| m.breaks.len()).max().unwrap_or(1).max(1);
+                    let total = if total_syllables == 0 { max_breaks } else { total_syllables };
                     for m in &matches {
                         let is_char = m.text.chars().count() <= 1;
                         // 单字候选必须覆盖完整音节（或整个输入）；否则简拼 bjdx 会匹配出一堆「把/被/不」。
@@ -696,7 +710,9 @@ impl Engine {
                             continue;
                         }
                         let target = if is_char { &mut first_chars } else { &mut first_words };
-                        let score = m.score + if m.end == n { EXACT_WORD_BONUS } else { 0.0 };
+                        let uncovered = total.saturating_sub(m.breaks.len()) as f64;
+                        let score = m.score
+                            + if m.end == n { EXACT_WORD_BONUS } else { -PARTIAL_UNCOVERED_PENALTY * uncovered };
                         match target.get(m.text.as_ref()) {
                             Some(old) if old.score >= score => {}
                             _ => {
@@ -746,8 +762,15 @@ impl Engine {
         let mut best_breaks = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         let mut best_score = f64::NEG_INFINITY;
+        let show_paths = std::env::var_os("RSTYPE_DEBUG_PATHS").is_some();
+        if show_paths {
+            eprintln!("decode {norm:?} n={n} finals={}", finals.len());
+        }
         for st in finals {
             let (text, breaks, words) = collect_path(&st.path);
+            if show_paths {
+                eprintln!("  path {:.2} {}", st.score, words.join("|"));
+            }
             if seen.insert(text.clone()) {
                 if sentences.is_empty() {
                     best_score = st.score;
@@ -1184,6 +1207,22 @@ mod tests {
         }
         assert_eq!(e.move_cursor(1), Action::Update);
         assert_eq!(e.cursor(), 1);
+    }
+
+    #[test]
+    fn partial_word_preferred_over_shorter_char() {
+        let lex = Lexicon::build(vec![
+            ("输入法".to_string(), s("shu ru fa"), 100_000),
+            ("输入".to_string(), s("shu ru"), 50_000),
+            ("书".to_string(), s("shu"), 500_000),
+            ("树".to_string(), s("shu"), 400_000),
+        ]);
+        let mut e = Engine::new(Arc::new(lex), Options::default());
+        type_str(&mut e, "shurufa");
+        let texts: Vec<String> = e.candidates().iter().map(|c| c.text.clone()).collect();
+        let pos_in = texts.iter().position(|x| x == "输入").unwrap();
+        let pos_shu = texts.iter().position(|x| x == "书").unwrap();
+        assert!(pos_in < pos_shu, "{texts:?}");
     }
 
     #[test]

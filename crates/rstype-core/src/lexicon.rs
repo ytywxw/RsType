@@ -405,6 +405,36 @@ impl Builder {
         self.bigrams = bigrams;
     }
 
+    /// 统计每个文本跨多音词条的原始权重之和（语料校准 unigram 前的先验用）。
+    pub fn text_weight_totals(&self) -> HashMap<String, u64> {
+        let mut totals: HashMap<String, u64> = HashMap::new();
+        for node in &self.nodes {
+            for entry in &node.entries {
+                *totals.entry(entry.text.clone()).or_insert(0) += entry.weight as u64;
+            }
+        }
+        totals
+    }
+
+    /// 用语料校准后的文本总权重批量更新词条权重（unigram 校准用）：
+    /// 同一文本可能有多个读音（如「了」le / liao），按各词条原词典权重占比拆分，
+    /// 避免把常用读音的语料词频原样贴到冷僻读音上。表中没有的文本保持原权重。
+    pub fn reweight_split(&mut self, text_weights: &HashMap<String, u64>) {
+        let totals = self.text_weight_totals();
+        for node in &mut self.nodes {
+            for entry in &mut node.entries {
+                let Some(&total) = totals.get(&entry.text) else { continue };
+                let Some(&tw) = text_weights.get(&entry.text) else { continue };
+                if total == 0 || tw == 0 {
+                    continue;
+                }
+                let share = (entry.weight as f64) / (total as f64);
+                let w = ((tw as f64) * share).round().max(1.0).min(u32::MAX as f64) as u32;
+                entry.weight = w;
+            }
+        }
+    }
+
     /// 插入一个英文词（同一小写 key 保留权重最高、字母顺序最靠前的写法）。
     pub fn insert_en(&mut self, text: &str, weight: u32) {
         let key = text.to_ascii_lowercase();
@@ -575,6 +605,25 @@ mod tests {
         let ni = lex2.child_exact(0, id_of("ni").unwrap()).unwrap();
         let kids = lex2.children_with_prefix(ni, "h");
         assert!(kids.iter().any(|(syl, _)| syllable::name_of(*syl) == "hao"));
+    }
+
+    #[test]
+    fn reweight_split_distributes_polyphone() {
+        let mut b = Builder::new();
+        b.insert("了", &s("le"), 1000);
+        b.insert("了", &s("liao"), 10);
+        b.insert("你好", &s("ni hao"), 500);
+        let totals = b.text_weight_totals();
+        assert_eq!(totals.get("了"), Some(&1010));
+        let mut new_weights = HashMap::new();
+        new_weights.insert("了".to_string(), 101u64);
+        new_weights.insert("你好".to_string(), 800u64);
+        b.reweight_split(&new_weights);
+        let lex = b.finish();
+        // 常用读音 le 拿走绝大部分权重，冷僻读音 liao 只按原词典占比保留
+        assert_eq!(lex.lookup_exact(&s("le")), vec![("了", 100)]);
+        assert_eq!(lex.lookup_exact(&s("liao")), vec![("了", 1)]);
+        assert_eq!(lex.lookup_exact(&s("ni hao")), vec![("你好", 800)]);
     }
 
     #[test]
