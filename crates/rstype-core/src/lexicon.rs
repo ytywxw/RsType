@@ -64,6 +64,10 @@ pub struct Lexicon {
     bigrams: Vec<(u64, f32)>,
 }
 
+/// 句首（BOS）的占位词：词对 (BOS, w) 表示 w 出现在句首的概率，
+/// 用不可能出现在词条里的控制字符做 key（避免与真实词冲突）。
+pub const BOS_SENTINEL: &str = "\u{1}";
+
 /// 词对哈希（FNV-1a 64）。`next` 为空串表示句末（EOS）。
 pub fn bigram_hash(prev: &str, next: &str) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;

@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use crate::lexicon::{Entry, Lexicon};
+use crate::lexicon::{Entry, Lexicon, BOS_SENTINEL};
 use crate::options::Options;
 use crate::syllable;
 use crate::user::{syllables_match, Phrases, UserModel};
@@ -693,7 +693,9 @@ impl Engine {
 
             let nstates_total = buckets[pos].len();
             if cache[pos].is_none() {
-                let entry_limit = if pos == 0 { 16 } else { 2 };
+                // 句中使用位置也需保留多个同音词条：只取 2 个会让「号码」在 好吗/好嘛 之后被剪掉，
+                // 即使 bigram(手机,号码) 很强也选不到（同理 咸/贵/订 等常用字常排在同音字第 3 位之后）。
+                let entry_limit = if pos == 0 { 16 } else { 5 };
                 let t0 = std::time::Instant::now();
                 let matches = self.words_starting_at(norm, boundaries, pos, entry_limit);
                 t_explore += t0.elapsed();
@@ -712,6 +714,7 @@ impl Engine {
                         let target = if is_char { &mut first_chars } else { &mut first_words };
                         let uncovered = total.saturating_sub(m.breaks.len()) as f64;
                         let score = m.score
+                            + self.lexicon.bigram_bonus(BOS_SENTINEL, &m.text)
                             + if m.end == n { EXACT_WORD_BONUS } else { -PARTIAL_UNCOVERED_PENALTY * uncovered };
                         match target.get(m.text.as_ref()) {
                             Some(old) if old.score >= score => {}
@@ -736,6 +739,9 @@ impl Engine {
                     }
                     if let Some(prev) = prev_text {
                         add += self.lexicon.bigram_bonus(prev, &m.text);
+                    } else {
+                        // 句首词：用 BOS→w 的转移概率（「请」等常作句首请求前缀的词更占优）
+                        add += self.lexicon.bigram_bonus(BOS_SENTINEL, &m.text);
                     }
                     let path = Some(Rc::new(PathNode { prev: st.path.clone(), text: m.text.clone(), end: m.end, word_breaks: m.breaks.clone() }));
                     buckets[m.end].push(BeamState { score: st.score + add, path });
@@ -1207,6 +1213,22 @@ mod tests {
         }
         assert_eq!(e.move_cursor(1), Action::Update);
         assert_eq!(e.cursor(), 1);
+    }
+
+    #[test]
+    fn intermediate_homophone_not_pruned_by_entry_limit() {
+        use crate::lexicon::{bigram_hash, Builder};
+        let mut b = Builder::new();
+        b.insert("手机", &s("shou ji"), 40_000);
+        b.insert("好吗", &s("hao ma"), 15_000);
+        b.insert("好嘛", &s("hao ma"), 12_000);
+        b.insert("号码", &s("hao ma"), 3_000);
+        b.insert("号", &s("hao"), 50_000);
+        b.insert("吗", &s("ma"), 50_000);
+        b.set_bigrams(vec![(bigram_hash("手机", "号码"), 4.0)]);
+        let mut e = Engine::new(Arc::new(b.finish()), Options::default());
+        type_str(&mut e, "shoujihaoma");
+        assert_eq!(e.candidates()[0].text, "手机号码");
     }
 
     #[test]

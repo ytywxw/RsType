@@ -124,8 +124,87 @@ PY
     fi
 fi
 
+# 补充中文多轮对话语料（DuConv / NaturalConv / KDConv，来自 TingchenFu/ChineseDialogue 镜像，
+# 各约 11MB / 25MB / 4MB 的 JSONL，内容为日常闲聊/任务型对话，用于补充口语搭配）。
+DIALOG_DIR="$DEST/dialog"
+DIALOG_TXT="$DEST/corpus_dialog.txt"
+mkdir -p "$DIALOG_DIR"
+if [ ! -s "$DIALOG_TXT" ] || [ "$(stat -c%s "$DIALOG_TXT" 2>/dev/null || echo 0)" -lt 1000000 ]; then
+    for f in duconv.jsonl naturalconv.jsonl kdconv.jsonl; do
+        if [ ! -s "$DIALOG_DIR/$f" ]; then
+            curl -sL --noproxy '*' -m 120 -o "$DIALOG_DIR/$f" \
+                "https://hf-mirror.com/datasets/TingchenFu/ChineseDialogue/resolve/main/$f" || true
+        fi
+    done
+    if [ -s "$DIALOG_DIR/naturalconv.jsonl" ]; then
+        /usr/bin/python3 - "$DIALOG_DIR" "$DIALOG_TXT" <<'PYX'
+import json, sys, os, re
+src_dir, out = sys.argv[1], sys.argv[2]
+chars = 0
+kept = 0
+with open(out, "w", encoding="utf-8") as w:
+    for name in ("duconv.jsonl", "naturalconv.jsonl", "kdconv.jsonl"):
+        path = os.path.join(src_dir, name)
+        if not os.path.exists(path):
+            continue
+        for line in open(path, encoding="utf-8", errors="ignore"):
+            try:
+                obj = json.loads(line)
+            except Exception:
+                continue
+            turns = obj if isinstance(obj, list) else []
+            for t in turns:
+                if not isinstance(t, str):
+                    continue
+                s = t.replace(" ", "").strip()
+                if s and re.search(r"[\u4e00-\u9fff]", s):
+                    w.write(s + "\n")
+                    kept += 1
+                    chars += len(s)
+print(f"对话语料: {kept} 句，{chars} 字符")
+PYX
+    fi
+fi
+
+# 豆瓣对话语料（Douban Conversation Corpus 的 JSONL 镜像）片段：
+# 取第 6–36MB 段，约 1000 万口语对话字符，补充日常聊天表达（前 6MB 留作本地评测，不参与训练）。
+DOUBAN="$DIALOG_DIR/douban_part.jsonl"
+DOUBAN_TXT="$DEST/corpus_douban.txt"
+if [ ! -s "$DOUBAN_TXT" ] || [ "$(stat -c%s "$DOUBAN_TXT" 2>/dev/null || echo 0)" -lt 1000000 ]; then
+    if [ ! -s "$DOUBAN" ] || [ "$(stat -c%s "$DOUBAN" 2>/dev/null || echo 0)" -lt 20000000 ]; then
+        echo "下载豆瓣对话语料片段（第 6–36MB）..."
+        curl -sL --noproxy '*' -m 180 -r 6291456-37748735 -o "$DOUBAN" \
+            "https://hf-mirror.com/datasets/TingchenFu/ChineseDialogue/resolve/main/douban.jsonl" || true
+    fi
+    if [ -s "$DOUBAN" ]; then
+        /usr/bin/python3 - "$DOUBAN" "$DOUBAN_TXT" <<'PYD'
+import json, sys, re
+src, out = sys.argv[1], sys.argv[2]
+lines = open(src, encoding="utf-8", errors="ignore").read().splitlines()
+kept = chars = 0
+with open(out, "w", encoding="utf-8") as w:
+    for line in lines:
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(obj, list):
+            continue
+        for t in obj:
+            if not isinstance(t, str):
+                continue
+            s = t.replace(" ", "").strip()
+            if s and re.search(r"[\u4e00-\u9fff]", s):
+                w.write(s + "\n")
+                kept += 1
+                chars += len(s)
+print(f"豆瓣对话语料: {kept} 句，{chars} 字符")
+PYD
+    fi
+fi
+
 : > "$DEST/corpus_all.txt"
-for f in "$DEST/corpus_wiki.txt" "$DEST/corpus_novels.txt" "$DEST/corpus_sft.txt" "$DEST/corpus_lccc.txt"; do
+for f in "$DEST/corpus_wiki.txt" "$DEST/corpus_novels.txt" "$DEST/corpus_sft.txt" "$DEST/corpus_lccc.txt" "$DEST/corpus_dialog.txt" "$DEST/corpus_douban.txt"; do
     [ -s "$f" ] && cat "$f" >> "$DEST/corpus_all.txt"
 done
 echo "语料就绪: $DEST/corpus_all.txt ($(du -h "$DEST/corpus_all.txt" | cut -f1))"

@@ -35,7 +35,7 @@ const CHAR_TABLE_SCALE: f64 = 0.1;
 /// 二元语法加成上限（避免语料稀疏造成的极端值；口语短句需要足够大的加成压过错误分词）。
 const BIGRAM_CAP: f64 = 4.0;
 /// 保留的二元语法条数上限（按加成从高到低截断）。
-const BIGRAM_MAX_KEEP: usize = 1_200_000;
+const BIGRAM_MAX_KEEP: usize = 3_000_000;
 /// 二元语法置信度阻尼：出现 c 次的词对，加成乘以 c/(c+K)，抑制只出现一两次的偶然搭配。
 const BIGRAM_CONF_K: f64 = 3.0;
 /// 词库 unigram 的分母（与 rstype-core 的 LN_TOTAL = ln(1e8) 保持一致）。
@@ -44,6 +44,13 @@ const UNIGRAM_TOTAL: f64 = 1.0e8;
 const DEFAULT_PRIOR_WEIGHT: f64 = 0.08;
 /// 词典里没有的词（极少数语料单字）的默认先验权重。
 const UNKNOWN_DICT_WEIGHT: u64 = 100;
+/// 训练分词时对 3 字及以上词条的额外长度惩罚（每多 1 个字扣 4.5）。
+///
+/// rime-ice 里包含大量“输入法式”组合短语（在讨论 / 明天再 / 冲一下 / 这个功能 / 收到请回复），
+/// 它们作为单 token 概率虽低，却因少切词在 unigram 乘积下占优，会把常用词的词频和跨词 bigram
+/// 全部吞掉（例：语料里「在讨论」整词吞掉后，学不到「在→讨论」「明天→再」）。
+/// 按多字长度扣分后，这类组合短语在统计时会被拆成词（解码时仍可按整词路径输出同样文本）。
+const SEGMENT_LONG_TOKEN_PENALTY: f64 = 4.5;
 
 #[derive(Default, Debug)]
 struct Stats {
@@ -373,7 +380,9 @@ fn segment_han(run: &[char], weights: &HashMap<String, u64>, weight_total: f64, 
                     None => continue,
                 }
             };
-            let cand = (w + 1.0).ln() - log_total + best[j + 1];
+            // 3 字以上词条在训练分词中加长度惩罚，避免组合短语吞掉常用词的词频与 bigram
+            let long_penalty = SEGMENT_LONG_TOKEN_PENALTY * len.saturating_sub(2) as f64;
+            let cand = (w + 1.0).ln() - log_total - long_penalty + best[j + 1];
             if cand > best[i] {
                 best[i] = cand;
                 next[i] = j + 1;
@@ -398,6 +407,8 @@ fn segment_han(run: &[char], weights: &HashMap<String, u64>, weight_total: f64, 
 struct PassStats {
     tokens: u64,
     eos_events: u64,
+    /// 分句（连续汉字片段）数量，作为 BOS 事件总数
+    runs: u64,
     chars: usize,
     ids: HashMap<String, u32>,
     id_text: Vec<String>,
@@ -405,15 +416,22 @@ struct PassStats {
     pair_counts: HashMap<u64, u32>,
 }
 
+/// BOS 在 id 表中的固定编号（0 = EOS，1 = BOS，真实词条从 2 开始）
+const BOS_ID: u32 = 1;
+
 impl PassStats {
     fn new() -> Self {
+        let bos = rstype_core::lexicon::BOS_SENTINEL.to_string();
+        let mut ids = HashMap::new();
+        ids.insert(bos.clone(), BOS_ID);
         Self {
             tokens: 0,
             eos_events: 0,
+            runs: 0,
             chars: 0,
-            ids: HashMap::new(),
-            id_text: vec![String::new()], // 0 = EOS
-            id_counts: vec![0],
+            ids,
+            id_text: vec![String::new(), bos], // 0 = EOS，1 = BOS
+            id_counts: vec![0, 0],
             pair_counts: HashMap::new(),
         }
     }
@@ -447,18 +465,19 @@ fn flush_run(
     words.clear();
     segment_han(run, weights, weight_total, words);
     run.clear();
-    let mut prev_id: u32 = 0;
+    ps.runs += 1;
+    let mut prev_id: u32 = BOS_ID;
     for w in words.iter() {
         let id = ps.intern(w);
         ps.id_counts[id as usize] += 1;
         ps.tokens += 1;
-        if want_pairs && prev_id != 0 {
+        if want_pairs {
             *ps.pair_counts.entry(((prev_id as u64) << 32) | id as u64).or_insert(0) += 1;
         }
         prev_id = id;
     }
     // 只有句末标点/换行才算句末（逗号、顿号等停顿不记 EOS，避免「公园，把…」污染句末统计）
-    if eos && prev_id != 0 {
+    if eos && prev_id != BOS_ID {
         ps.eos_events += 1;
         if want_pairs {
             *ps.pair_counts.entry((prev_id as u64) << 32).or_insert(0) += 1;
@@ -522,7 +541,12 @@ fn build_bigrams(ps: &PassStats, final_weights: &HashMap<String, u64>, min_count
         }
         let a = (key >> 32) as usize;
         let b = (key & 0xffff_ffff) as usize;
-        let ca = ps.id_counts.get(a).copied().unwrap_or(0) as f64;
+        // BOS 作前词时，分母是所有分句数
+        let ca = if a == BOS_ID as usize {
+            ps.runs as f64
+        } else {
+            ps.id_counts.get(a).copied().unwrap_or(0) as f64
+        };
         if ca <= 0.0 {
             continue;
         }

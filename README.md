@@ -13,8 +13,8 @@ M0 技术验证完成，v0.1 MVP 的"能日用"主干已跑通：**在银河麒�
 
 | 模块 | 状态 |
 |---|---|
-| `crates/rstype-core`：音节切分（全拼 / 简拼 / 半成品 / 隔音符）、词网格束搜索整句解码、语料校准的 unigram + 词二元语法重打分、首词候选、用户词频学习（含整句分词学习）、自定义词/常用语、中英混打（拼音前缀 + 英文后缀）、分页与光标 | ✅ 完成，20 个单测 |
-| `crates/rstype-dict`：rime-ice（雾凇拼音）词库 + LCCC 口语对话等语料校准 unigram 与词二元语法 → `lexicon.bin` 快照（89 万中文词条 + 2.3 万英文词条 + 120 万词对，约 55 MB） | ✅ 完成，构建约 3.8 分钟 |
+| `crates/rstype-core`：音节切分（全拼 / 简拼 / 半成品 / 隔音符）、词网格束搜索整句解码（BOS/EOS + 词二元语法重打分）、语料校准的 unigram、首词候选、用户词频学习（含整句分词学习）、自定义词/常用语、中英混打（拼音前缀 + 英文后缀）、分页与光标 | ✅ 完成，21 个单测 |
+| `crates/rstype-dict`：rime-ice（雾凇拼音）词库 + LCCC/豆瓣/DuConv 等口语对话语料校准 unigram 与词二元语法 → `lexicon.bin` 快照（89 万中文词条 + 2.3 万英文词条 + 300 万词对，约 76 MB） | ✅ 完成，构建约 4.5 分钟 |
 | `crates/rstype-config`：`rstype.conf` INI 读写（默认值 / 越界夹取 / 未知键保留） | ✅ 完成，3 个单测 |
 | `crates/rstype-ffi`：C ABI（按键 / 候选 / 预编辑 / 上屏 / 重载 / 用户词库落盘） | ✅ 完成 |
 | `crates/rstype-cli`：`type` / `demo` / `bench` / `doctor` | ✅ 完成 |
@@ -35,9 +35,10 @@ M0 技术验证完成，v0.1 MVP 的"能日用"主干已跑通：**在银河麒�
 ## 候选排序与语言模型
 
 - **词频（unigram）**：雾凇词库 + 8105 字表（字频 ×0.1 对齐量级）。
-- **语料校准 unigram + 词二元语法（bigram）**：`rstype-dict build --corpus <语料>` 先按词典权重（归一化为概率）分词统计词频，再用语料词频与词典先验（默认 8%）融合校准每个词的 unigram 权重；冷僻读音按原词典权重占比拆分（`了 le / liao`）。第二遍用校准后的 unigram 重新分词并统计词对，按 `ln(1 + P(b|a)/P(b)) × c/(c+3)` 存为加成（上限 4.0、保留前 120 万条），解码时叠加在束搜索转移与句末；未收录词对回退 unigram。
-  - 语料由 `scripts/fetch-corpus.sh` 获取（维基百科摘要 CC-BY-SA 样本 + SFT 中文语料 CC-BY-SA + LCCC 微博口语对话 base_train 前 64MB/约 4200 万字 + 本地可选现代小说文本，当前约 6600 万汉字），**语料本身不进仓库**，只有统计结果进入 `lexicon.bin`。
-  - 口语长句/短语示例（当前词库）：`qingchuli → 请处理`、`qingchuliyixia → 请处理一下`、`mingtiangaishangbanle → 明天该上班了`、`shurufa → 输入法/输入/书`。
+- **语料校准 unigram + 词二元语法（bigram）**：`rstype-dict build --corpus <语料>` 先按词典权重（归一化为概率）分词统计词频（3 字及以上词条带长度惩罚，避免「在讨论 / 明天再 / 这个功能」这类组合短语吞掉常用词词频与跨词 bigram），再用语料词频与词典先验（默认 8%）融合校准每个词的 unigram 权重；冷僻读音按原词典权重占比拆分（`了 le / liao`）。第二遍用校准后的 unigram 重新分词并统计词对，按 `ln(1 + P(b|a)/P(b)) × c/(c+3)` 存为加成（上限 4.0、保留前 300 万条，含句首 BOS→首词 与 词→EOS 转移），解码时叠加在束搜索首词/转移/句末；未收录词对回退 unigram。句中每个音节节点保留前 5 个同音词条再参与束搜索，避免「号码」等同音词被剪掉。
+  - 语料由 `scripts/fetch-corpus.sh` 获取（维基百科摘要 CC-BY-SA 样本 + SFT 中文语料 CC-BY-SA + LCCC 微博口语对话 base_train 前 64MB/约 4200 万字 + DuConv/NaturalConv/KDConv 多轮对话 + 豆瓣对话片段 + 本地可选现代小说文本，当前约 8464 万汉字），**语料本身不进仓库**，只有统计结果进入 `lexicon.bin`。
+  - 口语长句/短语示例（当前词库）：`qingchuli → 请处理`、`qingchuliyixia → 请处理一下`、`mingtiangaishangbanle → 明天该上班了`、`shurufa → 输入法/输入/书`、`qingshuruzhengquedeshoujihaoma → 请输入正确的手机号码`。
+  - 回归评测：`scripts/eval-cases.sh` 跑 `tools/eval/cases.tsv`（93 条口语/常用短句，当前首选命中 90/93）。
 - **候选组织**：中英混打（拼音前缀 + 英文后缀，`woaigithub` → 我爱GitHub / 我爱github）→ 整句候选（最多 3 个，分差 > 3.0 丢弃）→ 首词候选（词/单字按分数混排，冷僻候选低于最佳 9 分即裁剪）→ 英文整词精确匹配（中文整句明显不成立时置顶并隐藏噪声整句）。
 - **用户学习**：选词/选句写入 `~/.local/share/rstype/user.tsv`（带时间衰减）；整句会同时学习其构成的词，加成强度足以让选过一次的同音词下次排第一。
 
@@ -142,6 +143,7 @@ ninja -C .cache/build-addon install
 
 # 性能
 ./target/release/rstype-cli --lexicon data/lexicon.bin bench 20
+./scripts/eval-cases.sh data/lexicon.bin
 
 # 环境自检
 ./target/release/rstype-cli doctor
