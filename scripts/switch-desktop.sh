@@ -11,7 +11,7 @@
 #   - 系统里已经装好的 fcitx4 输入法模块（GTK/Qt）继续复用：fcitx5 的 fcitx4frontend
 #     兼容层会以 org.fcitx.Fcitx-0 名称提供服务；环境变量 GTK_IM_MODULE/QT_IM_MODULE=fcitx、
 #     XMODIFIERS=@im=fcitx 保持不变即可。
-#   - 首次切换后，在输入框按 Ctrl+Space 切到「RsType 输入法」。
+#   - 切换后任意输入框直接打中文（分组只有 rstype，新窗口默认就是 RsType）；Shift 切中/英。
 #   - 重启 fcitx5 后 Chromium / Electron / VS Code 等需要完全退出再打开。
 set -euo pipefail
 
@@ -66,17 +66,43 @@ EOF
     fi
 }
 
+write_profile() {
+    mkdir -p "$CONFIG_HOME/fcitx5"
+    # 分组只保留 rstype：fcitx5 对新建输入框默认使用分组第一项；
+    # 若 keyboard-us 排第一，新窗口会先进入英文键盘，必须按 Ctrl+Space 才切到 RsType。
+    # 英文输入由 RsType 的单按 Shift 切换中/英。
+    cat > "$CONFIG_HOME/fcitx5/profile" <<'EOF'
+[Groups/0]
+Name=Default
+Default Layout=us
+DefaultIM=rstype
+
+[Groups/0/Items/0]
+Name=rstype
+Layout=
+
+[GroupOrder]
+0=Default
+EOF
+}
+
 start_rstype() {
     # 停掉 fcitx4（进程名 fcitx）与本项目之前启动的 fcitx5 测试实例
     pkill -x fcitx 2>/dev/null || true
     pkill -x fcitx5 2>/dev/null || true
     sleep 0.6
+    write_profile
     "$LAUNCHER" -r -d >/dev/null 2>&1 || true
     sleep 0.8
+    # 让正在运行的实例立即采用「仅 rstype」分组（幂等）
+    busctl --user call org.fcitx.Fcitx5 /controller org.fcitx.Fcitx.Controller1 \
+        SetInputMethodGroupInfo ssa\(ss\) Default us 1 rstype "" >/dev/null 2>&1 || true
+    sleep 0.3
     if pgrep -x fcitx5 >/dev/null 2>&1; then
         echo "✓ fcitx5 已启动:"
         pgrep -a -x fcitx5 | sed 's/^/    /'
-        echo "  提示：在任意输入框按 Ctrl+Space 切到「RsType 输入法」；Chromium/Electron 应用请完全退出后重开。"
+        echo "  提示：现在任意输入框可直接打中文（不用按 Ctrl+Space）；按 Shift 切中/英。"
+        echo "  Chromium/Electron/VS Code 等应用请完全退出后重开。"
     else
         echo "✗ fcitx5 没有启动，请直接运行 $LAUNCHER -r -d 查看报错" >&2
         return 1

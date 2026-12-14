@@ -43,6 +43,9 @@ ninja -C "$ROOT/.cache/build-addon" install >/dev/null
 echo "==> 3/3 写入 fcitx5 配置"
 CFG="${XDG_CONFIG_HOME:-$HOME/.config}/fcitx5"
 mkdir -p "$CFG/conf"
+# 分组只放 rstype：fcitx5 对新建输入框默认用分组第一项；若把 keyboard-us 放第一项，
+# 新窗口会先落到键盘布局、必须按 Ctrl+Space 才切到 RsType（曾经导致「不能正常打字」）。
+# 英文输入由 RsType 的单按 Shift 切换中/英。
 cat > "$CFG/profile" <<'EOF'
 [Groups/0]
 Name=Default
@@ -50,10 +53,6 @@ Default Layout=us
 DefaultIM=rstype
 
 [Groups/0/Items/0]
-Name=keyboard-us
-Layout=
-
-[Groups/0/Items/1]
 Name=rstype
 Layout=
 
