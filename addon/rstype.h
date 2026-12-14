@@ -1,0 +1,52 @@
+/* RsType 引擎 C ABI（与 crates/rstype-ffi 对应；改这里时两边同步，并递增 ABI 版本） */
+#ifndef RSTYPE_H
+#define RSTYPE_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct RsEngine RsEngine;
+
+/* 动作码 */
+#define RSTYPE_ACTION_NOT_HANDLED 0u
+#define RSTYPE_ACTION_UPDATE 1u
+#define RSTYPE_ACTION_COMMIT 2u
+
+RsEngine *rstype_engine_new(const char *config_path, const char *data_dir);
+void rstype_engine_free(RsEngine *e);
+void rstype_engine_reload(RsEngine *e, const char *config_path);
+uint32_t rstype_abi_version(void);
+const char *rstype_version(void);
+uint32_t rstype_lexicon_size(const RsEngine *e);
+
+uint32_t rstype_process_char(RsEngine *e, uint32_t ch);
+uint32_t rstype_backspace(RsEngine *e);
+uint32_t rstype_space(RsEngine *e);
+uint32_t rstype_enter(RsEngine *e);
+uint32_t rstype_escape(RsEngine *e);
+uint32_t rstype_select(RsEngine *e, uint32_t index_in_page);
+uint32_t rstype_select_global(RsEngine *e, uint32_t index);
+void rstype_reset(RsEngine *e);
+uint32_t rstype_turn_page(RsEngine *e, int32_t delta);
+uint32_t rstype_move_cursor(RsEngine *e, int32_t delta);
+
+const char *rstype_commit_text(RsEngine *e);
+const char *rstype_preedit(RsEngine *e);
+uint32_t rstype_is_composing(RsEngine *e);
+uint32_t rstype_candidate_count(RsEngine *e);
+const char *rstype_candidate_text(RsEngine *e, uint32_t index);
+uint32_t rstype_candidate_kind(RsEngine *e, uint32_t index); /* 0 常用语 1 整句 2 词 3 单字 */
+uint32_t rstype_cursor(RsEngine *e);
+uint32_t rstype_page(RsEngine *e);
+uint32_t rstype_page_size(RsEngine *e);
+uint32_t rstype_page_count(RsEngine *e);
+uint32_t rstype_save_user(RsEngine *e);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* RSTYPE_H */

@@ -1,0 +1,112 @@
+# RsType
+
+> 像微信输入法一样顺手、安静的 Linux 中文输入法（fcitx5 + Rust）
+
+RsType 是一款面向 Linux 桌面的拼音输入法：**Rust 引擎**（音节切分 / 词库 / 整句解码 / 候选组织 / 用户学习）+ **fcitx5 薄插件**（C++）+ **简约候选窗主题**。本地优先、默认不联网、无账号、无广告。
+
+- 产品规划与竞品功能清单：[`docs/RsType-产品需求与功能规划.md`](docs/RsType-产品需求与功能规划.md)
+- M0 验证报告与当前进展：[`docs/M0-验证报告与进展.md`](docs/M0-验证报告与进展.md)
+
+## 当前状态（v0.1-dev，2026-12-14）
+
+M0 技术验证完成，v0.1 MVP 的"能日用"主干已跑通：**在银河麒麟 V10 SP1（x86_64 / X11）上，用 fcitx5 5.1.12 实际加载 RsType 插件并端到端上屏成功**。
+
+| 模块 | 状态 |
+|---|---|
+| `crates/rstype-core`：音节切分（全拼 / 简拼 / 半成品 / 隔音符）、词网格束搜索整句解码、首词候选、用户词频学习、自定义词/常用语、中英混打、分页与光标 | ✅ 完成，15 个单测 |
+| `crates/rstype-dict`：rime-ice（雾凇拼音）词库 → `lexicon.bin` 快照（89 万中文词条 + 2.3 万英文词条） | ✅ 完成，构建 5.7s |
+| `crates/rstype-config`：`rstype.conf` INI 读写（默认值 / 越界夹取 / 未知键保留） | ✅ 完成，3 个单测 |
+| `crates/rstype-ffi`：C ABI（按键 / 候选 / 预编辑 / 上屏 / 重载 / 用户词库落盘） | ✅ 完成 |
+| `crates/rstype-cli`：`type` / `demo` / `bench` / `doctor` | ✅ 完成 |
+| `addon/`：fcitx5 插件（按键映射、中文标点、单按 Shift 切中英、候选条 UI、鼠标选词） | ✅ 完成，已加载运行 |
+| `themes/rstype` 与 `themes/rstype-dark`：简约浅色 / 暗色候选窗主题 | ✅ 第一版 |
+| `scripts/e2e-dbus-test.sh`：经 fcitx5 portal D-Bus 前端的真实端到端测试 | ✅ 10/10 通过 |
+| 设置窗口（Slint）、状态栏、安装包（deb）、Shift 双击互译、翻译/语音/同步等 | ⏳ 待后续里程碑（见规划文档 §9） |
+
+### 实测指标（本机 Kylin V10 SP1，词库 42MB / 89 万词条）
+
+- 词库加载：约 145 ms
+- 逐键延迟（20 字长句）：P50 3.7 ms、P90 9.9 ms、P99 14.3 ms
+- 首候选示例：`xiangquzijieshangban` → 想去字节上班；`zhongg` → 中国；`bjdx` → 北京大学；`github` → GitHub；`xi'an` → 西安
+
+## 快速开始（开发环境 / 用户目录安装）
+
+当前开发机把 fcitx5 5.1.12 与 RsType 都装在 `~/.local`（系统 apt 源里的 fcitx5 是 2020 年的 0.0 快照，不可用；原因与过程见 M0 报告）。
+
+```bash
+# 1) 构建 Rust 引擎 / CLI / 静态库
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo build --release -p rstype-ffi -p rstype-cli -p rstype-dict
+
+# 2) 生成词库快照（需要 rime-ice 词库目录，见 scripts/fetch-lexicon.sh）
+./target/release/rstype-dict build --rime-dir .cache/rime-ice --out data/lexicon.bin --no-tencent
+mkdir -p ~/.local/share/rstype && cp data/lexicon.bin ~/.local/share/rstype/lexicon.bin
+
+# 3) 安装 fcitx5 插件 + 主题 + 图标到 ~/.local（依赖 ~/.local 下的 fcitx5 开发文件）
+export PKG_CONFIG_PATH="$HOME/.local/lib/x86_64-linux-gnu/pkgconfig:$PKG_CONFIG_PATH"
+cmake -S addon -B .cache/build-addon -G Ninja \
+  -DCMAKE_INSTALL_PREFIX="$HOME/.local" \
+  -DCMAKE_INSTALL_LIBDIR=lib/x86_64-linux-gnu \
+  -DRSTYPE_FCITX5_ADDON_DIR="$HOME/.local/lib/x86_64-linux-gnu/fcitx5" \
+  -DRSTYPE_CORE_LIB="$PWD/target/release/librstype_ffi.a"
+ninja -C .cache/build-addon install
+
+# 4) 写 fcitx5 用户配置（profile / classicui.conf，参考 scripts/install-dev.sh）
+./scripts/install-dev.sh
+
+# 5) 运行私有 fcitx5 并做端到端验证
+./scripts/e2e-dbus-test.sh
+```
+
+系统级安装（有 root 的普通发行版）：把上面的 `CMAKE_INSTALL_PREFIX` 改为 `/usr`、
+`RSTYPE_FCITX5_ADDON_DIR=/usr/lib/<multiarch>/fcitx5`，并把 `lexicon.bin` 放到 `/usr/share/rstype/`，
+安装后在 fcitx5 配置工具里添加「RsType 输入法」即可（fcitx5 ≥ 5.1）。
+
+## 调试与评测
+
+```bash
+# 试打：打印预编辑与 60 个候选（含类型 S 整句 / W 词 / C 单字 / P 常用语）
+./target/release/rstype-cli --lexicon data/lexicon.bin type "xiangquzijieshangban"
+
+# 回归用例
+./target/release/rstype-cli --lexicon data/lexicon.bin demo
+
+# 性能
+./target/release/rstype-cli --lexicon data/lexicon.bin bench 20
+
+# 环境自检
+./target/release/rstype-cli doctor
+
+# 全部单测
+cargo test --workspace
+```
+
+## 目录结构
+
+```
+crates/
+  rstype-core/   引擎核心（无 fcitx / GUI 依赖）：syllable, lexicon, options, user, engine, paths
+  rstype-dict/   词库构建：rime-ice YAML → lexicon.bin
+  rstype-config/ rstype.conf INI 读写
+  rstype-ffi/    C ABI（staticlib + cdylib）
+  rstype-cli/    type / demo / bench / doctor
+addon/           fcitx5 C++ 薄插件、rstype.h、注册配置、图标
+themes/          候选窗主题：rstype（浅色）/ rstype-dark（暗色）
+tools/e2e/       sd-bus 端到端测试客户端
+scripts/         e2e-dbus-test.sh、install-dev.sh、fetch-lexicon.sh
+data/            词库快照输出目录（*.bin 不入库）
+docs/            产品规划、M0 验证报告
+```
+
+## 配置
+
+配置文件：`~/.config/fcitx5/conf/rstype.conf`（字段见规划文档 §6.8，`rstype-cli doctor` 可查看路径）。
+常用语：`~/.local/share/rstype/phrases.tsv`（`编码<TAB>词[<TAB>权重]`，支持 `\n` 换行、简拼匹配）。
+用户词库：`~/.local/share/rstype/user.tsv`（自动生成，30 天衰减）。
+
+当前生效的配置项（引擎侧）：`PageSize`（3–9）、`CandidateLayout`（横排/竖排由主题/插件侧控制）。
+其余键已能读写并被保留，随着功能实现逐步生效。
+
+## 许可
+
+代码：MIT OR Apache-2.0（见 `LICENSE`）；词库数据：雾凇拼音 rime-ice（GPL-3.0，见规划文档与后续 `DATA-SOURCE` 说明）。

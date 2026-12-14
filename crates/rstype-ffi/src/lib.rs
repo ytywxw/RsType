@@ -306,6 +306,41 @@ pub unsafe extern "C" fn rstype_select(e: *mut RsEngine, index: u32) -> u32 {
     })
 }
 
+/// 选择全局下标为 index 的候选（0 起，跨页；供鼠标点击候选使用）。
+/// # Safety
+/// 同 `rstype_engine_free`。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_select_global(e: *mut RsEngine, index: u32) -> u32 {
+    let rs = engine_mut!(e);
+    ffi_guard!(ACTION_NOT_HANDLED, {
+        let idx = index as usize;
+        let action = if rs.engine.candidates().get(idx).is_some() {
+            let page = idx / rs.engine.page_size();
+            let _ = rs.engine.goto_page(page);
+            rs.engine.select(idx % rs.engine.page_size())
+        } else {
+            Action::NotHandled
+        };
+        rs.apply_action(action)
+    })
+}
+
+/// 丢弃当前组合（不学习、不上屏），用于焦点丢失 / reset。
+/// # Safety
+/// 同 `rstype_engine_free`。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_reset(e: *mut RsEngine) {
+    if e.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let rs = unsafe { &mut *e };
+        let _ = rs.engine.cancel();
+        rs.preedit_cache = CString::new("").unwrap();
+        rs.candidate_cache.clear();
+    }));
+}
+
 /// 翻页。
 /// # Safety
 /// 同 `rstype_engine_free`。
@@ -459,6 +494,12 @@ mod tests {
 
     #[test]
     fn ffi_basic_flow() {
+        // 用临时目录做数据/配置目录，避免测试污染真实用户词库
+        let tmp = std::env::temp_dir().join(format!("rstype-ffi-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::env::set_var("XDG_DATA_HOME", &tmp);
+        std::env::set_var("XDG_CONFIG_HOME", &tmp);
         unsafe {
             let e = rstype_engine_new(std::ptr::null(), std::ptr::null());
             assert!(!e.is_null());
@@ -477,5 +518,6 @@ mod tests {
             assert_eq!(rstype_is_composing(e), 0);
             rstype_engine_free(e);
         }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

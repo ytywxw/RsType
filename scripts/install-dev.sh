@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# 开发/用户目录安装：
+#   1) 构建 Rust 引擎（ffi + cli）与词库（若缺失）
+#   2) 构建并安装 fcitx5 插件、主题、图标到 $PREFIX（默认 ~/.local）
+#   3) 写入 fcitx5 测试配置（profile 默认输入法=rstype，主题=rstype）
+#
+# 依赖：fcitx5 已安装到 $PREFIX 且带开发文件（pkg-config 能找到 Fcitx5Core；
+#       本机 Kylin V10 的 fcitx5 5.1.12 即安装在 ~/.local，见 docs/M0-验证报告与进展.md）
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+PREFIX="${PREFIX:-$HOME/.local}"
+LIBDIR="${LIBDIR:-lib/x86_64-linux-gnu}"
+export PATH="$HOME/.cargo/bin:$PATH"
+export PKG_CONFIG_PATH="$PREFIX/$LIBDIR/pkgconfig:${PKG_CONFIG_PATH:-}"
+
+echo "==> 1/3 构建 Rust 组件"
+cd "$ROOT"
+cargo build --release -p rstype-ffi -p rstype-cli -p rstype-dict
+
+if [ ! -f "$ROOT/data/lexicon.bin" ]; then
+    if [ ! -f "$ROOT/.cache/rime-ice/cn_dicts/base.dict.yaml" ]; then
+        "$ROOT/scripts/fetch-lexicon.sh"
+    fi
+    echo "==> 构建词库快照"
+    "$ROOT/target/release/rstype-dict" build --rime-dir "$ROOT/.cache/rime-ice" --out "$ROOT/data/lexicon.bin" --no-tencent
+fi
+mkdir -p "$PREFIX/share/rstype"
+cp -f "$ROOT/data/lexicon.bin" "$PREFIX/share/rstype/lexicon.bin"
+
+echo "==> 2/3 构建并安装 fcitx5 插件与主题到 $PREFIX"
+if ! pkg-config --exists Fcitx5Core; then
+    echo "错误: pkg-config 找不到 Fcitx5Core（请先安装 fcitx5 开发包到 $PREFIX 或系统）" >&2
+    exit 1
+fi
+cmake -S "$ROOT/addon" -B "$ROOT/.cache/build-addon" -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+    -DCMAKE_INSTALL_LIBDIR="$LIBDIR" \
+    -DRSTYPE_FCITX5_ADDON_DIR="$PREFIX/$LIBDIR/fcitx5" \
+    -DRSTYPE_CORE_LIB="$ROOT/target/release/librstype_ffi.a" >/dev/null
+ninja -C "$ROOT/.cache/build-addon" install >/dev/null
+
+echo "==> 3/3 写入 fcitx5 配置"
+CFG="${XDG_CONFIG_HOME:-$HOME/.config}/fcitx5"
+mkdir -p "$CFG/conf"
+cat > "$CFG/profile" <<'EOF'
+[Groups/0]
+Name=Default
+Default Layout=us
+DefaultIM=rstype
+
+[Groups/0/Items/0]
+Name=keyboard-us
+Layout=
+
+[Groups/0/Items/1]
+Name=rstype
+Layout=
+
+[GroupOrder]
+0=Default
+EOF
+if [ ! -f "$CFG/conf/classicui.conf" ]; then
+cat > "$CFG/conf/classicui.conf" <<'EOF'
+Vertical Candidate List=False
+PerScreenDPI=False
+Font="Noto Sans CJK SC 11"
+MenuFont="Noto Sans CJK SC 11"
+TrayFont="Noto Sans CJK SC 10"
+TrayLabelFont="Noto Sans CJK SC 10"
+NotificationFont="Noto Sans CJK SC 10"
+TooltipFont="Noto Sans CJK SC 10"
+UseDarkTheme=False
+UseAccentColor=True
+Theme=rstype
+EOF
+fi
+
+echo "完成。"
+echo "  重载 fcitx5: LD_LIBRARY_PATH=$PREFIX/$LIBDIR $PREFIX/bin/fcitx5 -r -d"
+echo "  端到端测试:  ./scripts/e2e-dbus-test.sh"
+echo "  注意: 重启 fcitx5 后 Chromium/Electron 类程序需要完全退出再打开。"

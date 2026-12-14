@@ -1,0 +1,219 @@
+/*
+ * RsType 端到端测试客户端：用 sd-bus 通过 fcitx4 D-Bus 前端
+ * (org.fcitx.Fcitx / /inputmethod · /inputcontext_N) 驱动 fcitx5，
+ * 验证 RsType 插件从按键到上屏的完整链路。
+ *
+ * 用法: dbus_client "<按键串>" [--expect "期望1" "期望2" ...]
+ *   按键串里普通字符按 ASCII KeySym 发送；\n 发送回车，\b 发送退格，\e 发送 Esc，\t 发送空格。
+ * 输出: PREEDIT:<text> / COMMIT:<text> / FOCUS / EXIT:<code>
+ */
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include <systemd/sd-bus.h>
+
+static const char *kService = "org.freedesktop.portal.Fcitx";
+static const char *kIMMethodIface = "org.fcitx.Fcitx.InputMethod1";
+static const char *kICInterface = "org.fcitx.Fcitx.InputContext1";
+
+static char g_commits[8192];
+static size_t g_commits_len = 0;
+
+static int on_commit(sd_bus_message *m, void *userdata, sd_bus_error *error) {
+    (void)userdata;
+    (void)error;
+    const char *s = NULL;
+    if (sd_bus_message_read(m, "s", &s) >= 0) {
+        printf("COMMIT:%s\n", s);
+        fflush(stdout);
+        size_t n = strlen(s);
+        if (g_commits_len + n + 1 < sizeof(g_commits)) {
+            memcpy(g_commits + g_commits_len, s, n);
+            g_commits_len += n;
+            g_commits[g_commits_len] = '\0';
+        }
+    }
+    return 0;
+}
+
+static int on_preedit(sd_bus_message *m, void *userdata, sd_bus_error *error) {
+    (void)userdata;
+    (void)error;
+    if (sd_bus_message_enter_container(m, 'a', "(si)") < 0) {
+        return 0;
+    }
+    char buf[1024] = {0};
+    size_t used = 0;
+    const char *text;
+    int32_t attr;
+    while (sd_bus_message_read(m, "(si)", &text, &attr) > 0) {
+        size_t n = strlen(text);
+        if (used + n + 1 < sizeof(buf)) {
+            memcpy(buf + used, text, n);
+            used += n;
+            buf[used] = '\0';
+        }
+    }
+    sd_bus_message_exit_container(m);
+    printf("PREEDIT:%s\n", buf);
+    fflush(stdout);
+    return 0;
+}
+
+static uint32_t char_to_keysym(char c) {
+    switch (c) {
+    case '\n':
+        return 0xff0d; /* Return */
+    case '\b':
+        return 0xff08; /* BackSpace */
+    case '\e':
+        return 0xff1b; /* Escape */
+    case '\t':
+        return 0x0020; /* space */
+    default:
+        return (uint32_t)(unsigned char)c;
+    }
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) {
+        fprintf(stderr, "用法: %s \"<按键串>\" [--expect 期望1 期望2 ...]\n", argv[0]);
+        return 2;
+    }
+    const char *keys = argv[1];
+    const char *expect[16];
+    int expect_n = 0;
+    for (int i = 2; i + 1 < argc; i += 2) {
+        if (strcmp(argv[i], "--expect") == 0 && expect_n < 16) {
+            expect[expect_n++] = argv[i + 1];
+        }
+    }
+
+    sd_bus *bus = NULL;
+    int r = sd_bus_open_user(&bus);
+    if (r < 0) {
+        fprintf(stderr, "sd_bus_open_user: %s\n", strerror(-r));
+        return 2;
+    }
+
+    /* CreateInputContext(a(ss)) -> (oay) */
+    sd_bus_message *m = NULL;
+    sd_bus_message *reply = NULL;
+    sd_bus_error err = SD_BUS_ERROR_NULL;
+    r = sd_bus_message_new_method_call(bus, &m, kService,
+                                       "/org/freedesktop/portal/inputmethod",
+                                       kIMMethodIface, "CreateInputContext");
+    if (r < 0) {
+        fprintf(stderr, "new_method_call: %s\n", strerror(-r));
+        return 2;
+    }
+    sd_bus_message_open_container(m, 'a', "(ss)");
+    sd_bus_message_append(m, "(ss)", "program", "rstype-e2e");
+    sd_bus_message_close_container(m);
+    r = sd_bus_call(bus, m, 3000000, &err, &reply);
+    sd_bus_message_unref(m);
+    if (r < 0) {
+        fprintf(stderr, "CreateInputContext: %s (%s / %s)\n", strerror(-r), err.name,
+                err.message ? err.message : "");
+        return 2;
+    }
+    char path[128] = {0};
+    const char *sig = sd_bus_message_get_signature(reply, true);
+    fprintf(stderr, "reply sig=%s\n", sig ? sig : "(null)");
+    const char *opath = NULL;
+    r = sd_bus_message_read(reply, "o", &opath);
+    if (r < 0) {
+        /* 若返回值被包在 struct 里，先进入 struct 再读 */
+        sd_bus_message_rewind(reply, true);
+        r = sd_bus_message_enter_container(reply, 'r', NULL);
+        if (r >= 0) {
+            r = sd_bus_message_read(reply, "o", &opath);
+        }
+    }
+    if (r < 0 || !opath) {
+        fprintf(stderr, "read path failed: %s\n", strerror(-r));
+        return 2;
+    }
+    snprintf(path, sizeof(path), "%s", opath);
+    sd_bus_message_unref(reply);
+    reply = NULL;
+    fprintf(stderr, "IC path: %s\n", path);
+
+    char matchbuf[256];
+    snprintf(matchbuf, sizeof(matchbuf),
+             "type='signal',interface='%s',member='CommitString'", kICInterface);
+    sd_bus_add_match(bus, NULL, matchbuf, on_commit, NULL);
+    snprintf(matchbuf, sizeof(matchbuf),
+             "type='signal',interface='%s',member='UpdateFormattedPreedit'", kICInterface);
+    sd_bus_add_match(bus, NULL, matchbuf, on_preedit, NULL);
+
+    /* 能力：Preedit (1<<1) */
+    sd_bus_error e2 = SD_BUS_ERROR_NULL;
+    r = sd_bus_call_method(bus, kService, path, kICInterface,
+                           "SetCapacity", &e2, NULL, "t", (uint64_t)2);
+    if (r < 0) {
+        fprintf(stderr, "SetCapacity failed: %s (%s / %s)\n", strerror(-r), e2.name, e2.message ? e2.message : "");
+    }
+    sd_bus_error_free(&e2);
+    r = sd_bus_call_method(bus, kService, path, kICInterface,
+                           "FocusIn", &e2, NULL, "");
+    if (r < 0) {
+        fprintf(stderr, "FocusIn failed: %s (%s)\n", strerror(-r), e2.message ? e2.message : "");
+    }
+    sd_bus_error_free(&e2);
+    /* 让焦点/输入法切换生效 */
+    for (int i = 0; i < 8; i++) {
+        while (sd_bus_process(bus, NULL) > 0) {
+        }
+        usleep(20 * 1000);
+    }
+
+    for (const char *p = keys; *p; p++) {
+        uint32_t kv = char_to_keysym(*p);
+        sd_bus_message *kr = NULL;
+        r = sd_bus_call_method(bus, kService, path, kICInterface,
+                               "ProcessKeyEvent", &e2, &kr, "uuubu", kv, 0u, 0u, 0, 0u);
+        if (r < 0) {
+            fprintf(stderr, "ProcessKeyEvent(%u): %s (%s / %s)\n", kv, strerror(-r), e2.name, e2.message ? e2.message : "");
+            sd_bus_error_free(&e2);
+            break;
+        }
+        int handled = 0;
+        sd_bus_message_read(kr, "b", &handled);
+        sd_bus_message_unref(kr);
+        for (int i = 0; i < 4; i++) {
+            while (sd_bus_process(bus, NULL) > 0) {
+            }
+            usleep(10 * 1000);
+        }
+    }
+    for (int i = 0; i < 40; i++) {
+        while (sd_bus_process(bus, NULL) > 0) {
+        }
+        usleep(25 * 1000);
+    }
+
+    sd_bus_call_method(bus, kService, path, kICInterface, "DestroyIC", NULL, NULL, "");
+    sd_bus_flush_close_unref(bus);
+
+    /* 期望检查：按顺序出现在提交文本流中 */
+    int failed = 0;
+    size_t pos = 0;
+    for (int i = 0; i < expect_n; i++) {
+        char *hit = strstr(g_commits + pos, expect[i]);
+        if (!hit) {
+            fprintf(stderr, "EXPECT-FAIL: 未找到「%s」（实际提交: %s）\n", expect[i], g_commits);
+            failed = 1;
+        } else {
+            pos = (size_t)(hit - g_commits) + strlen(expect[i]);
+        }
+    }
+    if (expect_n > 0 && !failed) {
+        printf("PASS: %s\n", g_commits);
+    }
+    return failed;
+}
