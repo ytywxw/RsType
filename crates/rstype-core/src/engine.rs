@@ -22,6 +22,15 @@ const SENTENCE_GAP: f64 = 3.0;
 /// 英文整词精确匹配的分数；当中文最佳整句低于此阈值时，英文整词排到第一。
 const EN_SCORE: f64 = 5.0;
 const EN_PROMOTE_CN_BELOW: f64 = -8.0;
+/// 词/单字候选中，低于最佳词候选分数超过该值的直接丢弃（去掉「金田/堤岸」这类同音冷僻词）。
+const JUNK_CUTOFF: f64 = 9.0;
+
+/// 整句解码结果：文本、分数、分词（用于用户学习）。
+struct SentenceOut {
+    text: String,
+    score: f64,
+    words: Vec<String>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CandidateKind {
@@ -101,13 +110,13 @@ struct WordMatch {
 
 /// 一次解码的结果。
 struct Decoded {
-    sentences: Vec<(String, f64)>,
+    sentences: Vec<SentenceOut>,
     best_breaks: Vec<usize>,
     words: Vec<FirstWord>,
     chars: Vec<FirstWord>,
 }
 
-fn collect_path(path: &Option<Rc<PathNode>>) -> (String, Vec<usize>) {
+fn collect_path(path: &Option<Rc<PathNode>>) -> (String, Vec<usize>, Vec<String>) {
     let mut nodes: Vec<&PathNode> = Vec::new();
     let mut cur = path.as_deref();
     while let Some(n) = cur {
@@ -117,11 +126,13 @@ fn collect_path(path: &Option<Rc<PathNode>>) -> (String, Vec<usize>) {
     nodes.reverse();
     let mut text = String::new();
     let mut breaks = Vec::new();
+    let mut words = Vec::with_capacity(nodes.len());
     for n in nodes {
         text.push_str(&n.text);
         breaks.extend_from_slice(&n.word_breaks);
+        words.push(n.text.to_string());
     }
-    (text, breaks)
+    (text, breaks, words)
 }
 
 pub struct Engine {
@@ -134,6 +145,8 @@ pub struct Engine {
     cursor: usize,
     page: usize,
     breaks: Vec<usize>,
+    /// 本次候选里整句候选的分词，供选词时逐个词学习。
+    sentence_words: HashMap<String, Vec<String>>,
 }
 
 impl Engine {
@@ -148,6 +161,7 @@ impl Engine {
             cursor: 0,
             page: 0,
             breaks: Vec::new(),
+            sentence_words: HashMap::new(),
         }
     }
 
@@ -401,8 +415,20 @@ impl Engine {
     }
 
     fn learn(&mut self, c: &Candidate) {
-        if self.options.user_learning && c.kind != CandidateKind::Phrase {
-            self.user.record(&c.text);
+        if !self.options.user_learning || c.kind == CandidateKind::Phrase {
+            return;
+        }
+        self.user.record(&c.text);
+        if c.kind == CandidateKind::Sentence {
+            // 整句候选：同时学习组成它的词（下次这些词和整句都会获得加成），
+            // 避免只记整句文本、却在解码时永远查不到加成的情况。
+            if let Some(words) = self.sentence_words.get(&c.text).cloned() {
+                for w in words {
+                    if w.chars().count() >= 2 {
+                        self.user.record(&w);
+                    }
+                }
+            }
         }
     }
 
@@ -412,6 +438,7 @@ impl Engine {
         self.breaks.clear();
         self.cursor = 0;
         self.page = 0;
+        self.sentence_words.clear();
     }
 
     // -----------------------------------------------------------------------
@@ -423,6 +450,7 @@ impl Engine {
         self.breaks.clear();
         self.cursor = 0;
         self.page = 0;
+        self.sentence_words.clear();
 
         let (norm, boundaries) = normalize_with_boundaries(&self.input);
         if norm.is_empty() {
@@ -447,7 +475,7 @@ impl Engine {
         // 2) 整句解码（词网格 + 束搜索），同时得到首词候选
         let decoded = self.decode(&norm, &boundaries);
         self.breaks = decoded.best_breaks;
-        let best_cn_score = decoded.sentences.first().map(|(_, s)| *s).unwrap_or(f64::NEG_INFINITY);
+        let best_cn_score = decoded.sentences.first().map(|s| s.score).unwrap_or(f64::NEG_INFINITY);
 
         // 2.5) 英文整词精确匹配（中英混打：github → GitHub、hello → hello）
         // 中文整句很差（如 hello/ok/good）时排到最前；中文有像样整句（women→我们、beijing→北京）时排在整句之后。
@@ -464,10 +492,19 @@ impl Engine {
             }
             // 中文整句明显不成立（hello→和玲珑 之类），不展示这些噪声整句
         } else {
-            for (text, score) in decoded.sentences {
-                if seen.insert(text.clone()) {
-                    self.candidates.push(Candidate { text, kind: CandidateKind::Sentence, comment: None, score });
+            for s in decoded.sentences {
+                if !seen.insert(s.text.clone()) {
+                    continue;
                 }
+                let mut score = s.score;
+                // 之前选过的整句优先（用户习惯）。
+                if self.options.user_learning {
+                    score += self.user.boost(&s.text, self.options.user_boost);
+                }
+                if s.words.len() >= 2 {
+                    self.sentence_words.insert(s.text.clone(), s.words);
+                }
+                self.candidates.push(Candidate { text: s.text, kind: CandidateKind::Sentence, comment: None, score });
             }
         }
         if !promote_en {
@@ -478,23 +515,31 @@ impl Engine {
             }
         }
 
-        // 3) 词候选与单字候选（从输入起点能匹配到的词）
-        let mut words: Vec<Candidate> = decoded
+        // 3) 词候选与单字候选（从输入起点能匹配到的词）：按真实分数混排，
+        //    不再把所有多字词都排在单字前面（否则 jintian 会把冷僻的「金田」排在「进/今」前面）。
+        let mut wordish: Vec<Candidate> = decoded
             .words
             .into_iter()
             .map(|w| Candidate { text: w.text, kind: CandidateKind::Word, comment: None, score: w.score })
+            .chain(decoded.chars.into_iter().map(|w| {
+                Candidate { text: w.text, kind: CandidateKind::Char, comment: None, score: w.score }
+            }))
             .collect();
-        let chars: Vec<Candidate> = decoded
-            .chars
-            .into_iter()
-            .map(|w| Candidate { text: w.text, kind: CandidateKind::Char, comment: None, score: w.score })
-            .collect();
-        words.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
-        let mut chars = chars;
-        chars.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
-        for c in words.into_iter().chain(chars.into_iter()) {
+        wordish.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+        let best_wordish = wordish.first().map(|c| c.score).unwrap_or(f64::NEG_INFINITY);
+        let min_keep = self.page_size();
+        let mut kept = 0usize;
+        for c in wordish {
+            if seen.contains(&c.text) {
+                continue;
+            }
+            // 低于最佳词候选一截的冷僻同音词直接丢掉；但至少保留够一页
+            if kept >= min_keep && c.score < best_wordish - JUNK_CUTOFF {
+                continue;
+            }
             if seen.insert(c.text.clone()) {
                 self.candidates.push(c);
+                kept += 1;
             }
         }
 
@@ -545,7 +590,12 @@ impl Engine {
                 }
                 if pos == 0 {
                     for m in &matches {
-                        let target = if m.text.chars().count() <= 1 { &mut first_chars } else { &mut first_words };
+                        let is_char = m.text.chars().count() <= 1;
+                        // 单字候选必须覆盖完整音节（或整个输入）；否则简拼 bjdx 会匹配出一堆「把/被/不」。
+                        if is_char && !m.all_full && m.end != n {
+                            continue;
+                        }
+                        let target = if is_char { &mut first_chars } else { &mut first_words };
                         let score = m.score + if m.end == n { EXACT_WORD_BONUS } else { 0.0 };
                         match target.get(m.text.as_ref()) {
                             Some(old) if old.score >= score => {}
@@ -562,10 +612,14 @@ impl Engine {
             let states = std::mem::take(&mut buckets[pos]);
             let t1 = std::time::Instant::now();
             for st in &states {
+                let prev_text: Option<&Rc<str>> = st.path.as_ref().map(|p| &p.text);
                 for m in matches {
                     let mut add = m.score;
                     if m.end == n && m.all_full && st.path.is_none() {
                         add += EXACT_WORD_BONUS;
+                    }
+                    if let Some(prev) = prev_text {
+                        add += self.lexicon.bigram_bonus(prev, &m.text);
                     }
                     let path = Some(Rc::new(PathNode { prev: st.path.clone(), text: m.text.clone(), end: m.end, word_breaks: m.breaks.clone() }));
                     buckets[m.end].push(BeamState { score: st.score + add, path });
@@ -581,13 +635,19 @@ impl Engine {
         }
 
         let mut finals = std::mem::take(&mut buckets[n]);
+        // 句末二元语法：句尾词接 EOS 的概率（「吧」比「把」更常出现在句末）。
+        for st in &mut finals {
+            if let Some(p) = st.path.as_ref() {
+                st.score += self.lexicon.bigram_bonus(&p.text, "");
+            }
+        }
         finals.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
-        let mut sentences: Vec<(String, f64)> = Vec::new();
+        let mut sentences: Vec<SentenceOut> = Vec::new();
         let mut best_breaks = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         let mut best_score = f64::NEG_INFINITY;
         for st in finals {
-            let (text, breaks) = collect_path(&st.path);
+            let (text, breaks, words) = collect_path(&st.path);
             if seen.insert(text.clone()) {
                 if sentences.is_empty() {
                     best_score = st.score;
@@ -596,7 +656,7 @@ impl Engine {
                     // 分差过大的备选整句没有参考价值，直接丢弃
                     continue;
                 }
-                sentences.push((text, st.score));
+                sentences.push(SentenceOut { text, score: st.score, words });
                 if sentences.len() >= self.options.sentence_limit.max(1) {
                     break;
                 }

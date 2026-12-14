@@ -21,8 +21,15 @@ if [ ! -f "$ROOT/data/lexicon.bin" ]; then
     if [ ! -f "$ROOT/.cache/rime-ice/cn_dicts/base.dict.yaml" ]; then
         "$ROOT/scripts/fetch-lexicon.sh"
     fi
+    CORPUS_ARGS=()
+    if [ ! -s "$ROOT/.cache/corpus/corpus_all.txt" ]; then
+        "$ROOT/scripts/fetch-corpus.sh" || true
+    fi
+    if [ -s "$ROOT/.cache/corpus/corpus_all.txt" ]; then
+        CORPUS_ARGS=(--corpus "$ROOT/.cache/corpus/corpus_all.txt")
+    fi
     echo "==> 构建词库快照"
-    "$ROOT/target/release/rstype-dict" build --rime-dir "$ROOT/.cache/rime-ice" --out "$ROOT/data/lexicon.bin" --no-tencent
+    "$ROOT/target/release/rstype-dict" build --rime-dir "$ROOT/.cache/rime-ice" --out "$ROOT/data/lexicon.bin" --no-tencent "${CORPUS_ARGS[@]}"
 fi
 mkdir -p "$PREFIX/share/rstype"
 cp -f "$ROOT/data/lexicon.bin" "$PREFIX/share/rstype/lexicon.bin"

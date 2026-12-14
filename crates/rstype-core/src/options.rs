@@ -66,7 +66,7 @@ pub struct Options {
     pub beam_width: usize,
     /// 是否启用用户词频学习。
     pub user_learning: bool,
-    /// 用户词频加成系数。
+    /// 用户词频加成系数：一次选词的加成 ≈ ln(2)*k，足够让选过的词下次排到同音词最前。
     pub user_boost: f64,
     /// 模糊音总开关与分组。
     pub fuzzy_enabled: bool,
@@ -82,7 +82,7 @@ impl Default for Options {
             sentence_limit: 3,
             beam_width: 12,
             user_learning: true,
-            user_boost: 0.8,
+            user_boost: 7.0,
             fuzzy_enabled: false,
             fuzzy: FuzzyOptions::default(),
         }

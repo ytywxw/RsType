@@ -21,7 +21,7 @@ use std::path::Path;
 use crate::syllable;
 
 pub const MAGIC: &[u8; 4] = b"RSTL";
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NodeSpan {
@@ -59,6 +59,25 @@ pub struct Lexicon {
     entries: Vec<Entry>,
     blob: Vec<u8>,
     en: Vec<EnWord>,
+    /// 词二元语法加成（按 (prev,next) 的 64 位哈希升序）：值 >= 0，
+    /// 表示相对 unigram 的对数概率增量；未出现的词对按回退处理（加成为 0）。
+    bigrams: Vec<(u64, f32)>,
+}
+
+/// 词对哈希（FNV-1a 64）。`next` 为空串表示句末（EOS）。
+pub fn bigram_hash(prev: &str, next: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in prev.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h ^= 0x1f;
+    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    for &b in next.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
 }
 
 impl Lexicon {
@@ -143,7 +162,14 @@ impl Lexicon {
             let key = text.to_ascii_lowercase();
             en.push(EnWord { text, key, weight });
         }
-        Ok(Self { nodes, children, entries, blob, en })
+        let bigram_count = r.u32()? as usize;
+        let mut bigrams = Vec::with_capacity(bigram_count);
+        for _ in 0..bigram_count {
+            let key = u64::from_le_bytes(r.take(8)?.try_into().unwrap());
+            let bonus = f32::from_le_bytes(r.take(4)?.try_into().unwrap());
+            bigrams.push((key, bonus));
+        }
+        Ok(Self { nodes, children, entries, blob, en, bigrams })
     }
 
     /// 序列化为快照字节。
@@ -188,6 +214,11 @@ impl Lexicon {
         out.extend_from_slice(&blob);
         out.extend_from_slice(&(self.en.len() as u32).to_le_bytes());
         out.extend_from_slice(&en_meta);
+        out.extend_from_slice(&(self.bigrams.len() as u32).to_le_bytes());
+        for (key, bonus) in &self.bigrams {
+            out.extend_from_slice(&key.to_le_bytes());
+            out.extend_from_slice(&bonus.to_le_bytes());
+        }
         out
     }
 
@@ -225,6 +256,7 @@ impl Lexicon {
             + self.entries.len() * std::mem::size_of::<Entry>()
             + self.blob.len()
             + self.en.iter().map(|w| w.text.len() * 2 + std::mem::size_of::<EnWord>()).sum::<usize>()
+            + self.bigrams.len() * std::mem::size_of::<(u64, f32)>()
     }
 
     #[inline]
@@ -298,6 +330,23 @@ impl Lexicon {
         out
     }
 
+    /// 词对 (prev, next) 的二元语法加成；`next == ""` 表示句末。未收录返回 0。
+    pub fn bigram_bonus(&self, prev: &str, next: &str) -> f64 {
+        if self.bigrams.is_empty() {
+            return 0.0;
+        }
+        let key = bigram_hash(prev, next);
+        match self.bigrams.binary_search_by_key(&key, |x| x.0) {
+            Ok(i) => self.bigrams[i].1 as f64,
+            Err(_) => 0.0,
+        }
+    }
+
+    #[inline]
+    pub fn bigram_count(&self) -> usize {
+        self.bigrams.len()
+    }
+
     /// 供评测/自检用：按精确音节序列查词条（返回 (text, weight)，按权重降序）。
     pub fn lookup_exact(&self, syllables: &[u16]) -> Vec<(&str, u32)> {
         let mut node = self.root();
@@ -332,6 +381,7 @@ pub struct Builder {
     nodes: Vec<BuildNode>,
     child_index: HashMap<(u32, u16), u32>,
     en: Vec<EnWord>,
+    bigrams: Vec<(u64, f32)>,
 }
 
 impl Default for Builder {
@@ -346,7 +396,13 @@ impl Builder {
             nodes: vec![BuildNode { children: Vec::new(), entries: Vec::new() }],
             child_index: HashMap::new(),
             en: Vec::new(),
+            bigrams: Vec::new(),
         }
+    }
+
+    /// 设置词二元语法表（(prev,next) 哈希 → 对数概率加成）。
+    pub fn set_bigrams(&mut self, bigrams: Vec<(u64, f32)>) {
+        self.bigrams = bigrams;
     }
 
     /// 插入一个英文词（同一小写 key 保留权重最高、字母顺序最靠前的写法）。
@@ -413,6 +469,19 @@ impl Builder {
         }
         self.en.sort_by(|a, b| a.key.cmp(&b.key).then_with(|| a.text.cmp(&b.text)));
         let en = std::mem::take(&mut self.en);
+        self.bigrams.sort_unstable_by_key(|x| x.0);
+        // 哈希碰撞（概率极低）时保留更大的加成
+        let mut bigrams: Vec<(u64, f32)> = Vec::with_capacity(self.bigrams.len());
+        for (k, v) in self.bigrams.drain(..) {
+            match bigrams.last_mut() {
+                Some(last) if last.0 == k => {
+                    if v > last.1 {
+                        last.1 = v;
+                    }
+                }
+                _ => bigrams.push((k, v)),
+            }
+        }
         for bn in &self.nodes {
             let child_start = children.len() as u32;
             for &(syl, node) in &bn.children {
@@ -439,7 +508,7 @@ impl Builder {
                 entry_len: bn.entries.len() as u16,
             });
         }
-        Lexicon { nodes, children, entries, blob, en }
+        Lexicon { nodes, children, entries, blob, en, bigrams }
     }
 }
 
@@ -506,5 +575,23 @@ mod tests {
         let ni = lex2.child_exact(0, id_of("ni").unwrap()).unwrap();
         let kids = lex2.children_with_prefix(ni, "h");
         assert!(kids.iter().any(|(syl, _)| syllable::name_of(*syl) == "hao"));
+    }
+
+    #[test]
+    fn bigram_roundtrip_and_lookup() {
+        let mut b = Builder::new();
+        b.insert("公园", &s("gong yuan"), 1000);
+        b.insert("吧", &s("ba"), 500);
+        b.set_bigrams(vec![
+            (bigram_hash("公园", "吧"), 1.25),
+            (bigram_hash("吧", ""), 2.5),
+        ]);
+        let lex = b.finish();
+        let bytes = lex.to_bytes();
+        let lex2 = Lexicon::from_bytes(&bytes).unwrap();
+        assert_eq!(lex2.bigram_count(), 2);
+        assert!((lex2.bigram_bonus("公园", "吧") - 1.25).abs() < 1e-6);
+        assert!((lex2.bigram_bonus("吧", "") - 2.5).abs() < 1e-6);
+        assert_eq!(lex2.bigram_bonus("公园", "把"), 0.0);
     }
 }

@@ -9,7 +9,7 @@
 //! 仅使用标准库，不依赖 YAML 解析器：rime 词库正文就是 `词<TAB>拼音<TAB>权重` 的 TSV，
 //! 解析 `...` 之后的每一行即可（这也是 rime 词库格式的稳定部分）。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -32,6 +32,12 @@ const DEFAULT_EN_WEIGHT: u32 = 1000;
 /// 字表（8105）里的字频来自 25 亿字语料，量级与词库（base/ext）的词频不一致（约大一个数量级）。
 /// 不缩放会让「中+个」这类二字拆分在打分时压过真正的词（如 zhongg 时「中国」输给「中个」）。
 const CHAR_TABLE_SCALE: f64 = 0.1;
+/// 二元语法：句末 EOS 的基础概率（约每 17 个词出现一次句末）。
+const EOS_PU: f64 = 0.06;
+/// 二元语法加成上限（避免语料稀疏造成的极端值）。
+const BIGRAM_CAP: f64 = 3.0;
+/// 词库 unigram 的分母（与 rstype-core 的 LN_TOTAL = ln(1e8) 保持一致）。
+const UNIGRAM_TOTAL: f64 = 1.0e8;
 
 #[derive(Default, Debug)]
 struct Stats {
@@ -42,6 +48,10 @@ struct Stats {
     cn_skipped_no_tab: usize,
     en_inserted: usize,
     en_skipped: usize,
+    corpus_chars: usize,
+    bigram_tokens: usize,
+    bigram_pairs: usize,
+    bigram_kept: usize,
 }
 
 fn main() -> ExitCode {
@@ -62,7 +72,7 @@ fn main() -> ExitCode {
             }
         },
         _ => {
-            eprintln!("用法:\n  rstype-dict build --rime-dir <rime-ice 目录> --out <lexicon.bin> [--no-en] [--no-tencent]\n  rstype-dict check <lexicon.bin>");
+            eprintln!("用法:\n  rstype-dict build --rime-dir <rime-ice 目录> --out <lexicon.bin> [--corpus <语料.txt>] [--no-en] [--no-tencent]\n  rstype-dict check <lexicon.bin>");
             ExitCode::FAILURE
         }
     }
@@ -73,6 +83,8 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     let mut out: Option<PathBuf> = None;
     let mut with_en = true;
     let mut with_tencent = true;
+    let mut corpus: Option<PathBuf> = None;
+    let mut min_bigram: u32 = 2;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -82,6 +94,14 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
             }
             "--out" => {
                 out = args.get(i + 1).map(PathBuf::from);
+                i += 2;
+            }
+            "--corpus" => {
+                corpus = args.get(i + 1).map(PathBuf::from);
+                i += 2;
+            }
+            "--min-bigram" => {
+                min_bigram = args.get(i + 1).and_then(|x| x.parse().ok()).unwrap_or(2);
                 i += 2;
             }
             "--no-en" => {
@@ -97,13 +117,21 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     }
     let rime_dir = rime_dir.ok_or("缺少 --rime-dir")?;
     let out = out.ok_or("缺少 --out")?;
-    build(&rime_dir, &out, with_en, with_tencent)
+    build(&rime_dir, &out, with_en, with_tencent, corpus.as_deref(), min_bigram)
 }
 
-fn build(rime_dir: &Path, out: &Path, with_en: bool, with_tencent: bool) -> Result<(), String> {
+fn build(
+    rime_dir: &Path,
+    out: &Path,
+    with_en: bool,
+    with_tencent: bool,
+    corpus: Option<&Path>,
+    min_bigram: u32,
+) -> Result<(), String> {
     let t0 = Instant::now();
     let mut builder = Builder::new();
     let mut stats = Stats::default();
+    let mut weights: HashMap<String, u32> = HashMap::new();
 
     for rel in DEFAULT_CN_DICTS {
         if *rel == "cn_dicts/tencent.dict.yaml" && !with_tencent {
@@ -114,7 +142,21 @@ fn build(rime_dir: &Path, out: &Path, with_en: bool, with_tencent: bool) -> Resu
             eprintln!("跳过（不存在）: {}", path.display());
             continue;
         }
-        load_cn_dict(&path, &mut builder, &mut stats)?;
+        load_cn_dict(&path, &mut builder, &mut stats, &mut weights)?;
+    }
+    if let Some(corpus_path) = corpus {
+        let t_c = Instant::now();
+        let bigrams = train_bigrams(corpus_path, &weights, min_bigram, &mut stats)?;
+        builder.set_bigrams(bigrams);
+        println!(
+            "  语料 {}：汉字 {}，词 {}，词对 {}（保留 {}），耗时 {:.1}s",
+            corpus_path.display(),
+            stats.corpus_chars,
+            stats.bigram_tokens,
+            stats.bigram_pairs,
+            stats.bigram_kept,
+            t_c.elapsed().as_secs_f64()
+        );
     }
     if with_en {
         for rel in DEFAULT_EN_DICTS {
@@ -137,10 +179,11 @@ fn build(rime_dir: &Path, out: &Path, with_en: bool, with_tencent: bool) -> Resu
         stats.files_loaded, stats.lines, stats.cn_inserted, stats.cn_skipped_bad_code, stats.en_inserted
     );
     println!(
-        "  词库节点 {}，词条 {}，英文 {}，blob {:.1} MB，文件 {:.1} MB",
+        "  词库节点 {}，词条 {}，英文 {}，二元语法 {}，blob {:.1} MB，文件 {:.1} MB",
         lex.node_count(),
         lex.entry_count(),
         lex.en_count(),
+        lex.bigram_count(),
         lex.blob_size() as f64 / 1_048_576.0,
         size as f64 / 1_048_576.0
     );
@@ -153,7 +196,12 @@ fn read_body(path: &Path) -> io::Result<String> {
     Ok(text)
 }
 
-fn load_cn_dict(path: &Path, builder: &mut Builder, stats: &mut Stats) -> Result<(), String> {
+fn load_cn_dict(
+    path: &Path,
+    builder: &mut Builder,
+    stats: &mut Stats,
+    weights: &mut HashMap<String, u32>,
+) -> Result<(), String> {
     let text = read_body(path).map_err(|e| format!("读取 {} 失败: {e}", path.display()))?;
     stats.files_loaded += 1;
     let scale = if path.to_string_lossy().contains("8105") { CHAR_TABLE_SCALE } else { 1.0 };
@@ -206,6 +254,11 @@ fn load_cn_dict(path: &Path, builder: &mut Builder, stats: &mut Stats) -> Result
             continue;
         }
         builder.insert(word, &syllables, weight);
+        // 记录文本 → 最大权重，供二元语法计算 P(unigram) 使用
+        let w = weights.entry(word.to_string()).or_insert(0);
+        if weight > *w {
+            *w = weight;
+        }
         inserted += 1;
     }
     stats.cn_inserted += inserted;
@@ -255,12 +308,186 @@ fn load_en_dict(path: &Path, builder: &mut Builder, stats: &mut Stats) -> Result
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// 词二元语法训练（语料 → 词对加成）
+// ---------------------------------------------------------------------------
+
+fn is_han(c: char) -> bool {
+    matches!(c as u32, 0x4e00..=0x9fff | 0x3400..=0x4dbf)
+}
+
+/// 用词库权重对一段纯汉字做 Viterbi 分词（最大化 sum ln(weight+1)）。
+fn segment_han(run: &[char], weights: &HashMap<String, u32>, out: &mut Vec<String>) {
+    let n = run.len();
+    if n == 0 {
+        return;
+    }
+    const MAX_LEN: usize = 8;
+    let mut best = vec![f64::NEG_INFINITY; n + 1];
+    let mut next = vec![0usize; n + 1];
+    let mut buf = String::new();
+    best[n] = 0.0;
+    for i in (0..n).rev() {
+        buf.clear();
+        let max_j = (i + MAX_LEN).min(n);
+        for j in i..max_j {
+            buf.push(run[j]);
+            let len = j + 1 - i;
+            let w = if len == 1 {
+                // 单字都可用（词库里有就用词库权重，没有也允许切分）
+                weights.get(&buf).copied().unwrap_or(100) as f64
+            } else {
+                match weights.get(&buf) {
+                    Some(&w) => w as f64,
+                    None => continue,
+                }
+            };
+            let cand = (w + 1.0).ln() + best[j + 1];
+            if cand > best[i] {
+                best[i] = cand;
+                next[i] = j + 1;
+            }
+        }
+        if best[i].is_finite() {
+            continue;
+        }
+        // 兜底：单字
+        best[i] = best[i + 1];
+        next[i] = i + 1;
+    }
+    let mut i = 0;
+    while i < n {
+        let j = next[i].max(i + 1);
+        out.push(run[i..j].iter().collect());
+        i = j;
+    }
+}
+
+fn train_bigrams(
+    path: &Path,
+    weights: &HashMap<String, u32>,
+    min_count: u32,
+    stats: &mut Stats,
+) -> Result<Vec<(u64, f32)>, String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("读取语料 {} 失败: {e}", path.display()))?;
+
+    let mut ids: HashMap<String, u32> = HashMap::new();
+    let mut id_text: Vec<String> = vec![String::new()]; // 0 = EOS
+    let mut counts: Vec<u32> = vec![0]; // 每个词的总出现次数
+    let mut pair_counts: HashMap<u64, u32> = HashMap::new();
+    let mut tokens: u64 = 0;
+
+    let mut intern = |word: &str, ids: &mut HashMap<String, u32>, id_text: &mut Vec<String>| -> u32 {
+        if let Some(&id) = ids.get(word) {
+            return id;
+        }
+        let id = id_text.len() as u32;
+        id_text.push(word.to_string());
+        ids.insert(word.to_string(), id);
+        id
+    };
+
+    let mut run: Vec<char> = Vec::new();
+    let mut words: Vec<String> = Vec::new();
+    let flush = |run: &mut Vec<char>,
+                 words: &mut Vec<String>,
+                 counts: &mut Vec<u32>,
+                 pair_counts: &mut HashMap<u64, u32>,
+                 ids: &mut HashMap<String, u32>,
+                 id_text: &mut Vec<String>,
+                 tokens: &mut u64| {
+        if run.is_empty() {
+            return;
+        }
+        words.clear();
+        segment_han(run, weights, words);
+        run.clear();
+        let mut prev_id: u32 = 0;
+        for w in words.iter() {
+            let id = intern(w, ids, id_text);
+            if counts.len() <= id as usize {
+                counts.resize(id as usize + 1, 0);
+            }
+            counts[id as usize] += 1;
+            *tokens += 1;
+            if prev_id != 0 {
+                *pair_counts.entry(((prev_id as u64) << 32) | id as u64).or_insert(0) += 1;
+            }
+            prev_id = id;
+        }
+        // 句末词对（词, EOS）
+        if prev_id != 0 {
+            *pair_counts.entry(((prev_id as u64) << 32) | 0u64).or_insert(0) += 1;
+        }
+    };
+
+    for ch in text.chars() {
+        if is_han(ch) {
+            run.push(ch);
+            stats.corpus_chars += 1;
+        } else {
+            flush(&mut run, &mut words, &mut counts, &mut pair_counts, &mut ids, &mut id_text, &mut tokens);
+        }
+    }
+    flush(&mut run, &mut words, &mut counts, &mut pair_counts, &mut ids, &mut id_text, &mut tokens);
+    stats.bigram_tokens = tokens as usize;
+    stats.bigram_pairs = pair_counts.len();
+
+    let mut out: Vec<(u64, f32)> = Vec::with_capacity(pair_counts.len());
+    for (&key, &c) in pair_counts.iter() {
+        if c < min_count {
+            continue;
+        }
+        let a = (key >> 32) as usize;
+        let b = (key & 0xffff_ffff) as usize;
+        let ca = counts.get(a).copied().unwrap_or(0) as f64;
+        if ca <= 0.0 {
+            continue;
+        }
+        // 加 1 平滑的条件概率 P(b|a) = c / (C(a) + 1)
+        let p_bi = c as f64 / (ca + 1.0);
+        let pu = if b == 0 {
+            EOS_PU
+        } else {
+            let w = weights.get(&id_text[b]).copied().unwrap_or(100) as f64;
+            (w + 1.0) / UNIGRAM_TOTAL
+        };
+        let r = p_bi / pu;
+        let mut bonus = (1.0 + r).ln();
+        if !bonus.is_finite() || bonus < 0.0 {
+            bonus = 0.0;
+        }
+        if bonus > BIGRAM_CAP {
+            bonus = BIGRAM_CAP;
+        }
+        if bonus <= 1e-4 {
+            continue;
+        }
+        out.push((
+            rstype_core::lexicon::bigram_hash(&id_text[a], &id_text[b]),
+            bonus as f32,
+        ));
+    }
+    out.sort_unstable_by(|x, y| y.1.partial_cmp(&x.1).unwrap_or(std::cmp::Ordering::Equal));
+    // 上限 40 万条，按加成从高到低截断
+    out.truncate(400_000);
+    out.sort_unstable_by_key(|x| x.0);
+    stats.bigram_kept = out.len();
+    Ok(out)
+}
+
 fn cmd_check(args: &[String]) -> Result<(), String> {
     let path = args.first().ok_or("缺少 lexicon.bin 路径")?;
     let t0 = Instant::now();
     let lex = Lexicon::load(Path::new(path)).map_err(|e| format!("加载 {path} 失败: {e}"))?;
     println!("加载成功: {path}");
-    println!("  节点 {}，词条 {}，英文 {}", lex.node_count(), lex.entry_count(), lex.en_count());
+    println!(
+        "  节点 {}，词条 {}，英文 {}，二元语法 {}",
+        lex.node_count(),
+        lex.entry_count(),
+        lex.en_count(),
+        lex.bigram_count()
+    );
     println!("  耗时 {:.0} ms", t0.elapsed().as_secs_f64() * 1000.0);
 
     // 抽样自检
@@ -274,6 +501,9 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
     let _ = checks;
     let en = lex.en_exact("github");
     println!("  github -> {:?}", en.map(|w| (&w.text, w.weight)));
+    for (a, b) in [("公园", "吧"), ("公园", "把"), ("该", "上班"), ("盖", "上"), ("盖", "办"), ("是", "用"), ("使用", "什么")] {
+        println!("  bigram({a},{b}) = {:.3}", lex.bigram_bonus(a, b));
+    }
     // 音节表完整性
     let mut missing: HashSet<&str> = HashSet::new();
     for s in syllable::SYLLABLES {

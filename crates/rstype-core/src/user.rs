@@ -82,10 +82,10 @@ impl UserModel {
         self.dirty = true;
     }
 
-    /// 对候选词的对数加成。
+    /// 对候选词的对数加成（上限 12，避免长期累积把其他同音词彻底压死）。
     pub fn boost(&self, word: &str, k: f64) -> f64 {
         match self.counts.get(word) {
-            Some((w, _)) if *w > 0.0 => (1.0 + w).ln() * k,
+            Some((w, _)) if *w > 0.0 => ((1.0 + w).ln() * k).min(12.0),
             _ => 0.0,
         }
     }
