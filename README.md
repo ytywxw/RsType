@@ -20,7 +20,7 @@ M0 技术验证完成，v0.1 MVP 的"能日用"主干已跑通：**在银河麒�
 | `crates/rstype-cli`：`type` / `demo` / `bench` / `doctor` | ✅ 完成 |
 | `addon/`：fcitx5 插件（按键映射、中文标点、单按 Shift 切中英、候选条 UI、鼠标选词） | ✅ 完成，已加载运行 |
 | `themes/rstype` 与 `themes/rstype-dark`：简约浅色 / 暗色候选窗主题 | ✅ 第一版 |
-| `scripts/e2e-dbus-test.sh`：经 fcitx5 portal D-Bus 前端的真实端到端测试 | ✅ 10/10 通过 |
+| `scripts/e2e-dbus-test.sh`：独立临时 D-Bus 总线上、经 fcitx5 portal 前端的真实端到端测试（隔离用户词库） | ✅ 10/10 通过（`cargo test` 15+3+1、`rstype-cli demo` 10/10） |
 | 设置窗口（Slint）、状态栏、安装包（deb）、Shift 双击互译、翻译/语音/同步等 | ⏳ 待后续里程碑（见规划文档 §9） |
 
 ### 实测指标（本机 Kylin V10 SP1，词库 42MB / 89 万词条）
@@ -28,6 +28,32 @@ M0 技术验证完成，v0.1 MVP 的"能日用"主干已跑通：**在银河麒�
 - 词库加载：约 145 ms
 - 逐键延迟（20 字长句）：P50 3.7 ms、P90 9.9 ms、P99 14.3 ms
 - 首候选示例：`xiangquzijieshangban` → 想去字节上班；`zhongg` → 中国；`bjdx` → 北京大学；`github` → GitHub；`xi'an` → 西安
+- 2026-12-14 修正：字表（8105）字频与词库词频量级不一致（约 10 倍），导致 `zhongg` 时「中+个」压过「中国」；已对字表权重做 0.1 缩放，`rstype-cli demo` 10/10。
+
+## ⚠ 关于 fcitx5 安装位置（重要）
+
+- **apt 源里的 `fcitx5` 包是 2020-01 的 4.99.0 快照**（`0.0~git20200128+ds1-3`），缺少现代 5.x 的 ABI 与模块，**不能加载 RsType，也不能当日常输入法用**。如果之前执行过 `apt install fcitx5`，请卸载：
+  ```bash
+  sudo apt remove --purge fcitx5 fcitx5-data fcitx5-modules libfcitx5core5 libfcitx5config5 libfcitx5utils1
+  ```
+- 当前可用的 **fcitx5 5.1.12** 是从源码编译安装在 `~/.local` 的（`~/.local/bin/fcitx5`，库在 `~/.local/lib/x86_64-linux-gnu`，二进制带 RUNPATH 可直接运行）；**不要删除 `~/.local` 下的 fcitx5、`~/.local/lib/x86_64-linux-gnu/fcitx5/librstype.so`、`~/.local/share/rstype/lexicon.bin`**。
+- RsType 插件 `librstype.so` 依赖 fcitx5 5.1.x 的库（`libFcitx5Core.so.7` / `libFcitx5Utils.so.2`），与 4.99 的库（`.so.5` / `.so.1`）不兼容。
+
+## 切到 RsType（把桌面从 fcitx4 换到 fcitx5）
+
+Kylin V10 默认用 fcitx4 并已设置 `GTK_IM_MODULE=fcitx`、`QT_IM_MODULE=fcitx`、`XMODIFIERS=@im=fcitx`；fcitx5 自带 `fcitx4frontend` 兼容层（服务名 `org.fcitx.Fcitx-0`），可继续复用系统里已装的 fcitx4 GTK/Qt 输入法模块，无需另装 fcitx5 前端。
+
+```bash
+# 用户级切换（不需要 sudo，可回滚）：禁用 fcitx4 自启、写 RsType 自启与启动器、停 fcitx4 并启动 fcitx5
+./scripts/switch-desktop.sh enable
+# 查看状态
+./scripts/switch-desktop.sh status
+# 回滚到 fcitx4
+./scripts/switch-desktop.sh disable
+```
+
+切换后：在任意输入框按 **Ctrl+Space** 切到「RsType 输入法」；Chromium / Electron / VS Code 等程序需完全退出重开。
+可选（仅以后做 emoji 功能时需要）：`sudo apt install fonts-noto-color-emoji`。
 
 ## 快速开始（开发环境 / 用户目录安装）
 
@@ -51,8 +77,9 @@ cmake -S addon -B .cache/build-addon -G Ninja \
   -DRSTYPE_CORE_LIB="$PWD/target/release/librstype_ffi.a"
 ninja -C .cache/build-addon install
 
-# 4) 写 fcitx5 用户配置（profile / classicui.conf，参考 scripts/install-dev.sh）
+# 4) 构建安装插件 + 写 fcitx5 用户配置（profile / classicui.conf）
 ./scripts/install-dev.sh
+#    如需把当前桌面会话切到 RsType：./scripts/switch-desktop.sh enable
 
 # 5) 运行私有 fcitx5 并做端到端验证
 ./scripts/e2e-dbus-test.sh

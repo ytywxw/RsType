@@ -5,24 +5,67 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CACHE="$ROOT/.cache"
 export LD_LIBRARY_PATH="$HOME/.local/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+mkdir -p "$CACHE"
 
 # 编译测试客户端
-mkdir -p "$CACHE"
 CLIENT="$CACHE/dbus_client"
 gcc -O2 -Wall -I"$CACHE/sysroot/usr/include" "$ROOT/tools/e2e/dbus_client.c" \
     -L/lib/x86_64-linux-gnu -l:libsystemd.so.0 -o "$CLIENT" || exit 1
 
-# 启动私有 fcitx5
-"$HOME/.local/bin/fcitx5" -r -D > "$CACHE/fcitx5-e2e.log" 2>&1 &
+# 独立的临时 D-Bus 会话总线（不启用 service activation，不碰桌面的会话总线，
+# 避免与正在运行的 fcitx4 / 其他 fcitx5 实例互相抢名字导致用例偶发失败）
+BUS_SOCK="$CACHE/e2e-bus.sock"
+rm -f "$BUS_SOCK"
+BUS_CONF="$CACHE/e2e-bus.conf"
+cat > "$BUS_CONF" <<'BUSCONF'
+<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <listen>unix:path=BUS_SOCK_PLACEHOLDER</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+BUSCONF
+sed -i "s|BUS_SOCK_PLACEHOLDER|$BUS_SOCK|" "$BUS_CONF"
+BUS_INFO="$(dbus-daemon --config-file="$BUS_CONF" --fork --print-address=1 --print-pid=1)" || { echo "dbus-daemon 启动失败"; exit 1; }
+export DBUS_SESSION_BUS_ADDRESS="$(echo "$BUS_INFO" | head -1)"
+BUS_PID="$(echo "$BUS_INFO" | tail -1)"
+unset DBUS_SESSION_BUS_PID 2>/dev/null || true
+# 防止 fcitx5 / 子进程去激活桌面 portal
+export XDG_CURRENT_DESKTOP=rstype-test
+
+# 隔离用户词库：测试前后备份/恢复，避免选词学习污染真实用户模型
+USER_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/rstype"
+mkdir -p "$USER_DIR"
+USER_TSV="$USER_DIR/user.tsv"
+USER_BAK="$CACHE/e2e-user.tsv.bak"
+if [ -f "$USER_TSV" ]; then mv -f "$USER_TSV" "$USER_BAK"; else rm -f "$USER_BAK"; fi
+restore_user() {
+    rm -f "$USER_TSV"
+    if [ -f "$USER_BAK" ]; then mv -f "$USER_BAK" "$USER_TSV"; fi
+}
+
+# 启动私有 fcitx5（禁用 xim：X11 上 XIM 名被桌面的 fcitx4 占着，测试走 D-Bus 前端）
+"$HOME/.local/bin/fcitx5" -r -D --disable xim > "$CACHE/fcitx5-e2e.log" 2>&1 &
 FCITX_PID=$!
-trap 'kill $FCITX_PID 2>/dev/null; wait $FCITX_PID 2>/dev/null' EXIT
+cleanup() {
+    kill $FCITX_PID 2>/dev/null; wait $FCITX_PID 2>/dev/null
+    restore_user
+    kill $BUS_PID 2>/dev/null
+    rm -f "$BUS_SOCK"
+}
+trap cleanup EXIT
 for _ in $(seq 1 50); do
-    if busctl --user status org.freedesktop.portal.Fcitx >/dev/null 2>&1 && \
-       busctl --user status org.fcitx.Fcitx5 >/dev/null 2>&1; then break; fi
+    if busctl --user status org.fcitx.Fcitx5 >/dev/null 2>&1 && \
+       busctl --user status org.freedesktop.portal.Fcitx >/dev/null 2>&1; then break; fi
     sleep 0.2
 done
-# 等 fcitx5 把 addon 全部加载完、输入法列表切换到位（避免首例偶发竞态）
-sleep 1.2
+sleep 0.5
 
 pass=0; fail=0
 run_case() {

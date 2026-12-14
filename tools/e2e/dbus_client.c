@@ -154,17 +154,29 @@ int main(int argc, char **argv) {
     /* 能力：Preedit (1<<1) */
     sd_bus_error e2 = SD_BUS_ERROR_NULL;
     r = sd_bus_call_method(bus, kService, path, kICInterface,
-                           "SetCapacity", &e2, NULL, "t", (uint64_t)2);
+                           "SetCapability", &e2, NULL, "t", (uint64_t)2);
     if (r < 0) {
-        fprintf(stderr, "SetCapacity failed: %s (%s / %s)\n", strerror(-r), e2.name, e2.message ? e2.message : "");
+        fprintf(stderr, "SetCapability failed: %s (%s / %s)\n", strerror(-r), e2.name, e2.message ? e2.message : "");
     }
     sd_bus_error_free(&e2);
+    e2 = (sd_bus_error)SD_BUS_ERROR_NULL;
     r = sd_bus_call_method(bus, kService, path, kICInterface,
                            "FocusIn", &e2, NULL, "");
     if (r < 0) {
         fprintf(stderr, "FocusIn failed: %s (%s)\n", strerror(-r), e2.message ? e2.message : "");
     }
     sd_bus_error_free(&e2);
+    e2 = (sd_bus_error)SD_BUS_ERROR_NULL;
+    /* 切到 RsType 输入法（等价于用户按 Ctrl+Space 切到 rstype；首个输入法项是键盘布局） */
+    e2 = (sd_bus_error)SD_BUS_ERROR_NULL;
+    r = sd_bus_call_method(bus, "org.fcitx.Fcitx5", "/controller",
+                           "org.fcitx.Fcitx.Controller1", "SetCurrentIM", &e2, NULL,
+                           "s", "rstype");
+    if (r < 0) {
+        fprintf(stderr, "SetCurrentIM failed: %s (%s)\n", strerror(-r), e2.message ? e2.message : "");
+        sd_bus_error_free(&e2);
+    }
+    e2 = (sd_bus_error)SD_BUS_ERROR_NULL;
     /* 让焦点/输入法切换生效 */
     for (int i = 0; i < 8; i++) {
         while (sd_bus_process(bus, NULL) > 0) {
@@ -184,6 +196,9 @@ int main(int argc, char **argv) {
         }
         int handled = 0;
         sd_bus_message_read(kr, "b", &handled);
+        if (getenv("RSTYPE_E2E_DEBUG")) {
+            fprintf(stderr, "key %u r=%d handled=%d\n", kv, r, handled);
+        }
         sd_bus_message_unref(kr);
         for (int i = 0; i < 4; i++) {
             while (sd_bus_process(bus, NULL) > 0) {

@@ -8,6 +8,8 @@
  */
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -156,6 +158,11 @@ public:
         }
 
         const bool composing = rstype_is_composing(st->engine) != 0;
+        static const bool trace = std::getenv("RSTYPE_TRACE") != nullptr;
+        if (trace) {
+            std::fprintf(stderr, "[rstype-trace] key sym=0x%x composing=%d input=%s\n",
+                         (unsigned)sym, composing ? 1 : 0, rstype_preedit(st->engine));
+        }
 
         // ---- 字母 ----
         if ((sym >= FcitxKey_a && sym <= FcitxKey_z) ||
@@ -292,8 +299,12 @@ private:
     }
 
     void applyAction(InputContext *ic, RsTypeState *st, uint32_t action) {
+        static const bool trace = std::getenv("RSTYPE_TRACE") != nullptr;
         if (action == RSTYPE_ACTION_COMMIT) {
             const char *text = rstype_commit_text(st->engine);
+            if (trace) {
+                std::fprintf(stderr, "[rstype-trace] commit action text=%s\n", text ? text : "(null)");
+            }
             if (text && *text) {
                 ic->commitString(text);
             }

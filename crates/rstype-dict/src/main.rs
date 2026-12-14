@@ -29,6 +29,9 @@ const DEFAULT_CN_DICTS: &[&str] = &[
 const DEFAULT_EN_DICTS: &[&str] = &["en_dicts/en.dict.yaml", "en_dicts/en_ext.dict.yaml"];
 const DEFAULT_CN_WEIGHT: u32 = 100;
 const DEFAULT_EN_WEIGHT: u32 = 1000;
+/// 字表（8105）里的字频来自 25 亿字语料，量级与词库（base/ext）的词频不一致（约大一个数量级）。
+/// 不缩放会让「中+个」这类二字拆分在打分时压过真正的词（如 zhongg 时「中国」输给「中个」）。
+const CHAR_TABLE_SCALE: f64 = 0.1;
 
 #[derive(Default, Debug)]
 struct Stats {
@@ -153,6 +156,7 @@ fn read_body(path: &Path) -> io::Result<String> {
 fn load_cn_dict(path: &Path, builder: &mut Builder, stats: &mut Stats) -> Result<(), String> {
     let text = read_body(path).map_err(|e| format!("读取 {} 失败: {e}", path.display()))?;
     stats.files_loaded += 1;
+    let scale = if path.to_string_lossy().contains("8105") { CHAR_TABLE_SCALE } else { 1.0 };
     let mut started = false;
     let mut inserted = 0usize;
     let mut bad = 0usize;
@@ -183,7 +187,7 @@ fn load_cn_dict(path: &Path, builder: &mut Builder, stats: &mut Stats) -> Result
         let weight = parts
             .get(2)
             .and_then(|w| w.trim().parse::<f64>().ok())
-            .map(|w| w.max(0.0).min(u32::MAX as f64) as u32)
+            .map(|w| (w.max(0.0) * scale).round().clamp(1.0, u32::MAX as f64) as u32)
             .unwrap_or(DEFAULT_CN_WEIGHT);
         let mut syllables: Vec<u16> = Vec::new();
         let mut ok = true;
