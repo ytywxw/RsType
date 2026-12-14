@@ -356,6 +356,9 @@ void RsTypeEngine::updateUI(InputContext *ic) {
     auto &panel = ic->inputPanel();
     panel.reset();
     if (!st || !st->engine || !rstype_is_composing(st->engine)) {
+        // 组合结束（上屏、删空、Esc）时必须通知前端清空内联预编辑，
+        // 否则最后一个字母会以预编辑残影留在输入框里删不掉。
+        ic->updatePreedit();
         ic->updateUserInterface(UserInterfaceComponent::InputPanel, true);
         return;
     }
@@ -402,8 +405,9 @@ void RsTypeEngine::updateUI(InputContext *ic) {
         panel.setPreedit(preedit);
     }
     ic->updatePreedit();
-    // immediate=true：同步刷新候选窗，避免延迟一帧（体感更跟手）
-    ic->updateUserInterface(UserInterfaceComponent::InputPanel, true);
+    // 用默认的延迟刷新：让应用先收到预编辑更新并回传 SetCursorRect，
+    // 候选窗在下一轮事件循环按正确光标位置首次显示，避免「先在左边闪一下再跳过去」。
+    ic->updateUserInterface(UserInterfaceComponent::InputPanel, false);
 }
 
 class RsTypeEngineFactory : public AddonFactory {

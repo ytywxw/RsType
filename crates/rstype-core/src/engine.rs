@@ -17,6 +17,11 @@ const LN_TOTAL: f64 = 18.420_680_743_952_367;
 const EXACT_WORD_BONUS: f64 = 0.6;
 /// 简拼 / 半成品前缀匹配的惩罚：打全的候选应优先于靠前缀蹭上的候选。
 const PREFIX_PENALTY: f64 = 2.0;
+/// 整句候选与首选分差超过该值就不再展示（避免「我们嗯」这类垃圾整句占满前排）。
+const SENTENCE_GAP: f64 = 3.0;
+/// 英文整词精确匹配的分数；当中文最佳整句低于此阈值时，英文整词排到第一。
+const EN_SCORE: f64 = 5.0;
+const EN_PROMOTE_CN_BELOW: f64 = -8.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CandidateKind {
@@ -442,31 +447,34 @@ impl Engine {
         // 2) 整句解码（词网格 + 束搜索），同时得到首词候选
         let decoded = self.decode(&norm, &boundaries);
         self.breaks = decoded.best_breaks;
-        for (text, score) in decoded.sentences {
-            if seen.insert(text.clone()) {
-                self.candidates.push(Candidate { text, kind: CandidateKind::Sentence, comment: None, score });
-            }
-        }
+        let best_cn_score = decoded.sentences.first().map(|(_, s)| *s).unwrap_or(f64::NEG_INFINITY);
 
-        // 2.5) 英文候选（中英混打：github → GitHub）
-        if let Some(w) = self.lexicon.en_exact(&norm) {
-            if seen.insert(w.text.clone()) {
-                self.candidates.push(Candidate {
-                    text: w.text.clone(),
-                    kind: CandidateKind::Word,
-                    comment: None,
-                    score: 5.0 + (w.weight as f64 + 1.0).ln() * 0.01,
-                });
+        // 2.5) 英文整词精确匹配（中英混打：github → GitHub、hello → hello）
+        // 中文整句很差（如 hello/ok/good）时排到最前；中文有像样整句（women→我们、beijing→北京）时排在整句之后。
+        let en_exact = self.lexicon.en_exact(&norm).map(|w| Candidate {
+            text: w.text.clone(),
+            kind: CandidateKind::Word,
+            comment: None,
+            score: EN_SCORE + (w.weight as f64 + 1.0).ln() * 0.01,
+        });
+        let promote_en = en_exact.is_some() && best_cn_score < EN_PROMOTE_CN_BELOW;
+        if promote_en {
+            if let Some(w) = &en_exact {
+                self.candidates.push(w.clone());
+            }
+            // 中文整句明显不成立（hello→和玲珑 之类），不展示这些噪声整句
+        } else {
+            for (text, score) in decoded.sentences {
+                if seen.insert(text.clone()) {
+                    self.candidates.push(Candidate { text, kind: CandidateKind::Sentence, comment: None, score });
+                }
             }
         }
-        for (i, w) in self.lexicon.en_prefix(&norm, 5).into_iter().enumerate() {
-            if seen.insert(w.text.clone()) {
-                self.candidates.push(Candidate {
-                    text: w.text.clone(),
-                    kind: CandidateKind::Char,
-                    comment: None,
-                    score: 4.0 - i as f64 * 0.01,
-                });
+        if !promote_en {
+            if let Some(w) = &en_exact {
+                if seen.insert(w.text.clone()) {
+                    self.candidates.push(w.clone());
+                }
             }
         }
 
@@ -577,11 +585,16 @@ impl Engine {
         let mut sentences: Vec<(String, f64)> = Vec::new();
         let mut best_breaks = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
+        let mut best_score = f64::NEG_INFINITY;
         for st in finals {
             let (text, breaks) = collect_path(&st.path);
             if seen.insert(text.clone()) {
                 if sentences.is_empty() {
+                    best_score = st.score;
                     best_breaks = breaks;
+                } else if st.score < best_score - SENTENCE_GAP {
+                    // 分差过大的备选整句没有参考价值，直接丢弃
+                    continue;
                 }
                 sentences.push((text, st.score));
                 if sentences.len() >= self.options.sentence_limit.max(1) {
@@ -604,20 +617,53 @@ impl Engine {
         let n = norm.len();
         let mut out: HashMap<(usize, Rc<str>), WordMatch> = HashMap::new();
         let mut visited: HashMap<(u32, usize), usize> = HashMap::new(); // (node, pos) -> 最小前缀数
-        let mut stack: Vec<(u32, usize, bool, usize, Vec<usize>)> = vec![(0, pos, true, 0, Vec::new())];
-        let mut budget: usize = 50_000;
+        // 后缀是否还能继续切分（如 "ni" 按声母 n 只吃掉 'n'，剩下 "i" 无法构成任何音节/声母 → 这种部分匹配丢弃）
+        let mut can_continue = vec![false; n + 1];
+        let mut starts_with_prefix = vec![false; n + 1];
+        can_continue[n] = true;
+        for p in 0..n {
+            let le = next_boundary(p, n, boundaries);
+            if le > p {
+                let toks = tokens_at(norm, p, le);
+                can_continue[p] = !toks.is_empty();
+                starts_with_prefix[p] = toks.iter().any(|t| matches!(t.kind, TokenKind::Prefix(_)));
+            }
+        }
+        // (node, pos, all_full, prefix_n, full_n, last_is_full, breaks)
+        let mut stack: Vec<(u32, usize, bool, usize, usize, bool, Vec<usize>)> =
+            vec![(0, pos, true, 0, 0, true, Vec::new())];
+        // 简拼输入（如 bjdx）在词库 Trie 上分支较多，预算过小会提前截断，
+        // 导致「北京大学」这类整词路径走不到、只剩「北京+大学」之类的拼接。
+        let mut budget: usize = 300_000;
 
-        while let Some((node, p, all_full, prefix_n, brk)) = stack.pop() {
+        while let Some((node, p, all_full, prefix_n, full_n, last_is_full, brk)) = stack.pop() {
             if budget == 0 {
                 break;
             }
             budget -= 1;
-            if node != 0 {
+            if node != 0 && (p == n || can_continue[p]) {
+                // 全拼+简拼混用且以简拼结尾、又没覆盖完整个输入（如 nihao 匹配出「你会」= ni + h）视为噪声丢弃；
+                // 纯简拼部分匹配（如 bjdx 的「北京」= b+j）仍保留，方便边打边选。
+                let mixed_prefix_partial = p < n && prefix_n > 0 && !last_is_full && full_n > 0;
+                // 纯简拼的部分匹配（如 no 用声母 n 匹配「那」后剩下完整音节 o）只在剩余输入仍是简拼/声母时保留
+                let prefix_partial_bad_remainder =
+                    p < n && prefix_n > 0 && full_n == 0 && !starts_with_prefix[p];
+                // 部分匹配不能把最后一个完整音节截断（如 nihao 匹配出「你好啊」= ni + hao + a，剩下 o 被丢掉）：
+                // 若最后一个 token 是完整音节且输入在它之后还能凑出更长的音节，说明切在了音节中间。
+                let mid_syllable_partial = if p < n && last_is_full {
+                    let q = if brk.len() >= 2 { brk[brk.len() - 2] } else { pos };
+                    let rest = &norm[q..];
+                    let consumed = p - q;
+                    syllable::SYLLABLES.iter().any(|sy| sy.len() > consumed && rest.starts_with(sy))
+                } else {
+                    false
+                };
+                if !mixed_prefix_partial && !mid_syllable_partial && !prefix_partial_bad_remainder {
                 let entries = self.lexicon.node_entries(node);
                 let take = entries.len().min(entry_limit);
                 for e in &entries[..take] {
                     let text = self.lexicon.entry_text(*e);
-                    let score = self.base_score(e, text, false) - if prefix_n > 0 { PREFIX_PENALTY } else { 0.0 };
+                    let score = self.base_score(e, text, false) - PREFIX_PENALTY * prefix_n as f64;
                     let key = (p, Rc::<str>::from(text));
                     match out.get(&key) {
                         Some(old) if old.score >= score => {}
@@ -634,6 +680,7 @@ impl Engine {
                             );
                         }
                     }
+                }
                 }
             }
             if p < n {
@@ -652,15 +699,32 @@ impl Engine {
                         nb.push(tok.end);
                         let is_full = matches!(tok.kind, TokenKind::Full(_));
                         let nf = all_full && is_full;
-                        stack.push((child, tok.end, nf, prefix_n + if is_full { 0 } else { 1 }, nb));
+                        stack.push((
+                            child,
+                            tok.end,
+                            nf,
+                            prefix_n + if is_full { 0 } else { 1 },
+                            full_n + if is_full { 1 } else { 0 },
+                            is_full,
+                            nb,
+                        ));
                     }
                 }
             }
         }
         let mut v: Vec<WordMatch> = out.into_values().collect();
         v.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
-        v.truncate(if pos == 0 { 200 } else { 48 });
-        v
+        if pos == 0 {
+            // 完整覆盖整个输入（end == n）的匹配单独保留，不能被大量部分匹配按分数截断挤掉
+            // （如 bjdx 的「北京大学」分数低于很多简拼半截词，但它是用户最想要的整词）。
+            let mut full: Vec<WordMatch> = v.iter().filter(|m| m.end == n).take(300).cloned().collect();
+            let mut part: Vec<WordMatch> = v.iter().filter(|m| m.end != n).take(200).cloned().collect();
+            full.append(&mut part);
+            full
+        } else {
+            v.truncate(48);
+            v
+        }
     }
 
     fn matching_children(&self, node: u32, tok: &Token) -> Vec<u32> {
@@ -721,19 +785,24 @@ fn tokens_at(norm: &str, pos: usize, limit_end: usize) -> Vec<Token> {
             out.push(Token { end: pos + s.len(), kind: TokenKind::Full(i as u16) });
         }
     }
-    // 双字母声母 zh / ch / sh
-    for d in syllable::DIGRAPH_INITIALS {
-        if rest.starts_with(d) {
-            out.push(Token { end: pos + 2, kind: TokenKind::Prefix((*d).to_string()) });
+    if out.is_empty() {
+        // 只有在当前位置没有完整音节可选时，才启用简拼 / 半成品前缀：
+        // 否则像 wo 会匹配出「玩偶」（w 声母 + ou 半成品）、keyi 匹配出「可因」这类噪声。
+        // 双字母声母 zh / ch / sh
+        for d in syllable::DIGRAPH_INITIALS {
+            if rest.starts_with(d) {
+                out.push(Token { end: pos + 2, kind: TokenKind::Prefix((*d).to_string()) });
+            }
+        }
+        // 单字母声母
+        if syllable::is_single_initial(bytes[0]) {
+            out.push(Token { end: pos + 1, kind: TokenKind::Prefix((bytes[0] as char).to_string()) });
         }
     }
-    // 单字母声母
-    if syllable::is_single_initial(bytes[0]) {
-        out.push(Token { end: pos + 1, kind: TokenKind::Prefix((bytes[0] as char).to_string()) });
-    }
     // 半成品：结尾剩下的整段是某个音节的真前缀（如 zhongg 的 g 已由单字母声母覆盖；
-    // 这里覆盖 gu、zho 这类多字母前缀）
-    if limit_end == norm.len() && rest.len() >= 1 {
+    // 这里覆盖 gu 这类多字母前缀，如 zhonggu → 中国）。只在 pos > 0 时启用，
+    // 避免单音节输入 "ni" 匹配到 nian/niao。可与完整音节并存但会按简拼计罚分。
+    if pos > 0 && limit_end == norm.len() && rest.len() >= 1 {
         for s in syllable::SYLLABLES {
             if s.len() > rest.len() && s.starts_with(rest) {
                 out.push(Token { end: limit_end, kind: TokenKind::Prefix(rest.to_string()) });
