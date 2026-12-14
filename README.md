@@ -30,6 +30,16 @@ M0 技术验证完成，v0.1 MVP 的"能日用"主干已跑通：**在银河麒�
 - 首候选示例：`xiangquzijieshangban` → 想去字节上班；`zhongg` → 中国；`bjdx` → 北京大学；`github` → GitHub；`xi'an` → 西安
 - 2026-12-14 修正：字表（8105）字频与词库词频量级不一致（约 10 倍），导致 `zhongg` 时「中+个」压过「中国」；已对字表权重做 0.1 缩放，`rstype-cli demo` 10/10。
 
+## 候选框外观
+
+简约微信输入法风格：纯白圆角卡片 + 柔和阴影、微信绿 `#07C160` 圆角选中胶囊 + 白色文字、纯数字序号 `1..7`、右侧浅灰 ‹ › 翻页箭头；拼音只在输入框内联显示（带下划线），候选框内不重复显示拼音（不支持内联预编辑的应用才回退到候选框内显示）。
+
+![候选框](docs/images/candidate-shurufa.png)
+
+- 主题：`themes/rstype/`（浅色）、`themes/rstype-dark/`（暗色），v2 九宫格 PNG 由 `python3 themes/gen_theme_assets.py` 生成；
+- 候选框内文字/序号字号与颜色跟随 fcitx5 `classicui.conf` 的 `Font` 与主题 `InputPanel` 颜色；
+- 翻页：键盘 `-`/`=` 或 `↑`/`↓`、鼠标点击 ‹ ›；`1`–`9` 选词、`←`/`→` 移动光标。
+
 ## ⚠ 关于 fcitx5 安装位置（重要）
 
 - **apt 源里的 `fcitx5` 包是 2020-01 的 4.99.0 快照**（`0.0~git20200128+ds1-3`），缺少现代 5.x 的 ABI 与模块，**不能加载 RsType，也不能当日常输入法用**。如果之前执行过 `apt install fcitx5`，请卸载：

@@ -95,6 +95,16 @@ private:
     uint32_t index_;
 };
 
+class RsTypeCandidateList : public CommonCandidateList {
+public:
+    RsTypeCandidateList(RsTypeEngine *owner, InputContext *ic) : owner_(owner), ic_(ic) {}
+    void setPage(int page) override;
+
+private:
+    RsTypeEngine *owner_;
+    InputContext *ic_;
+};
+
 class RsTypeEngine : public InputMethodEngine {
 public:
     explicit RsTypeEngine(Instance *instance) : instance_(instance) {
@@ -268,6 +278,18 @@ public:
         return result;
     }
 
+    // 候选条翻页箭头被点击后，把引擎当前页同步过去
+    void syncPage(InputContext *ic, uint32_t page) {
+        auto *st = stateFor(ic, false);
+        if (!st || !st->engine) {
+            return;
+        }
+        if (rstype_page(st->engine) == page) {
+            return;
+        }
+        rstype_goto_page(st->engine, page);
+    }
+
     // 由候选词回调
     void selectGlobal(InputContext *ic, uint32_t index) {
         auto *st = stateFor(ic, false);
@@ -318,6 +340,13 @@ private:
     std::unordered_map<InputContext *, std::unique_ptr<RsTypeState>> states_;
 };
 
+void RsTypeCandidateList::setPage(int page) {
+    CommonCandidateList::setPage(page);
+    if (owner_ && ic_ && page >= 0) {
+        owner_->syncPage(ic_, static_cast<uint32_t>(page));
+    }
+}
+
 void RsTypeCandidateWord::select(InputContext *inputContext) const {
     owner_->selectGlobal(inputContext, index_);
 }
@@ -334,15 +363,18 @@ void RsTypeEngine::updateUI(InputContext *ic) {
     const uint32_t total = rstype_candidate_count(st->engine);
     const uint32_t pageSize = std::max<uint32_t>(1, rstype_page_size(st->engine));
     const uint32_t cursor = rstype_cursor(st->engine);
-    const uint32_t page = total ? std::min(cursor / pageSize, (total - 1) / pageSize) : 0;
-    const uint32_t start = page * pageSize;
-    const uint32_t end = std::min(total, start + pageSize);
+    const uint32_t page = rstype_page(st->engine);
 
-    auto candidateList = std::make_unique<CommonCandidateList>();
+    // 把全部候选放进列表，由 CommonCandidateList 分页：classicui 才能显示翻页箭头并响应鼠标翻页
+    auto candidateList = std::make_unique<RsTypeCandidateList>(this, ic);
     candidateList->setPageSize(static_cast<int>(pageSize));
     candidateList->setLayoutHint(CandidateLayoutHint::Horizontal);
+    // 与微信输入法一致的纯数字序号（不显示「1.」点号），末尾留空格隔开候选词
+    static const std::vector<std::string> kLabels = {"1 ", "2 ", "3 ", "4 ", "5 ",
+                                                     "6 ", "7 ", "8 ", "9 "};
+    candidateList->setLabels(kLabels);
     candidateList->setCursorPositionAfterPaging(CursorPositionAfterPaging::ResetToFirst);
-    for (uint32_t i = start; i < end; ++i) {
+    for (uint32_t i = 0; i < total; ++i) {
         const char *text = rstype_candidate_text(st->engine, i);
         if (!text) {
             continue;
@@ -350,23 +382,28 @@ void RsTypeEngine::updateUI(InputContext *ic) {
         candidateList->append<RsTypeCandidateWord>(this, i, std::string(text));
     }
     if (!candidateList->empty()) {
-        candidateList->setGlobalCursorIndex(static_cast<int>(cursor - start));
+        candidateList->setPage(static_cast<int>(page));
+        candidateList->setGlobalCursorIndex(static_cast<int>(cursor));
     }
     panel.setCandidateList(std::move(candidateList));
 
+    // 预编辑拼音：应用支持内联预编辑时只放进客户端（输入框里带下划线的拼音），
+    // 候选窗内不再重复显示拼音行；不支持内联的应用才回退到候选窗内显示。
     Text preedit;
     const bool useClientPreedit = ic->capabilityFlags().test(CapabilityFlag::Preedit);
-    const TextFormatFlags format{useClientPreedit ? TextFormatFlag::Underline : TextFormatFlag::NoFlag};
     const char *pre = rstype_preedit(st->engine);
     if (pre && *pre) {
-        preedit.append(pre, format);
+        preedit.append(pre, TextFormatFlag::Underline);
+        preedit.setCursor(preedit.textLength());
     }
     if (useClientPreedit) {
         panel.setClientPreedit(preedit);
+    } else if (!preedit.empty()) {
+        panel.setPreedit(preedit);
     }
-    panel.setPreedit(preedit);
     ic->updatePreedit();
-    ic->updateUserInterface(UserInterfaceComponent::InputPanel, false);
+    // immediate=true：同步刷新候选窗，避免延迟一帧（体感更跟手）
+    ic->updateUserInterface(UserInterfaceComponent::InputPanel, true);
 }
 
 class RsTypeEngineFactory : public AddonFactory {

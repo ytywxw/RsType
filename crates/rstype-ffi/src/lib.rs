@@ -356,6 +356,18 @@ pub unsafe extern "C" fn rstype_reset(e: *mut RsEngine) {
     }));
 }
 
+/// 跳到指定页（0 起，用于鼠标点击候选条翻页箭头后同步引擎页）。
+/// # Safety
+/// 同 `rstype_engine_free`。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_goto_page(e: *mut RsEngine, page: u32) -> u32 {
+    let rs = engine_mut!(e);
+    ffi_guard!(ACTION_NOT_HANDLED, {
+        let action = rs.engine.goto_page(page as usize);
+        rs.apply_action(action)
+    })
+}
+
 /// 翻页。
 /// # Safety
 /// 同 `rstype_engine_free`。

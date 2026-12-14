@@ -70,7 +70,7 @@ TrayLabelFont="Noto Sans CJK SC 10"
 NotificationFont="Noto Sans CJK SC 10"
 TooltipFont="Noto Sans CJK SC 10"
 UseDarkTheme=False
-UseAccentColor=True
+UseAccentColor=False
 Theme=rstype
 EOF
 fi

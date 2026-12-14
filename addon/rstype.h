@@ -43,6 +43,7 @@ uint32_t rstype_cursor(RsEngine *e);
 uint32_t rstype_page(RsEngine *e);
 uint32_t rstype_page_size(RsEngine *e);
 uint32_t rstype_page_count(RsEngine *e);
+uint32_t rstype_goto_page(RsEngine *e, uint32_t page);
 uint32_t rstype_save_user(RsEngine *e);
 
 #ifdef __cplusplus
