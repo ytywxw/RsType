@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=RsType Settings
+Name[zh_CN]=RsType 设置
+Comment=RsType input method settings
+Comment[zh_CN]=RsType 输入法设置
+Exec=@EXEC@
+Icon=rstype
+Terminal=false
+Categories=Settings;Utility;
+Keywords=input;ime;pinyin;rstype;fcitx;

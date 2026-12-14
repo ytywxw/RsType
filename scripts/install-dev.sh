@@ -2,6 +2,7 @@
 # 开发/用户目录安装：
 #   1) 构建 Rust 引擎（ffi + cli）与词库（若缺失）
 #   2) 构建并安装 fcitx5 插件、主题、图标到 $PREFIX（默认 ~/.local）
+#      同时安装设置窗口 rstype-settings 与桌面入口
 #   3) 写入 fcitx5 测试配置（profile 默认输入法=rstype，主题=rstype）
 #
 # 依赖：fcitx5 已安装到 $PREFIX 且带开发文件（pkg-config 能找到 Fcitx5Core；
@@ -47,6 +48,16 @@ cmake -S "$ROOT/addon" -B "$ROOT/.cache/build-addon" -G Ninja \
     -DRSTYPE_CORE_LIB="$ROOT/target/release/librstype_ffi.a" >/dev/null
 ninja -C "$ROOT/.cache/build-addon" install >/dev/null
 
+# 设置窗口（PyQt5，系统自带；通过 fcitx 的 Qt 输入法模块可正常输入中文）
+install -Dm755 "$ROOT/settings/rstype-settings.py" "$PREFIX/bin/rstype-settings"
+sed "s|@EXEC@|$PREFIX/bin/rstype-settings|g" "$ROOT/settings/rstype-settings.desktop" \
+    > "$PREFIX/share/applications/rstype-settings.desktop" 2>/dev/null || {
+    mkdir -p "$PREFIX/share/applications"
+    sed "s|@EXEC@|$PREFIX/bin/rstype-settings|g" "$ROOT/settings/rstype-settings.desktop" \
+        > "$PREFIX/share/applications/rstype-settings.desktop"
+}
+chmod 644 "$PREFIX/share/applications/rstype-settings.desktop"
+
 echo "==> 3/3 写入 fcitx5 配置"
 CFG="${XDG_CONFIG_HOME:-$HOME/.config}/fcitx5"
 mkdir -p "$CFG/conf"
@@ -85,4 +96,5 @@ fi
 echo "完成。"
 echo "  重载 fcitx5: LD_LIBRARY_PATH=$PREFIX/$LIBDIR $PREFIX/bin/fcitx5 -r -d"
 echo "  端到端测试:  ./scripts/e2e-dbus-test.sh"
+echo "  设置窗口:    $PREFIX/bin/rstype-settings"
 echo "  注意: 重启 fcitx5 后 Chromium/Electron 类程序需要完全退出再打开。"

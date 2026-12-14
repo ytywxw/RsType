@@ -21,6 +21,8 @@ void rstype_engine_reload(RsEngine *e, const char *config_path);
 uint32_t rstype_abi_version(void);
 const char *rstype_version(void);
 uint32_t rstype_lexicon_size(const RsEngine *e);
+uint32_t rstype_candidate_layout(RsEngine *e); /* 0 横排 1 竖排 */
+uint32_t rstype_shift_toggle(RsEngine *e);     /* 0 左右 1 仅左 2 仅右 3 关闭 */
 
 uint32_t rstype_process_char(RsEngine *e, uint32_t ch);
 uint32_t rstype_backspace(RsEngine *e);

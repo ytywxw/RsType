@@ -23,11 +23,23 @@ const ACTION_COMMIT: u32 = 2;
 
 pub struct RsEngine {
     engine: Engine,
+    config_path: PathBuf,
+    /// 单按 Shift 切中/英模式：0 左右 1 仅左 2 仅右 3 关闭（与 rstype.conf 的 ShiftToggle 对应）。
+    shift_toggle: u32,
     user_path: PathBuf,
     lexicon: Arc<Lexicon>,
     preedit_cache: CString,
     commit_cache: CString,
     candidate_cache: Vec<CString>,
+}
+
+fn shift_toggle_mode(cfg: &Config) -> u32 {
+    match cfg.shift_toggle {
+        rstype_config::ShiftToggle::Both => 0,
+        rstype_config::ShiftToggle::Left => 1,
+        rstype_config::ShiftToggle::Right => 2,
+        rstype_config::ShiftToggle::Off => 3,
+    }
 }
 
 fn cstring(s: &str) -> CString {
@@ -121,10 +133,13 @@ impl RsEngine {
     }
 
     fn reload(&mut self, config_path: Option<&std::path::Path>) {
-        let cfg = match config_path {
-            Some(p) => Config::load(p),
-            None => Config::default(),
-        };
+        // 未显式指定配置路径时使用创建时的配置文件（之前写成 Config::default()，
+        // 导致插件 activate 时调用 reload(nullptr) 把用户配置覆盖成默认值）。
+        let path = config_path
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| self.config_path.clone());
+        let cfg = Config::load(&path);
+        self.shift_toggle = shift_toggle_mode(&cfg);
         self.engine.set_options(cfg.to_options());
         let phrases = Phrases::load(&paths::phrases_path());
         self.engine.set_phrases(phrases);
@@ -172,8 +187,11 @@ pub unsafe extern "C" fn rstype_engine_new(
         let engine = Engine::new(lexicon.clone(), cfg.to_options())
             .with_user(UserModel::load(&user_path))
             .with_phrases(Phrases::load(&phrases_path));
+        let shift_toggle = shift_toggle_mode(&cfg);
         let mut rs = RsEngine {
             engine,
+            config_path: cfg_path,
+            shift_toggle,
             user_path,
             lexicon,
             preedit_cache: CString::new("").unwrap(),
@@ -183,6 +201,32 @@ pub unsafe extern "C" fn rstype_engine_new(
         rs.refresh();
         Box::into_raw(Box::new(rs))
     })
+}
+
+/// 候选排列方向：0 横排，1 竖排（来自 rstype.conf 的 CandidateLayout）。
+/// # Safety
+/// 同 `rstype_engine_free`。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_candidate_layout(e: *mut RsEngine) -> u32 {
+    if e.is_null() {
+        return 0;
+    }
+    let rs = unsafe { &*e };
+    match rs.engine.options().candidate_layout {
+        rstype_core::CandidateLayout::Horizontal => 0,
+        rstype_core::CandidateLayout::Vertical => 1,
+    }
+}
+
+/// 单按 Shift 切中/英模式：0 左右 1 仅左 2 仅右 3 关闭。
+/// # Safety
+/// 同 `rstype_engine_free`。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_shift_toggle(e: *mut RsEngine) -> u32 {
+    if e.is_null() {
+        return 0;
+    }
+    unsafe { (*e).shift_toggle }
 }
 
 /// # Safety

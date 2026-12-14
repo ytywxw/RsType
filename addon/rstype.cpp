@@ -118,6 +118,16 @@ public:
 
     ~RsTypeEngine() override { states_.clear(); }
 
+    // fcitx5 的 ReloadAddonConfig("rstype") 会调用这里：设置窗口保存后立即重载配置/常用语/用户词库
+    void reloadConfig() override {
+        for (auto &kv : states_) {
+            if (kv.second && kv.second->engine) {
+                rstype_engine_reload(kv.second->engine, nullptr);
+                rstype_reset(kv.second->engine);
+            }
+        }
+    }
+
     void keyEvent(const InputMethodEntry &entry, KeyEvent &keyEvent) override {
         FCITX_UNUSED(entry);
         auto *ic = keyEvent.inputContext();
@@ -139,6 +149,13 @@ public:
 
         // ---- 单按 Shift 切中/英（0.35s 双击由上层热键处理，这里只区分「单独按下」）----
         if (sym == FcitxKey_Shift_L || sym == FcitxKey_Shift_R) {
+            const uint32_t shiftMode = rstype_shift_toggle(st->engine);
+            const bool isLeft = (sym == FcitxKey_Shift_L);
+            const bool toggleEnabled = (shiftMode == 0) || (shiftMode == 1 && isLeft) ||
+                                       (shiftMode == 2 && !isLeft);
+            if (!toggleEnabled) {
+                return;
+            }
             if (release) {
                 if (st->shiftPressed && !st->shiftUsed) {
                     st->english = !st->english;
@@ -371,7 +388,9 @@ void RsTypeEngine::updateUI(InputContext *ic) {
     // 把全部候选放进列表，由 CommonCandidateList 分页：classicui 才能显示翻页箭头并响应鼠标翻页
     auto candidateList = std::make_unique<RsTypeCandidateList>(this, ic);
     candidateList->setPageSize(static_cast<int>(pageSize));
-    candidateList->setLayoutHint(CandidateLayoutHint::Horizontal);
+    candidateList->setLayoutHint(rstype_candidate_layout(st->engine) == 1
+                                     ? CandidateLayoutHint::Vertical
+                                     : CandidateLayoutHint::Horizontal);
     // 与微信输入法一致的纯数字序号（不显示「1.」点号），末尾留空格隔开候选词
     static const std::vector<std::string> kLabels = {"1 ", "2 ", "3 ", "4 ", "5 ",
                                                      "6 ", "7 ", "8 ", "9 "};
