@@ -1,0 +1,481 @@
+//! RsType C ABI。
+//!
+//! 约定：
+//! - 所有返回 `const char*` 的字符串由引擎内部缓存，生命周期到下一次调用为止（调用方需立即拷贝）；
+//! - 动作码：`0 = 未处理`、`1 = 已更新`、`2 = 上屏`（之后用 `rstype_commit_text` 取文本）；
+//! - 任何 panic 都在 FFI 边界捕获，不会跨语言展开；空指针返回安全默认值。
+
+use std::ffi::{c_char, CStr, CString};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use rstype_config::Config;
+use rstype_core::lexicon::Lexicon;
+use rstype_core::paths;
+use rstype_core::syllable;
+use rstype_core::{Action, CandidateKind, Engine, Phrases, UserModel};
+
+const ACTION_NOT_HANDLED: u32 = 0;
+const ACTION_UPDATE: u32 = 1;
+const ACTION_COMMIT: u32 = 2;
+
+pub struct RsEngine {
+    engine: Engine,
+    user_path: PathBuf,
+    lexicon: Arc<Lexicon>,
+    preedit_cache: CString,
+    commit_cache: CString,
+    candidate_cache: Vec<CString>,
+}
+
+fn cstring(s: &str) -> CString {
+    // 内部字符串不含 NUL；保险起见替换掉
+    CString::new(s.replace('\0', "")).unwrap_or_else(|_| CString::new("").unwrap())
+}
+
+fn demo_lexicon() -> Lexicon {
+    let mut b = rstype_core::lexicon::Builder::new();
+    let words: &[(&str, &str, u32)] = &[
+        ("你好", "ni hao", 900_000),
+        ("世界", "shi jie", 500_000),
+        ("中国", "zhong guo", 800_000),
+        ("输入法", "shu ru fa", 300_000),
+        ("测试", "ce shi", 300_000),
+        ("你", "ni", 500_000),
+        ("好", "hao", 400_000),
+        ("我", "wo", 600_000),
+        ("是", "shi", 900_000),
+        ("的", "de", 900_000),
+    ];
+    for (text, code, w) in words {
+        let ids: Vec<u16> = code
+            .split(' ')
+            .filter_map(|x| syllable::id_of(x))
+            .collect();
+        if !ids.is_empty() {
+            b.insert(text, &ids, *w);
+        }
+    }
+    b.insert_en("GitHub", 1000);
+    b.finish()
+}
+
+fn load_lexicon(data_dir: Option<&std::path::Path>) -> Arc<Lexicon> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(d) = data_dir {
+        candidates.push(d.join("lexicon.bin"));
+    }
+    candidates.extend(paths::lexicon_candidates());
+    for p in candidates {
+        if p.exists() {
+            match Lexicon::load(&p) {
+                Ok(l) => {
+                    eprintln!("rstype: 已加载词库 {}", p.display());
+                    return Arc::new(l);
+                }
+                Err(e) => eprintln!("rstype: 词库 {} 加载失败: {e}", p.display()),
+            }
+        }
+    }
+    eprintln!("rstype: 未找到 lexicon.bin，使用内置演示词库（功能受限）");
+    Arc::new(demo_lexicon())
+}
+
+impl RsEngine {
+    fn refresh(&mut self) {
+        self.preedit_cache = cstring(&self.engine.preedit());
+        self.candidate_cache = self.engine.candidates().iter().map(|c| cstring(&c.text)).collect();
+    }
+
+    fn apply_action(&mut self, action: Action) -> u32 {
+        match action {
+            Action::NotHandled => ACTION_NOT_HANDLED,
+            Action::Update => {
+                self.refresh();
+                ACTION_UPDATE
+            }
+            Action::Commit(text) => {
+                self.commit_cache = cstring(&text);
+                self.preedit_cache = CString::new("").unwrap();
+                self.candidate_cache.clear();
+                let _ = self.engine.user_mut().save(&self.user_path);
+                ACTION_COMMIT
+            }
+        }
+    }
+
+    fn reload(&mut self, config_path: Option<&std::path::Path>) {
+        let cfg = match config_path {
+            Some(p) => Config::load(p),
+            None => Config::default(),
+        };
+        self.engine.set_options(cfg.to_options());
+        let phrases = Phrases::load(&paths::phrases_path());
+        self.engine.set_phrases(phrases);
+        let user = UserModel::load(&self.user_path);
+        *self.engine.user_mut() = user;
+    }
+}
+
+macro_rules! ffi_guard {
+    ($default:expr, $body:expr) => {
+        catch_unwind(AssertUnwindSafe(|| $body)).unwrap_or($default)
+    };
+}
+
+/// 创建引擎。`config_path` / `data_dir` 可为 NULL（用默认路径）。
+///
+/// # Safety
+/// 返回的指针需用 `rstype_engine_free` 释放。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_engine_new(
+    config_path: *const c_char,
+    data_dir: *const c_char,
+) -> *mut RsEngine {
+    ffi_guard!(std::ptr::null_mut(), {
+        let cfg_path = if config_path.is_null() {
+            paths::fcitx5_config_dir().join("conf/rstype.conf")
+        } else {
+            PathBuf::from(unsafe { CStr::from_ptr(config_path) }.to_string_lossy().into_owned())
+        };
+        let data_dir = if data_dir.is_null() {
+            None
+        } else {
+            Some(PathBuf::from(unsafe { CStr::from_ptr(data_dir) }.to_string_lossy().into_owned()))
+        };
+        let lexicon = load_lexicon(data_dir.as_deref());
+        let cfg = Config::load(&cfg_path);
+        let user_path = data_dir
+            .clone()
+            .map(|d| d.join("user.tsv"))
+            .unwrap_or_else(paths::user_model_path);
+        let phrases_path = data_dir
+            .clone()
+            .map(|d| d.join("phrases.tsv"))
+            .unwrap_or_else(paths::phrases_path);
+        let engine = Engine::new(lexicon.clone(), cfg.to_options())
+            .with_user(UserModel::load(&user_path))
+            .with_phrases(Phrases::load(&phrases_path));
+        let mut rs = RsEngine {
+            engine,
+            user_path,
+            lexicon,
+            preedit_cache: CString::new("").unwrap(),
+            commit_cache: CString::new("").unwrap(),
+            candidate_cache: Vec::new(),
+        };
+        rs.refresh();
+        Box::into_raw(Box::new(rs))
+    })
+}
+
+/// # Safety
+/// `e` 必须是 `rstype_engine_new` 返回且未释放的指针。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_engine_free(e: *mut RsEngine) {
+    if e.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let mut boxed = unsafe { Box::from_raw(e) };
+        let _ = boxed.engine.user_mut().save(&boxed.user_path);
+    }));
+}
+
+/// 重新读取配置、常用语与用户词库。
+/// # Safety
+/// 同 `rstype_engine_free`。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_engine_reload(e: *mut RsEngine, config_path: *const c_char) {
+    if e.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let rs = unsafe { &mut *e };
+        let path = if config_path.is_null() {
+            None
+        } else {
+            Some(PathBuf::from(unsafe { CStr::from_ptr(config_path) }.to_string_lossy().into_owned()))
+        };
+        rs.reload(path.as_deref());
+        rs.refresh();
+    }));
+}
+
+#[no_mangle]
+pub extern "C" fn rstype_abi_version() -> u32 {
+    rstype_core::ABI_VERSION
+}
+
+#[no_mangle]
+pub extern "C" fn rstype_version() -> *const c_char {
+    static VERSION: std::sync::OnceLock<CString> = std::sync::OnceLock::new();
+    VERSION.get_or_init(|| cstring(rstype_core::VERSION)).as_ptr()
+}
+
+#[no_mangle]
+pub extern "C" fn rstype_lexicon_size(e: *const RsEngine) -> u32 {
+    if e.is_null() {
+        return 0;
+    }
+    let rs = unsafe { &*e };
+    rs.lexicon.entry_count() as u32
+}
+
+macro_rules! engine_mut {
+    ($e:expr) => {{
+        if $e.is_null() {
+            return ACTION_NOT_HANDLED;
+        }
+        unsafe { &mut *$e }
+    }};
+}
+
+/// 输入一个 Unicode 字符（字母 / 隔音符）。返回动作码。
+/// # Safety
+/// 同 `rstype_engine_free`。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_process_char(e: *mut RsEngine, ch: u32) -> u32 {
+    let rs = engine_mut!(e);
+    ffi_guard!(ACTION_NOT_HANDLED, {
+        let Some(c) = char::from_u32(ch) else {
+            return ACTION_NOT_HANDLED;
+        };
+        let a = rs.engine.process_char(c);
+        rs.apply_action(a)
+    })
+}
+
+/// # Safety
+/// 同 `rstype_engine_free`。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_backspace(e: *mut RsEngine) -> u32 {
+    let rs = engine_mut!(e);
+    ffi_guard!(ACTION_NOT_HANDLED, {
+        let a = rs.engine.backspace();
+        rs.apply_action(a)
+    })
+}
+
+/// 空格：上屏当前选中候选。
+/// # Safety
+/// 同 `rstype_engine_free`。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_space(e: *mut RsEngine) -> u32 {
+    let rs = engine_mut!(e);
+    ffi_guard!(ACTION_NOT_HANDLED, {
+        let a = rs.engine.commit_current();
+        rs.apply_action(a)
+    })
+}
+
+/// 回车：上屏原始字母。
+/// # Safety
+/// 同 `rstype_engine_free`。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_enter(e: *mut RsEngine) -> u32 {
+    let rs = engine_mut!(e);
+    ffi_guard!(ACTION_NOT_HANDLED, {
+        let a = rs.engine.commit_raw();
+        rs.apply_action(a)
+    })
+}
+
+/// Esc：清空组合。
+/// # Safety
+/// 同 `rstype_engine_free`。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_escape(e: *mut RsEngine) -> u32 {
+    let rs = engine_mut!(e);
+    ffi_guard!(ACTION_NOT_HANDLED, {
+        let a = rs.engine.cancel();
+        rs.apply_action(a)
+    })
+}
+
+/// 选择当前页第 index 个候选（0 起）。
+/// # Safety
+/// 同 `rstype_engine_free`。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_select(e: *mut RsEngine, index: u32) -> u32 {
+    let rs = engine_mut!(e);
+    ffi_guard!(ACTION_NOT_HANDLED, {
+        let a = rs.engine.select(index as usize);
+        rs.apply_action(a)
+    })
+}
+
+/// 翻页。
+/// # Safety
+/// 同 `rstype_engine_free`。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_turn_page(e: *mut RsEngine, delta: i32) -> u32 {
+    let rs = engine_mut!(e);
+    ffi_guard!(ACTION_NOT_HANDLED, {
+        let a = rs.engine.turn_page(delta as isize);
+        rs.apply_action(a)
+    })
+}
+
+/// 移动候选光标。
+/// # Safety
+/// 同 `rstype_engine_free`。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_move_cursor(e: *mut RsEngine, delta: i32) -> u32 {
+    let rs = engine_mut!(e);
+    ffi_guard!(ACTION_NOT_HANDLED, {
+        let a = rs.engine.move_cursor(delta as isize);
+        rs.apply_action(a)
+    })
+}
+
+/// 上屏文本（仅在动作码为 2 后有效）。
+/// # Safety
+/// 同 `rstype_engine_free`。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_commit_text(e: *mut RsEngine) -> *const c_char {
+    if e.is_null() {
+        return std::ptr::null();
+    }
+    unsafe { &*e }.commit_cache.as_ptr()
+}
+
+/// 预编辑文本（含 `'` 分隔符）。
+/// # Safety
+/// 同 `rstype_engine_free`。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_preedit(e: *mut RsEngine) -> *const c_char {
+    if e.is_null() {
+        return std::ptr::null();
+    }
+    unsafe { &*e }.preedit_cache.as_ptr()
+}
+
+/// 是否正在组合输入。
+/// # Safety
+/// 同 `rstype_engine_free`。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_is_composing(e: *mut RsEngine) -> u32 {
+    if e.is_null() {
+        return 0;
+    }
+    unsafe { &*e }.engine.is_composing() as u32
+}
+
+/// 候选总数。
+/// # Safety
+/// 同 `rstype_engine_free`。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_candidate_count(e: *mut RsEngine) -> u32 {
+    if e.is_null() {
+        return 0;
+    }
+    unsafe { &*e }.candidate_cache.len() as u32
+}
+
+/// 第 index 个候选的文本（全局下标，0 起）。
+/// # Safety
+/// 同 `rstype_engine_free`。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_candidate_text(e: *mut RsEngine, index: u32) -> *const c_char {
+    if e.is_null() {
+        return std::ptr::null();
+    }
+    unsafe { &*e }
+        .candidate_cache
+        .get(index as usize)
+        .map(|c| c.as_ptr())
+        .unwrap_or(std::ptr::null())
+}
+
+/// 候选类型：0 自定义词、1 整句、2 词、3 单字。
+/// # Safety
+/// 同 `rstype_engine_free`。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_candidate_kind(e: *mut RsEngine, index: u32) -> u32 {
+    if e.is_null() {
+        return 3;
+    }
+    let rs = unsafe { &*e };
+    match rs.engine.candidates().get(index as usize).map(|c| c.kind) {
+        Some(CandidateKind::Phrase) => 0,
+        Some(CandidateKind::Sentence) => 1,
+        Some(CandidateKind::Word) => 2,
+        _ => 3,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rstype_cursor(e: *mut RsEngine) -> u32 {
+    if e.is_null() {
+        return 0;
+    }
+    unsafe { &*e }.engine.cursor() as u32
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rstype_page(e: *mut RsEngine) -> u32 {
+    if e.is_null() {
+        return 0;
+    }
+    unsafe { &*e }.engine.page() as u32
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rstype_page_size(e: *mut RsEngine) -> u32 {
+    if e.is_null() {
+        return 7;
+    }
+    unsafe { &*e }.engine.page_size() as u32
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rstype_page_count(e: *mut RsEngine) -> u32 {
+    if e.is_null() {
+        return 0;
+    }
+    unsafe { &*e }.engine.page_count() as u32
+}
+
+/// 保存用户词库。
+/// # Safety
+/// 同 `rstype_engine_free`。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_save_user(e: *mut RsEngine) -> u32 {
+    if e.is_null() {
+        return 0;
+    }
+    ffi_guard!(0, {
+        let rs = unsafe { &mut *e };
+        let ok = rs.engine.user_mut().save(&rs.user_path).is_ok();
+        ok as u32
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ffi_basic_flow() {
+        unsafe {
+            let e = rstype_engine_new(std::ptr::null(), std::ptr::null());
+            assert!(!e.is_null());
+            assert_eq!(rstype_abi_version(), 1);
+            for ch in "nihao".chars() {
+                assert_eq!(rstype_process_char(e, ch as u32), ACTION_UPDATE);
+            }
+            assert_eq!(rstype_is_composing(e), 1);
+            let preedit = CStr::from_ptr(rstype_preedit(e)).to_str().unwrap().to_string();
+            assert_eq!(preedit, "ni'hao");
+            assert!(rstype_candidate_count(e) > 0);
+            let first = CStr::from_ptr(rstype_candidate_text(e, 0)).to_str().unwrap().to_string();
+            assert_eq!(rstype_space(e), ACTION_COMMIT);
+            let commit = CStr::from_ptr(rstype_commit_text(e)).to_str().unwrap().to_string();
+            assert_eq!(first, commit);
+            assert_eq!(rstype_is_composing(e), 0);
+            rstype_engine_free(e);
+        }
+    }
+}

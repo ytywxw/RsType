@@ -1,0 +1,13 @@
+[package]
+name = "rstype-dict"
+description = "RsType 词库构建工具：把 rime-ice 词库转换为 lexicon.bin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rstype-core = { path = "../rstype-core" }
+
+[[bin]]
+name = "rstype-dict"
+path = "src/main.rs"

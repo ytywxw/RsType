@@ -1,0 +1,13 @@
+[package]
+name = "rstype-ffi"
+description = "RsType 引擎 C ABI（供 fcitx5 插件链接）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["staticlib", "cdylib"]
+
+[dependencies]
+rstype-core = { path = "../rstype-core" }
+rstype-config = { path = "../rstype-config" }

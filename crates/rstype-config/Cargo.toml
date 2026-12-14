@@ -1,0 +1,9 @@
+[package]
+name = "rstype-config"
+description = "RsType 配置模型与 INI 读写（rstype.conf）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rstype-core = { path = "../rstype-core" }

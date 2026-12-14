@@ -1,0 +1,246 @@
+//! rstype-cli：无需 fcitx5 即可试打引擎、看候选、测延迟。
+//!
+//! ```text
+//! rstype-cli [--lexicon PATH] [--config PATH] type <拼音>
+//! rstype-cli [--lexicon PATH] demo
+//! rstype-cli [--lexicon PATH] bench [迭代次数]
+//! rstype-cli doctor
+//! ```
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Instant;
+
+use rstype_config::Config;
+use rstype_core::lexicon::Lexicon;
+use rstype_core::{paths, CandidateKind, Engine, Options, Phrases, UserModel};
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut lexicon_arg: Option<PathBuf> = None;
+    let mut config_arg: Option<PathBuf> = None;
+    let mut rest: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--lexicon" => {
+                lexicon_arg = args.get(i + 1).map(PathBuf::from);
+                i += 2;
+            }
+            "--config" => {
+                config_arg = args.get(i + 1).map(PathBuf::from);
+                i += 2;
+            }
+            other => {
+                rest.push(other.to_string());
+                i += 1;
+            }
+        }
+    }
+
+    let cmd = rest.first().map(|s| s.as_str()).unwrap_or("help");
+    let res = match cmd {
+        "type" => cmd_type(&lexicon_arg, &config_arg, rest.get(1).map(|s| s.as_str()).unwrap_or("")),
+        "demo" => cmd_demo(&lexicon_arg, &config_arg),
+        "bench" => cmd_bench(&lexicon_arg, &config_arg, rest.get(1).and_then(|s| s.parse().ok()).unwrap_or(30)),
+        "doctor" => cmd_doctor(&lexicon_arg, &config_arg),
+        _ => {
+            eprintln!("用法:\n  rstype-cli [--lexicon PATH] [--config PATH] type <拼音>\n  rstype-cli [--lexicon PATH] demo\n  rstype-cli [--lexicon PATH] bench [迭代次数]\n  rstype-cli doctor");
+            return ExitCode::FAILURE;
+        }
+    };
+    match res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("错误: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn find_lexicon(arg: &Option<PathBuf>) -> Option<PathBuf> {
+    if let Some(p) = arg {
+        return Some(p.clone());
+    }
+    paths::lexicon_candidates().into_iter().find(|p| p.exists())
+}
+
+fn load_engine(lexicon_arg: &Option<PathBuf>, config_arg: &Option<PathBuf>) -> Result<Engine, String> {
+    let path = find_lexicon(lexicon_arg).ok_or_else(|| "找不到 lexicon.bin，请先运行 rstype-dict build 或用 --lexicon 指定".to_string())?;
+    let lex = Lexicon::load(&path).map_err(|e| format!("加载词库 {} 失败: {e}", path.display()))?;
+    let cfg_path = config_arg.clone().unwrap_or_else(|| paths::fcitx5_config_dir().join("conf/rstype.conf"));
+    let cfg = if cfg_path.exists() { Config::load(&cfg_path) } else { Config::default() };
+    let options: Options = cfg.to_options();
+    let engine = Engine::new(Arc::new(lex), options)
+        .with_user(UserModel::load(&paths::user_model_path()))
+        .with_phrases(Phrases::load(&paths::phrases_path()));
+    Ok(engine)
+}
+
+fn kind_name(k: CandidateKind) -> &'static str {
+    match k {
+        CandidateKind::Phrase => "常用语",
+        CandidateKind::Sentence => "整句",
+        CandidateKind::Word => "词",
+        CandidateKind::Char => "单字",
+    }
+}
+
+fn kind_tag(k: CandidateKind) -> &'static str {
+    match k {
+        CandidateKind::Phrase => "P",
+        CandidateKind::Sentence => "S",
+        CandidateKind::Word => "W",
+        CandidateKind::Char => "C",
+    }
+}
+
+fn cmd_type(lexicon_arg: &Option<PathBuf>, config_arg: &Option<PathBuf>, input: &str) -> Result<(), String> {
+    let mut e = load_engine(lexicon_arg, config_arg)?;
+    let t0 = Instant::now();
+    for c in input.chars() {
+        e.process_char(c);
+    }
+    let elapsed = t0.elapsed();
+    println!("输入: {input}");
+    println!("预编辑: {}", e.preedit());
+    println!("候选 ({} 个，{:.2} ms):", e.candidates().len(), elapsed.as_secs_f64() * 1000.0);
+    for (i, c) in e.candidates().iter().enumerate() {
+        let page = i / e.page_size();
+        let idx = i % e.page_size() + 1;
+        let page_mark = if page == 0 { String::new() } else { format!("(第{}页) ", page + 1) };
+        println!("  {page_mark}{idx}. [{}] {}  ({:.2})", kind_tag(c.kind), c.text.replace('\n', "⏎"), c.score);
+        if i >= 59 {
+            break;
+        }
+    }
+    let _ = kind_name;
+    Ok(())
+}
+
+fn cmd_demo(lexicon_arg: &Option<PathBuf>, config_arg: &Option<PathBuf>) -> Result<(), String> {
+    let cases: &[(&str, &str)] = &[
+        ("xiangquzijieshangban", "想去字节上班"),
+        ("nihao", "你好"),
+        ("zhongguo", "中国"),
+        ("beijingdaxue", "北京大学"),
+        ("bjdx", "北京大学"),
+        ("zhongg", "中国（半成品）"),
+        ("shurufa", "输入法"),
+        ("github", "GitHub（中英混打）"),
+        ("xi'an", "西安（隔音符）"),
+        ("weixin", "微信"),
+    ];
+    let mut failed = 0;
+    for (input, expect) in cases {
+        let mut e = load_engine(lexicon_arg, config_arg)?;
+        for c in input.chars() {
+            e.process_char(c);
+        }
+        let t = e.candidates().iter().take(5).map(|c| c.text.clone()).collect::<Vec<_>>();
+        let ok = t.first().map(|x| x == expect || expect.starts_with(x.as_str())).unwrap_or(false);
+        if !ok {
+            failed += 1;
+        }
+        println!(
+            "{} {} -> {:?}  预编辑: {}",
+            if ok { "✓" } else { "✗" },
+            input,
+            t,
+            e.preedit()
+        );
+        if !ok {
+            println!("    期望: {expect}");
+        }
+    }
+    println!("\n{} 个用例，{} 个通过", cases.len(), cases.len() - failed);
+    if failed > 0 {
+        Err(format!("{failed} 个用例未通过"))
+    } else {
+        Ok(())
+    }
+}
+
+fn cmd_bench(lexicon_arg: &Option<PathBuf>, config_arg: &Option<PathBuf>, iters: usize) -> Result<(), String> {
+    let t0 = Instant::now();
+    let mut e = load_engine(lexicon_arg, config_arg)?;
+    let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    println!("词库加载: {:.1} ms", load_ms);
+    let samples = [
+        "xiangquzijieshangban",
+        "jintiantianqizhenhaowomenyiqiqugongyuanba",
+        "zhongguorenminjiefangjunjunren",
+        "shurufashurufashurufa",
+        "nihao",
+        "zhegegongnengshiyongshenmedeyuanli",
+        "bjdx",
+        "github",
+    ];
+    let mut all: Vec<f64> = Vec::with_capacity(iters * samples.len());
+    for _ in 0..iters {
+        for s in &samples {
+            e.cancel();
+            let t = Instant::now();
+            for c in s.chars() {
+                e.process_char(c);
+            }
+            all.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+    e.cancel();
+    all.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let p = |q: f64| all[((all.len() as f64 - 1.0) * q) as usize];
+    println!(
+        "整串按键（含每键重算）: n={}  P50={:.2}ms  P90={:.2}ms  P99={:.2}ms  max={:.2}ms",
+        all.len(),
+        p(0.50),
+        p(0.90),
+        p(0.99),
+        *all.last().unwrap()
+    );
+    // 单键延迟：取长句每按一个键的耗时
+    let s = "xiangquzijieshangban";
+    let mut per_key: Vec<f64> = Vec::new();
+    for _ in 0..iters * 5 {
+        e.cancel();
+        for c in s.chars() {
+            let t = Instant::now();
+            e.process_char(c);
+            per_key.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+    e.cancel();
+    per_key.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let p2 = |q: f64| per_key[((per_key.len() as f64 - 1.0) * q) as usize];
+    println!(
+        "单键（长句逐键）: n={}  P50={:.2}ms  P90={:.2}ms  P99={:.2}ms  max={:.2}ms",
+        per_key.len(),
+        p2(0.50),
+        p2(0.90),
+        p2(0.99),
+        *per_key.last().unwrap()
+    );
+    Ok(())
+}
+
+fn cmd_doctor(_lexicon_arg: &Option<PathBuf>, _config_arg: &Option<PathBuf>) -> Result<(), String> {
+    println!("RsType 引擎版本: {}", rstype_core::VERSION);
+    println!("C ABI 版本: {}", rstype_core::ABI_VERSION);
+    println!("配置文件: {} (存在: {})", paths::fcitx5_config_dir().join("conf/rstype.conf").display(), paths::fcitx5_config_dir().join("conf/rstype.conf").exists());
+    println!("数据目录: {} (存在: {})", paths::data_dir().display(), paths::data_dir().exists());
+    println!("常用语文件: {} (存在: {})", paths::phrases_path().display(), paths::phrases_path().exists());
+    println!("用户词库: {} (存在: {})", paths::user_model_path().display(), paths::user_model_path().exists());
+    let cands = paths::lexicon_candidates();
+    let found = cands.iter().find(|p| p.exists());
+    match found {
+        Some(p) => {
+            let lex = Lexicon::load(p).map_err(|e| format!("词库加载失败: {e}"))?;
+            println!("词库: {}", p.display());
+            println!("  节点 {}，词条 {}，英文 {}，约 {:.1} MB 内存", lex.node_count(), lex.entry_count(), lex.en_count(), lex.mem_size() as f64 / 1_048_576.0);
+        }
+        None => println!("词库: 未找到（查找路径: {:?}）", cands),
+    }
+    println!("fcitx5: {}", if Path::new("/usr/bin/fcitx5").exists() { "已安装" } else { "未安装" });
+    Ok(())
+}

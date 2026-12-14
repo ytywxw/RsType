@@ -1,0 +1,11 @@
+/target
+/.cache
+/.Trash-*/
+Cargo.lock
+*.swp
+*.tmp
+build/
+/dist/
+*.deb
+
+data/*.bin

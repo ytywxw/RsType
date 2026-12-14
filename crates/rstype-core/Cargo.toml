@@ -1,0 +1,8 @@
+[package]
+name = "rstype-core"
+description = "RsType 输入法引擎核心：音节切分、词库、解码、候选组织、用户模型（不依赖 fcitx5 / GUI）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

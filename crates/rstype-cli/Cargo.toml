@@ -1,0 +1,14 @@
+[package]
+name = "rstype-cli"
+description = "RsType 命令行工具：候选试打、演示、性能基准、环境自检"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rstype-core = { path = "../rstype-core" }
+rstype-config = { path = "../rstype-config" }
+
+[[bin]]
+name = "rstype-cli"
+path = "src/main.rs"
