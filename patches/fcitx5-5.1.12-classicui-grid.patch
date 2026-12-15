@@ -9,9 +9,19 @@
  
  class CandidateWordPrivate;
  
---- a/src/ui/classic/inputwindow.cpp	2026-12-15 17:29:16.263496507 +0800
-+++ b/src/ui/classic/inputwindow.cpp	2026-12-15 17:24:01.892284207 +0800
-@@ -447,9 +447,12 @@
+--- a/src/ui/classic/inputwindow.cpp
++++ b/src/ui/classic/inputwindow.cpp
+@@ -437,7 +437,8 @@
+     }
+     if (pango_layout_get_character_count(lowerLayout_.get())) {
+         pango_layout_get_pixel_size(lowerLayout_.get(), &w, &h);
+-        height += fontHeight + extraH;
++        // auxDown 可能是多行提示（如 v1 计算器提示框），按实际像素高度计算
++        height += std::max<int>(h, fontHeight) + extraH;
+         updateIfLarger(width, w + extraW);
+     }
+ 
+@@ -447,9 +448,20 @@
      } else if (layoutHint_ == CandidateLayoutHint::Horizontal) {
          vertical = false;
      }
@@ -21,22 +31,32 @@
      size_t wholeW = 0;
 +    size_t maxCellW = 0;
 +    size_t maxCellH = 0;
++    size_t gridLabelW = 0;
++    if (grid) {
++        for (size_t i = 0; i < nCandidates_; i++) {
++            if (labelLayouts_[i].characterCount()) {
++                updateIfLarger(gridLabelW, labelLayouts_[i].width());
++            }
++        }
++    }
      for (size_t i = 0; i < nCandidates_; i++) {
          size_t candidateW = 0;
          size_t candidateH = 0;
-@@ -467,7 +470,10 @@
+@@ -467,7 +479,12 @@
          }
          candidateW += extraW;
  
 -        if (vertical) {
 +        if (grid) {
-+            updateIfLarger(maxCellW, candidateW);
++            // 网格中只有当前候选有序号；为所有格预留同样的序号槽宽度，
++            // 避免选中项移动时候选文字左右跳动/整行宽度变化。
++            updateIfLarger(maxCellW, gridLabelW + candidateW);
 +            updateIfLarger(maxCellH, candidateH);
 +        } else if (vertical) {
              wholeH += candidateH;
              updateIfLarger(wholeW, candidateW);
          } else {
-@@ -475,6 +481,13 @@
+@@ -475,6 +492,13 @@
              updateIfLarger(wholeH, candidateH);
          }
      }
@@ -50,13 +70,25 @@
      updateIfLarger(width, wholeW);
      candidatesHeight_ = wholeH;
      height += wholeH;
-@@ -561,6 +574,27 @@
+@@ -546,8 +570,8 @@
+     if (pango_layout_get_character_count(lowerLayout_.get())) {
+         renderLayout(cr, lowerLayout_.get(), *textMargin.marginLeft,
+                      *textMargin.marginTop + currentHeight);
+-        pango_layout_get_pixel_size(lowerLayout_.get(), &w, nullptr);
+-        currentHeight += fontHeight + extraH;
++        pango_layout_get_pixel_size(lowerLayout_.get(), &w, &h);
++        currentHeight += std::max<int>(h, fontHeight) + extraH;
+     }
+ 
+     bool vertical = parent_->config().verticalCandidateList.value();
+@@ -561,6 +585,29 @@
      candidateRegions_.reserve(nCandidates_);
      size_t wholeW = 0;
      size_t wholeH = 0;
 +    const bool grid = layoutHint_ == CandidateLayoutHint::Grid;
 +    int gridCellW = 0;
 +    int gridCellH = 0;
++    int gridLabelW = 0;
 +    if (grid) {
 +        int maxW = 0;
 +        int maxH = 0;
@@ -65,10 +97,11 @@
 +            int lh = labelLayouts_[i].characterCount() ? fontHeight * labelLayouts_[i].size() : 0;
 +            int cw = candidateLayouts_[i].characterCount() ? candidateLayouts_[i].width() : 0;
 +            int ch = candidateLayouts_[i].characterCount() ? fontHeight * candidateLayouts_[i].size() : 0;
-+            maxW = std::max(maxW, lw + cw);
++            gridLabelW = std::max(gridLabelW, lw);
++            maxW = std::max(maxW, cw);
 +            maxH = std::max(maxH, std::max({fontHeight, lh, ch}));
 +        }
-+        gridCellW = maxW + extraW;
++        gridCellW = gridLabelW + maxW + extraW;
 +        gridCellH = maxH + extraH;
 +        const size_t cols = 6;
 +        const size_t rows = (nCandidates_ + cols - 1) / cols;
@@ -78,7 +111,7 @@
  
      // size of text = textMargin + actual text size.
      // HighLight = HighLight margin + TEXT.
-@@ -569,7 +603,13 @@
+@@ -569,7 +616,13 @@
      for (size_t i = 0; i < nCandidates_; i++) {
          int x;
          int y;
@@ -93,9 +126,13 @@
              x = 0;
              y = currentHeight + wholeH;
          } else {
-@@ -591,7 +631,9 @@
+@@ -590,8 +643,13 @@
+             candidateW = candidateLayouts_[i].width();
              candidateH = fontHeight * candidateLayouts_[i].size();
          }
++        if (grid) {
++            labelW = gridLabelW;
++        }
          int vheight;
 -        if (vertical) {
 +        if (grid) {

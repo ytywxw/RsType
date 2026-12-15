@@ -38,6 +38,8 @@ uint32_t rstype_select_global(RsEngine *e, uint32_t index);
 void rstype_reset(RsEngine *e);
 uint32_t rstype_turn_page(RsEngine *e, int32_t delta);
 uint32_t rstype_move_cursor(RsEngine *e, int32_t delta);
+uint32_t rstype_grid_move(RsEngine *e, int32_t dx, int32_t dy);
+const char *rstype_hint_text(RsEngine *e);
 
 const char *rstype_commit_text(RsEngine *e);
 const char *rstype_preedit(RsEngine *e);

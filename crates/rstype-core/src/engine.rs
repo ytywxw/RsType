@@ -546,9 +546,25 @@ impl Engine {
         self.options.calculator && self.input.starts_with('v') && self.input.len() > 1
     }
 
-    /// 当前是否处于 v 计算器空表达式（显示使用提示，提示项不可上屏）。
+    /// 当前是否处于 v 计算器空表达式（显示使用提示框，提示文字不可选择/上屏）。
     pub fn is_calc_hint(&self) -> bool {
         self.is_calc_mode() && self.input[1..].trim_start_matches('=').is_empty()
+    }
+
+    /// v 计算器空表达式时的提示框文字（多行）；非提示态返回 None。
+    /// 插件把它放进 fcitx5 的 auxDown 文本区，而不是候选列表：
+    /// 这样提示框不会被左右键选中，也不会被数字键/空格当成候选。
+    pub fn calc_hint_text(&self) -> Option<String> {
+        if !self.is_calc_hint() {
+            return None;
+        }
+        Some(
+            "数字计算：输入 55+15 → 70\n\
+             大小转换：输入 123 → 壹佰贰拾叁\n\
+             日期格式：输入 12.19 → 十二月十九日\n\
+             当前时间：输入 sj → 2026-12-15 14:27:45"
+                .to_string(),
+        )
     }
 
     /// 是否刚输入 v、正在显示 v 工具栏分类面板。
@@ -949,6 +965,48 @@ impl Engine {
         Action::Update
     }
 
+    /// 网格展开面板的方向键移动：按 6 列网格上下左右移动光标。
+    pub fn grid_move(&mut self, dx: isize, dy: isize) -> Action {
+        if self.candidates.is_empty() || !self.expanded {
+            return Action::NotHandled;
+        }
+        const COLS: isize = 6;
+        let last = self.candidates.len() as isize - 1;
+        let cur = self.cursor as isize;
+        let col = cur % COLS;
+        let row = cur / COLS;
+        let mut new_col = col + dx;
+        let mut new_row = row + dy;
+        if dy != 0 {
+            // 换行时保持列；最后一行如果没有该列，落到该行最后一个候选
+            new_col = col;
+        }
+        if new_col < 0 {
+            new_col = 0;
+        }
+        if new_col >= COLS {
+            new_col = COLS - 1;
+        }
+        if new_row < 0 {
+            new_row = 0;
+        }
+        let mut next = new_row * COLS + new_col;
+        if next > last {
+            if dy > 0 {
+                next = last;
+            } else {
+                next = next.min(last);
+            }
+        }
+        let next = next.clamp(0, last) as usize;
+        if next == self.cursor {
+            return Action::NotHandled;
+        }
+        self.cursor = next;
+        self.page = next / self.page_size();
+        Action::Update
+    }
+
     /// 跳到指定页。
     pub fn goto_page(&mut self, page: usize) -> Action {
         if page >= self.page_count() || page == self.page {
@@ -1028,23 +1086,8 @@ impl Engine {
                         consumed: self.input.len(),
                     });
                 }
-            } else {
-                // 空表达式：显示微信输入法风格的使用提示，保持候选框可见
-                for hint in [
-                    "数字计算：输入 55+15 → 70",
-                    "大小转换：输入 123 → 壹佰贰拾叁",
-                    "日期格式：输入 12.19 → 十二月十九日",
-                    "当前时间：输入 sj → 2026-12-15 14:27:45",
-                ] {
-                    self.candidates.push(Candidate {
-                        text: hint.to_string(),
-                        kind: CandidateKind::Phrase,
-                        comment: None,
-                        score: 100.0,
-                        consumed: self.input.len(),
-                    });
-                }
             }
+            // 空表达式不生成候选：由插件通过 auxDown 提示框显示使用说明（不可选择）
             self.breaks = vec![self.input.len()];
             return;
         }
@@ -1152,7 +1195,13 @@ impl Engine {
             score: EN_SCORE + (w.weight as f64 + 1.0).ln() * 0.01,
             consumed: norm.len(),
         });
-        let promote_en = en_exact.is_some() && best_cn_score < EN_PROMOTE_CN_BELOW;
+        // 输入本身能完整解释为拼音（或末尾是未打完的拼音半成品，如 rug = ru + g → 如果）时，
+        // 即使中文整句分数偏低也不能让英文整词（如 rug）排到第一。
+        let pinyin_explainable = full_pinyin_syllables(&norm).is_some() || has_partial_tail(&norm);
+        let promote_en = en_exact.is_some()
+            && best_cn_score < EN_PROMOTE_CN_BELOW
+            && !pinyin_explainable
+            && !mixed;
         if promote_en && !mixed {
             // 英文整词置顶时，预编辑按整串英文显示（不再按拼音强行切分）
             self.breaks = vec![norm.len()];
@@ -2600,8 +2649,11 @@ mod tests {
         assert_eq!(e.select(0), Action::Update);
         assert!(e.is_calc_mode());
         assert!(e.is_calc_hint());
-        assert_eq!(e.candidates().len(), 4);
-        assert!(e.candidates()[0].text.contains("55+15"));
+        // 提示文字走 auxDown 提示框，不占用候选列表（不可左右选择）
+        assert!(e.candidates().is_empty());
+        let hint = e.calc_hint_text().unwrap_or_default();
+        assert!(hint.contains("55+15"), "{hint}");
+        assert!(hint.lines().count() >= 4, "{hint}");
         assert_eq!(e.commit_current(), Action::Update);
         assert_eq!(e.select(0), Action::Update);
         for ch in "55+15".chars() {
@@ -2706,6 +2758,46 @@ mod tests {
         assert_eq!(e.select(idx % e.page_size()), Action::Commit("北京".into()));
         assert!(e.is_composing());
         assert_eq!(e.candidates()[0].text, "大学");
+    }
+
+    #[test]
+    fn expanded_grid_moves_by_column_and_row() {
+        let mut b = crate::lexicon::Builder::new();
+        let syl = s("shi");
+        for (i, ch) in "甲乙丙丁戊己庚辛壬癸".chars().enumerate() {
+            b.insert(&ch.to_string(), &syl, 500_000 - i as u32 * 1000);
+        }
+        let lex = std::sync::Arc::new(b.finish());
+        let mut e = Engine::new(lex, Options::default());
+        type_str(&mut e, "shi");
+        let total = e.candidates().len();
+        assert!(total >= 10, "{total}");
+        assert_eq!(e.set_expanded(true), Action::Update);
+        assert_eq!(e.cursor(), 0);
+        assert_eq!(e.grid_move(1, 0), Action::Update);
+        assert_eq!(e.cursor(), 1);
+        assert_eq!(e.grid_move(0, 1), Action::Update);
+        assert_eq!(e.cursor(), 7);
+        assert_eq!(e.grid_move(-1, 0), Action::Update);
+        assert_eq!(e.cursor(), 6);
+        assert_eq!(e.grid_move(0, -1), Action::Update);
+        assert_eq!(e.cursor(), 0);
+    }
+
+    #[test]
+    fn partial_pinyin_beats_english_exact_candidate() {
+        let mut b = crate::lexicon::Builder::new();
+        b.insert("如果", &s("ru guo"), 900_000);
+        b.insert("如", &s("ru"), 500_000);
+        b.insert("入", &s("ru"), 400_000);
+        b.insert("果", &s("guo"), 300_000);
+        b.insert_en("rug", 5000);
+        let lex = std::sync::Arc::new(b.finish());
+        let mut e = Engine::new(lex, Options::default());
+        type_str(&mut e, "rug");
+        assert_eq!(e.candidates()[0].text, "如果");
+        // 英文词仍在候选里，但不能压过可解释为拼音的中文结果
+        assert!(e.candidates().iter().any(|c| c.text == "rug"));
     }
 
     #[test]

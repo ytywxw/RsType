@@ -109,5 +109,6 @@ run_case "v 工具栏（符号 v5）" "v5 "              --expect "，"
 run_case "v 工具栏数字选分类" "v4 "                --expect "😀"
 run_case "v 关键词搜索"    "vdunhao "            --expect "、"
 run_case "候选网格展开"    $'shi\x01 '           --expect "是"
+run_case "半成品拼音 rug"   "rug "                --expect "如果"
 echo "== 结果: $pass 通过, $fail 失败 =="
 exit $((fail > 0))

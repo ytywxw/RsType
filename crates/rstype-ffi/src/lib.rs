@@ -39,6 +39,7 @@ pub struct RsEngine {
     data_dir: Option<PathBuf>,
     lexicon: Arc<Lexicon>,
     preedit_cache: CString,
+    hint_cache: CString,
     commit_cache: CString,
     context_cache: CString,
     candidate_cache: Vec<CString>,
@@ -267,6 +268,7 @@ fn save_clipboard_history(rs: &RsEngine) -> std::io::Result<()> {
 impl RsEngine {
     fn refresh(&mut self) {
         self.preedit_cache = cstring(&self.engine.preedit());
+        self.hint_cache = cstring(self.engine.calc_hint_text().as_deref().unwrap_or(""));
         self.context_cache = cstring(self.engine.context_word());
         self.candidate_cache = self.engine.candidates().iter().map(|c| cstring(&c.text)).collect();
     }
@@ -287,6 +289,7 @@ impl RsEngine {
                     self.refresh();
                 } else {
                     self.preedit_cache = CString::new("").unwrap();
+                    self.hint_cache = CString::new("").unwrap();
                     self.candidate_cache.clear();
                 }
                 ACTION_COMMIT
@@ -388,6 +391,7 @@ pub unsafe extern "C" fn rstype_engine_new(
             data_dir,
             lexicon,
             preedit_cache: CString::new("").unwrap(),
+            hint_cache: CString::new("").unwrap(),
             commit_cache: CString::new("").unwrap(),
             context_cache: CString::new("").unwrap(),
             candidate_cache: Vec::new(),
@@ -640,6 +644,7 @@ pub unsafe extern "C" fn rstype_reset(e: *mut RsEngine) {
         let rs = unsafe { &mut *e };
         let _ = rs.engine.cancel();
         rs.preedit_cache = CString::new("").unwrap();
+        rs.hint_cache = CString::new("").unwrap();
         rs.candidate_cache.clear();
     }));
 }
@@ -678,6 +683,29 @@ pub unsafe extern "C" fn rstype_move_cursor(e: *mut RsEngine, delta: i32) -> u32
         let a = rs.engine.move_cursor(delta as isize);
         rs.apply_action(a)
     })
+}
+
+/// 网格展开面板方向键移动（dx 列方向、dy 行方向）。
+/// # Safety
+/// 同 `rstype_engine_free`。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_grid_move(e: *mut RsEngine, dx: i32, dy: i32) -> u32 {
+    let rs = engine_mut!(e);
+    ffi_guard!(ACTION_NOT_HANDLED, {
+        let a = rs.engine.grid_move(dx as isize, dy as isize);
+        rs.apply_action(a)
+    })
+}
+
+/// v 计算器提示框文字（多行）；非提示态返回空串。
+/// # Safety
+/// 同 `rstype_engine_free`。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_hint_text(e: *mut RsEngine) -> *const c_char {
+    if e.is_null() {
+        return c"".as_ptr();
+    }
+    unsafe { &*e }.hint_cache.as_ptr()
 }
 
 /// 上屏文本（仅在动作码为 2 后有效）。

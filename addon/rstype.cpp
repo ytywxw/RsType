@@ -10,8 +10,10 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <sys/stat.h>
 #include <sys/select.h>
 #include <cstdio>
 #include <cstdlib>
@@ -565,23 +567,49 @@ std::string displayCandidateText(const std::string &text, size_t maxChars = 28) 
     return out;
 }
 
-// 从图片历史路径（img-1920x1080-hash.png）生成候选显示文本。
+// 从图片历史路径（img-1920x1080-hash.png）生成可区分的候选显示文本：
+// 尺寸 + 保存时间(HH:MM) + 短哈希，例如「图片 1920×1080 19:35 #3fa9」。
 std::string clipboardImageLabel(const std::string &path) {
-    std::string name = path.substr(path.find_last_of('/') == std::string::npos ? 0 : path.find_last_of('/') + 1);
+    const size_t slash = path.find_last_of('/');
+    const std::string name = slash == std::string::npos ? path : path.substr(slash + 1);
+    std::string dims;
+    std::string shortId;
     if (name.rfind("img-", 0) == 0) {
-        size_t dash = name.find('-', 4);
+        const size_t dash = name.find('-', 4);
         if (dash != std::string::npos) {
-            name = name.substr(4, dash - 4);
-            for (char &c : name) {
-                if (c == 'x') {
-                    c = 'x'; // keep ascii x; display uses × below
-                }
-            }
-            size_t xpos = name.find('x');
+            const std::string wh = name.substr(4, dash - 4);
+            const size_t xpos = wh.find('x');
             if (xpos != std::string::npos) {
-                return "图片 " + name.substr(0, xpos) + "×" + name.substr(xpos + 1);
+                dims = wh.substr(0, xpos) + "×" + wh.substr(xpos + 1);
+            }
+            const size_t dot = name.rfind('.');
+            if (dot != std::string::npos && dot > dash + 1) {
+                const std::string hex = name.substr(dash + 1, dot - dash - 1);
+                const size_t take = std::min<size_t>(4, hex.size());
+                shortId = hex.substr(hex.size() - take);
             }
         }
+    }
+    std::string clock;
+    struct stat st {};
+    if (stat(path.c_str(), &st) == 0) {
+        struct tm lt {};
+        if (localtime_r(&st.st_mtime, &lt)) {
+            char buf[16];
+            if (std::strftime(buf, sizeof(buf), "%H:%M", &lt) > 0) {
+                clock = buf;
+            }
+        }
+    }
+    if (!dims.empty()) {
+        std::string out = "图片 " + dims;
+        if (!clock.empty()) {
+            out += " " + clock;
+        }
+        if (!shortId.empty()) {
+            out += " #" + shortId;
+        }
+        return out;
     }
     return "图片";
 }
@@ -1308,13 +1336,25 @@ public:
             } else if (sym >= FcitxKey_1 && sym <= FcitxKey_9) {
                 action = rstype_select(st->engine, static_cast<uint32_t>(sym - FcitxKey_1));
             } else if (sym == FcitxKey_Left) {
-                action = rstype_move_cursor(st->engine, -1);
+                action = rstype_is_expanded(st->engine)
+                             ? rstype_grid_move(st->engine, -1, 0)
+                             : rstype_move_cursor(st->engine, -1);
             } else if (sym == FcitxKey_Right) {
-                action = rstype_move_cursor(st->engine, 1);
-            } else if (sym == FcitxKey_Up || sym == FcitxKey_Page_Up || sym == FcitxKey_minus ||
+                action = rstype_is_expanded(st->engine)
+                             ? rstype_grid_move(st->engine, 1, 0)
+                             : rstype_move_cursor(st->engine, 1);
+            } else if (sym == FcitxKey_Up) {
+                action = rstype_is_expanded(st->engine)
+                             ? rstype_grid_move(st->engine, 0, -1)
+                             : rstype_turn_page(st->engine, -1);
+            } else if (sym == FcitxKey_Page_Up || sym == FcitxKey_minus ||
                        ((sym == FcitxKey_Tab || sym == FcitxKey_ISO_Left_Tab) && shift)) {
                 action = rstype_turn_page(st->engine, -1);
-            } else if (sym == FcitxKey_Down || sym == FcitxKey_Page_Down || sym == FcitxKey_equal ||
+            } else if (sym == FcitxKey_Down) {
+                action = rstype_is_expanded(st->engine)
+                             ? rstype_grid_move(st->engine, 0, 1)
+                             : rstype_turn_page(st->engine, 1);
+            } else if (sym == FcitxKey_Page_Down || sym == FcitxKey_equal ||
                        ((sym == FcitxKey_Tab || sym == FcitxKey_ISO_Left_Tab) && !shift)) {
                 action = rstype_turn_page(st->engine, 1);
             } else if (sym == FcitxKey_bracketleft) {
@@ -1754,6 +1794,17 @@ void RsTypeEngine::updateUI(InputContext *ic) {
         return;
     }
 
+    // v 计算器空表达式：使用 auxDown 提示框（纯文本、不可左右选择、数字/空格不提交提示）
+    const char *hint = rstype_hint_text(st->engine);
+    if (hint && *hint) {
+        Text hintText;
+        hintText.append(hint);
+        panel.setAuxDown(hintText);
+        ic->updatePreedit();
+        ic->updateUserInterface(UserInterfaceComponent::InputPanel, false);
+        return;
+    }
+
     const uint32_t total = rstype_candidate_count(st->engine);
     const uint32_t pageSize = std::max<uint32_t>(1, rstype_page_size(st->engine));
     const uint32_t cursor = rstype_cursor(st->engine);
@@ -1762,24 +1813,29 @@ void RsTypeEngine::updateUI(InputContext *ic) {
     // 把全部候选放进列表，由 CommonCandidateList 分页：classicui 才能显示翻页箭头并响应鼠标翻页
     auto candidateList = std::make_unique<RsTypeCandidateList>(this, ic);
     candidateList->setPageSize(static_cast<int>(pageSize));
-    if (rstype_is_expanded(st->engine)) {
+    const bool expanded = rstype_is_expanded(st->engine) != 0;
+    if (expanded) {
         candidateList->setLayoutHint(CandidateLayoutHint::Grid);
     } else {
         candidateList->setLayoutHint(rstype_candidate_layout(st->engine) == 1
                                          ? CandidateLayoutHint::Vertical
                                          : CandidateLayoutHint::Horizontal);
     }
-    // 与微信输入法一致的纯数字序号（不显示「1.」点号），末尾留空格隔开候选词。
-    // 展开网格每页 18 条，标签数量必须覆盖 pageSize（否则 CommonCandidateList 会抛异常闪退）。
-    static const std::vector<std::string> kLabels = [] {
-        std::vector<std::string> v;
-        v.reserve(36);
-        for (int i = 1; i <= 36; ++i) {
-            v.push_back(std::to_string(i) + " ");
+    // 与微信输入法一致：普通候选条所有候选都显示纯数字序号；
+    // 网格展开面板只有当前选中候选显示序号，其他格留空（选中格另有高亮背景）。
+    // 标签数量必须覆盖 pageSize（否则 CommonCandidateList 会抛异常闪退）。
+    const uint32_t cursorInPage =
+        cursor >= page * pageSize ? cursor - page * pageSize : 0;
+    std::vector<std::string> labels;
+    labels.reserve(pageSize);
+    for (uint32_t i = 0; i < pageSize; ++i) {
+        if (expanded) {
+            labels.push_back(i == cursorInPage ? std::to_string(i + 1) + " " : std::string());
+        } else {
+            labels.push_back(std::to_string(i + 1) + " ");
         }
-        return v;
-    }();
-    candidateList->setLabels(kLabels);
+    }
+    candidateList->setLabels(labels);
     candidateList->setCursorPositionAfterPaging(CursorPositionAfterPaging::ResetToFirst);
     for (uint32_t i = 0; i < total; ++i) {
         const char *text = rstype_candidate_text(st->engine, i);
