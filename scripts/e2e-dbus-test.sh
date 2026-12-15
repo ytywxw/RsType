@@ -113,5 +113,6 @@ run_case "v 关键词搜索"    "vdunhao "            --expect "、"
 run_case "候选网格展开"    $'shi\x01 '           --expect "是"
 run_case "半成品拼音 rug"   "rug "                --expect "如果"
 run_case "候选网格按行数字选词" $'shi\x01\x01'"2" --expect "师"
+run_case "网格第一行上箭头收起" $'shi\x01\x02 ' --expect "是"
 echo "== 结果: $pass 通过, $fail 失败 =="
 exit $((fail > 0))

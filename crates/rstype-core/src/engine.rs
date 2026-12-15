@@ -40,8 +40,9 @@ const FUZZY_STEP_PENALTY: f64 = 8.0;
 pub const EXPANDED_COLS: usize = 6;
 pub const EXPANDED_ROWS: usize = 6;
 /// 候选框单行最大宽度预算（单位：1 = 一个汉字宽；ASCII 约 0.55）。
-/// 微信输入法候选框宽度上限固定，候选较长时自动减少每页/每行数量。
-const CANDIDATE_WIDTH_BUDGET: f64 = 30.0;
+/// 微信输入法候选框宽度固定（与 classicui 的 23*fontHeight 固定面板对齐），
+/// 候选较长时自动减少常规候选条每页数量，保证不撑宽面板。
+const CANDIDATE_WIDTH_BUDGET: f64 = 27.5;
 /// 常规候选每页最多 9 个（去掉候选数量设置项后的默认值）。
 const MAX_NORMAL_CANDIDATES: usize = 9;
 /// 候选显示文本最大估算宽度（与插件 displayCandidateText 的截断保持同一量级）。
@@ -51,7 +52,7 @@ const MAX_DISPLAY_UNITS: f64 = 24.0;
 pub const GRID_TEXT_BUDGET: f64 = 7.0;
 /// 展开网格每列的宽度预算（单位：1 = 一个汉字宽）；6 列固定宽度，
 /// 候选按自身宽度跨 1–6 列，放不下时换到下一行（参考微信输入法展开面板）。
-const GRID_COL_UNITS: f64 = 4.5;
+const GRID_COL_UNITS: f64 = 5.0;
 
 /// 整句解码结果：文本、分数、分词（用于用户学习）。
 struct SentenceOut {
@@ -355,9 +356,9 @@ fn display_units_capped(text: &str) -> f64 {
     u
 }
 
-/// 单个候选占用的估算宽度（含序号槽与间隔）。
+/// 单个候选占用的估算宽度（含序号槽、左右文本边距与候选间距）。
 fn candidate_slot_units(text: &str) -> f64 {
-    0.65 + display_units_capped(text) + 0.5
+    1.75 + display_units_capped(text)
 }
 
 /// 按显示截断规则估算文本宽度：超过 max_units 时截断并追加「…」（宽度 +1）。
@@ -676,6 +677,17 @@ impl Engine {
             }
         }
         None
+    }
+
+    /// 当前选中候选是否位于展开网格的第一行（用于按上箭头收起网格）。
+    pub fn grid_on_first_row(&self) -> bool {
+        if !self.expanded {
+            return false;
+        }
+        self.grid_rows_for_page(self.page)
+            .first()
+            .map(|row| row.iter().any(|it| it.index == self.cursor))
+            .unwrap_or(false)
     }
 
     /// 按全局下标选择候选（鼠标点击 / 测试用；跨页安全）。
@@ -3128,7 +3140,7 @@ mod tests {
     #[test]
     fn candidate_count_and_grid_cols_adapt_to_length() {
         let mut b = crate::lexicon::Builder::new();
-        // 9 个 2 字词 → 一页 9 个、网格 6 列
+        // 固定宽度候选条：9 个 2 字词放不下 9 个，按宽度每页 7 个；网格固定 6 列
         let words = ["甲乙", "丙丁", "戊己", "庚辛", "壬癸", "子丑", "寅卯", "辰巳", "午未"];
         for (i, text) in words.iter().enumerate() {
             let syl = s("ce shi");
@@ -3137,7 +3149,7 @@ mod tests {
         let lex = std::sync::Arc::new(b.finish());
         let mut e = Engine::new(lex.clone(), Options::default());
         type_str(&mut e, "ceshi");
-        assert_eq!(e.page_size(), 9);
+        assert_eq!(e.page_size(), 7);
         assert_eq!(e.grid_cols(), 6);
 
         // 很长的候选（如剪贴板文本）→ 常规每页 1 个；展开网格仍固定 6 列，长候选跨多列
@@ -3151,7 +3163,7 @@ mod tests {
         assert_eq!(e2.grid_cols(), 6);
         let _ = e2.set_expanded(true);
         assert_eq!(e2.grid_cols(), 6);
-        assert_eq!(e2.grid_span_at(0), 3);
+        assert_eq!(e2.grid_span_at(0), 2);
         assert_eq!(e2.page_size(), 1);
     }
 
@@ -3188,6 +3200,7 @@ mod tests {
         assert_eq!(e.grid_label_index(5), 6);
         assert_eq!(e.grid_label_index(6), 0);
         assert_eq!(e.grid_row_item(2), Some(2));
+        assert!(e.grid_on_first_row());
         assert_eq!(e.grid_move(1, 0), Action::Update);
         assert_eq!(e.cursor(), 1);
         assert_eq!(e.grid_move(0, 1), Action::Update);
@@ -3197,10 +3210,12 @@ mod tests {
         assert_eq!(e.grid_label_index(10), 0);
         assert_eq!(e.grid_label_index(0), 0);
         assert_eq!(e.grid_row_item(3), Some(9));
+        assert!(!e.grid_on_first_row());
         assert_eq!(e.grid_move(-1, 0), Action::Update);
         assert_eq!(e.cursor(), 6);
         assert_eq!(e.grid_move(0, -1), Action::Update);
         assert_eq!(e.cursor(), 0);
+        assert!(e.grid_on_first_row());
     }
 
     #[test]

@@ -55,6 +55,7 @@ uint32_t rstype_page_start(RsEngine *e);
 uint32_t rstype_grid_span(RsEngine *e, uint32_t local_index);
 uint32_t rstype_grid_label_index(RsEngine *e, uint32_t local_index);
 int32_t rstype_grid_row_item(RsEngine *e, uint32_t nth);
+uint32_t rstype_grid_first_row(RsEngine *e);
 uint32_t rstype_goto_page(RsEngine *e, uint32_t page);
 uint32_t rstype_save_user(RsEngine *e);
 uint32_t rstype_is_calc_mode(RsEngine *e);

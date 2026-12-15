@@ -857,6 +857,14 @@ pub unsafe extern "C" fn rstype_grid_row_item(e: *mut RsEngine, nth: u32) -> i32
     }
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn rstype_grid_first_row(e: *mut RsEngine) -> u32 {
+    if e.is_null() {
+        return 0;
+    }
+    unsafe { &*e }.engine.grid_on_first_row() as u32
+}
+
 /// 是否处于 v 工具栏分类面板（刚输入 v，尚未进入符号/表情等面板）。
 #[no_mangle]
 pub unsafe extern "C" fn rstype_is_v_toolbar_menu(e: *mut RsEngine) -> u32 {

@@ -1351,9 +1351,14 @@ public:
                              ? rstype_grid_move(st->engine, 1, 0)
                              : rstype_move_cursor(st->engine, 1);
             } else if (sym == FcitxKey_Up) {
-                action = rstype_is_expanded(st->engine)
-                             ? rstype_grid_move(st->engine, 0, -1)
-                             : rstype_turn_page(st->engine, -1);
+                if (rstype_is_expanded(st->engine)) {
+                    // 参考微信输入法：网格第一行按上箭头收起网格，其余行正常上移
+                    action = rstype_grid_first_row(st->engine)
+                                 ? rstype_set_expanded(st->engine, 0)
+                                 : rstype_grid_move(st->engine, 0, -1);
+                } else {
+                    action = rstype_turn_page(st->engine, -1);
+                }
             } else if (sym == FcitxKey_Page_Up || sym == FcitxKey_minus ||
                        ((sym == FcitxKey_Tab || sym == FcitxKey_ISO_Left_Tab) && shift)) {
                 action = rstype_turn_page(st->engine, -1);

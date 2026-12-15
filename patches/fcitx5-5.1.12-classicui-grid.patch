@@ -55,7 +55,7 @@
      ClassicUI *parent_;
      GObjectUniquePtr<PangoFontMap> fontMap_;
      double fontMapDefaultDPI_ = 96.0;
-@@ -117,6 +124,18 @@
+@@ -117,6 +124,25 @@
      int hoverIndex_ = -1;
  
  private:
@@ -70,7 +70,14 @@
 +        size_t wholeW = 0;
 +        size_t wholeH = 0;
 +    };
++    struct HorizontalLayoutInfo {
++        int fixedTotal = 0;
++        int extraGap = 0;
++        int arrowReserve = 0;
++    };
 +    GridLayoutInfo computeGridLayout(int fontHeight, int extraW) const;
++    HorizontalLayoutInfo computeHorizontalLayout(int fontHeight, int extraW,
++                                                 bool withArrows);
      std::pair<unsigned int, unsigned int> sizeHint();
  };
  
@@ -201,10 +208,42 @@
          nCandidates_ = 0;
          candidateIndex_ = -1;
          hasPrev_ = false;
-@@ -397,6 +410,51 @@
+@@ -397,6 +410,83 @@
      return {width, height};
  }
  
++InputWindow::HorizontalLayoutInfo
++InputWindow::computeHorizontalLayout(int fontHeight, int extraW,
++                                     bool withArrows) {
++    HorizontalLayoutInfo info;
++    // 普通横排候选条与展开网格使用同一固定总宽，候选数量/长度变化都不会改变面板宽度。
++    info.fixedTotal = 23 * fontHeight;
++    int arrowW = 0;
++    if (withArrows) {
++        auto &theme = parent_->theme();
++        const auto &prev = theme.loadAction(*theme.inputPanel->prev);
++        const auto &next = theme.loadAction(*theme.inputPanel->next);
++        if (prev.valid() && next.valid()) {
++            arrowW = prev.width() + next.width();
++        }
++    }
++    info.arrowReserve = arrowW;
++    const int avail = std::max(0, info.fixedTotal - arrowW);
++    int natural = 0;
++    for (size_t i = 0; i < nCandidates_; i++) {
++        int lw = labelLayouts_[i].characterCount() ? labelLayouts_[i].width() : 0;
++        int cw = candidateLayouts_[i].characterCount()
++                     ? candidateLayouts_[i].width()
++                     : 0;
++        natural += lw + cw + extraW;
++    }
++    if (nCandidates_ > 0) {
++        int extra = avail - natural;
++        info.extraGap = extra > 0 ? extra / static_cast<int>(nCandidates_) : 0;
++    }
++    return info;
++}
++
 +InputWindow::GridLayoutInfo
 +InputWindow::computeGridLayout(int fontHeight, int extraW) const {
 +    GridLayoutInfo info;
@@ -212,9 +251,9 @@
 +        return info;
 +    }
 +    const int cols = std::max(1, gridColumns_);
-+    // 微信输入法风格：展开面板总宽固定（约 21 个行高像素，对应 6 列），
-+    // 每个候选按宽度跨 1..6 列；放不下就换行，长短候选混排时只影响所在行的数量。
-+    const int fixedTotal = 21 * fontHeight;
++    // 微信输入法风格：展开面板与普通候选条共用固定总宽（约 23 个行高像素，
++    // 对应 6 列），候选按宽度跨 1..6 列；放不下就换行，长短候选混排时只影响所在行的数量。
++    const int fixedTotal = 23 * fontHeight;
 +    info.cells.resize(nCandidates_);
 +    int curRow = 0;
 +    int curCol = 0;
@@ -253,7 +292,7 @@
  std::pair<unsigned int, unsigned int> InputWindow::sizeHint() {
      auto &theme = parent_->theme();
      auto *fontDesc =
-@@ -437,7 +495,8 @@
+@@ -437,7 +527,8 @@
      }
      if (pango_layout_get_character_count(lowerLayout_.get())) {
          pango_layout_get_pixel_size(lowerLayout_.get(), &w, &h);
@@ -263,11 +302,12 @@
          updateIfLarger(width, w + extraW);
      }
  
-@@ -447,9 +506,11 @@
+@@ -447,9 +538,12 @@
      } else if (layoutHint_ == CandidateLayoutHint::Horizontal) {
          vertical = false;
      }
 +    const bool grid = layoutHint_ == CandidateLayoutHint::Grid;
++    const bool horizontal = !grid && !vertical;
  
      size_t wholeH = 0;
      size_t wholeW = 0;
@@ -275,7 +315,7 @@
      for (size_t i = 0; i < nCandidates_; i++) {
          size_t candidateW = 0;
          size_t candidateH = 0;
-@@ -467,7 +528,9 @@
+@@ -467,14 +561,25 @@
          }
          candidateW += extraW;
  
@@ -286,7 +326,8 @@
              wholeH += candidateH;
              updateIfLarger(wholeW, candidateW);
          } else {
-@@ -475,6 +538,11 @@
+-            wholeW += candidateW;
++            // 横排候选条由 computeHorizontalLayout() 固定总宽并均分候选间距
              updateIfLarger(wholeH, candidateH);
          }
      }
@@ -294,20 +335,24 @@
 +        gridLayout = computeGridLayout(fontHeight, static_cast<int>(extraH));
 +        wholeW = gridLayout.wholeW;
 +        wholeH = gridLayout.wholeH;
++    } else if (horizontal && nCandidates_ > 0) {
++        auto hLayout = computeHorizontalLayout(
++            fontHeight, static_cast<int>(extraW), hasPrev_ || hasNext_);
++        wholeW = static_cast<size_t>(hLayout.fixedTotal);
 +    }
      updateIfLarger(width, wholeW);
      candidatesHeight_ = wholeH;
      height += wholeH;
-@@ -482,7 +550,7 @@
+@@ -482,7 +587,7 @@
      width += *margin.marginLeft + *margin.marginRight;
      height += *margin.marginTop + *margin.marginBottom;
  
 -    if (nCandidates_ && (hasPrev_ || hasNext_)) {
-+    if (!grid && nCandidates_ && (hasPrev_ || hasNext_)) {
++    if (!grid && !horizontal && nCandidates_ && (hasPrev_ || hasNext_)) {
          const auto &prev = theme.loadAction(*theme.inputPanel->prev);
          const auto &next = theme.loadAction(*theme.inputPanel->next);
          if (prev.valid() && next.valid()) {
-@@ -546,8 +614,8 @@
+@@ -546,8 +651,8 @@
      if (pango_layout_get_character_count(lowerLayout_.get())) {
          renderLayout(cr, lowerLayout_.get(), *textMargin.marginLeft,
                       *textMargin.marginTop + currentHeight);
@@ -318,11 +363,17 @@
      }
  
      bool vertical = parent_->config().verticalCandidateList.value();
-@@ -561,15 +629,47 @@
+@@ -561,15 +666,53 @@
      candidateRegions_.reserve(nCandidates_);
      size_t wholeW = 0;
      size_t wholeH = 0;
 +    const bool grid = layoutHint_ == CandidateLayoutHint::Grid;
++    const bool horizontal = !grid && !vertical;
++    HorizontalLayoutInfo hLayout;
++    if (horizontal && nCandidates_ > 0) {
++        hLayout = computeHorizontalLayout(fontHeight, static_cast<int>(extraW),
++                                          hasPrev_ || hasNext_);
++    }
 +    GridLayoutInfo gridLayout;
 +    std::vector<int> gridRowY;
 +    int gridLabelW = 0;
@@ -367,7 +418,7 @@
              x = 0;
              y = currentHeight + wholeH;
          } else {
-@@ -590,8 +690,13 @@
+@@ -590,13 +733,18 @@
              candidateW = candidateLayouts_[i].width();
              candidateH = fontHeight * candidateLayouts_[i].size();
          }
@@ -382,7 +433,13 @@
              vheight = std::max({fontHeight, labelH, candidateH});
              wholeH += vheight + extraH;
          } else {
-@@ -622,17 +727,24 @@
+             vheight = candidatesHeight_ - extraH;
+-            wholeW += candidateW + labelW + extraW;
++            wholeW += candidateW + labelW + extraW + hLayout.extraGap;
+         }
+         const auto &highlightMargin = *theme.inputPanel->highlight->margin;
+         const auto &clickMargin = *theme.inputPanel->highlight->clickMargin;
+@@ -622,17 +770,24 @@
              highlight = true;
          }
          Rect candidateRegion;
@@ -418,7 +475,7 @@
          candidateRegions_.push_back(candidateRegion);
          if (labelLayouts_[i].characterCount()) {
              labelLayouts_[i].render(cr, x, y, fontHeight, highlight);
-@@ -646,7 +758,7 @@
+@@ -646,7 +801,7 @@
  
      prevRegion_ = Rect();
      nextRegion_ = Rect();
@@ -427,7 +484,7 @@
          const auto &prev = theme.loadAction(*theme.inputPanel->prev);
          const auto &next = theme.loadAction(*theme.inputPanel->next);
          if (prev.valid() && next.valid()) {
-@@ -817,14 +929,7 @@
+@@ -817,14 +972,7 @@
      prevHovered = prevRegion_.contains(x, y);
      if (!prevHovered) {
          nextHovered = nextRegion_.contains(x, y);
@@ -445,7 +502,7 @@
      needRepaint = needRepaint || prevHovered_ != prevHovered;
 --- a/src/ui/classic/xcbinputwindow.h
 +++ b/src/ui/classic/xcbinputwindow.h
-@@ -35,10 +35,15 @@
+@@ -35,10 +35,17 @@
      int calculatePositionX(const Rect &cursorRect,
                             const Rect *closestScreen) const;
      int calculatePositionY(const Rect &cursorRect,
@@ -458,6 +515,8 @@
 +    bool positionFrozen_ = false;
 +    int frozenX_ = 0;
 +    int frozenY_ = 0;
++    int frozenW_ = 0;
++    int frozenH_ = 0;
 +    InputContext *frozenIc_ = nullptr;
  };
  
@@ -491,7 +550,7 @@
              }
  
              // If after flip, top is out of the screen, we still prefer the top
-@@ -149,11 +149,77 @@
+@@ -149,11 +149,97 @@
          return;
      }
  
@@ -501,12 +560,40 @@
 +        !panel.preedit().empty();
      const Rect &cursorRect = inputContext->cursorRect();
      const Rect *closestScreen = getClosestScreen(cursorRect);
++    auto &theme = parent_->theme();
++    const int leftSW = theme.inputPanel->shadowMargin->marginLeft.value();
++    const int rightSW = theme.inputPanel->shadowMargin->marginRight.value();
++    const int topSW = theme.inputPanel->shadowMargin->marginTop.value();
++    const int bottomSW = theme.inputPanel->shadowMargin->marginBottom.value();
++    int actualWidth = width() - leftSW - rightSW;
++    actualWidth = actualWidth <= 0 ? width() : actualWidth;
++    int actualHeight = height() - topSW - bottomSW;
++    actualHeight = actualHeight <= 0 ? height() : actualHeight;
++    auto contentFitsScreen = [&](int wx, int wy) -> bool {
++        if (!closestScreen) {
++            return true;
++        }
++        const int contentX = wx + leftSW;
++        const int contentY = wy + topSW;
++        return contentX >= closestScreen->left() &&
++               contentX + actualWidth <= closestScreen->right() &&
++               contentY >= closestScreen->top() &&
++               contentY + actualHeight <= closestScreen->bottom();
++    };
++
 +    int x = 0;
 +    int y = 0;
 +    // ukui-menu 的搜索框在首次获得焦点前会上报过期的 cursorRect；若冻结在首次位置，
 +    // 候选窗会停留在错误位置。对它始终跟随 cursorRect 更新位置。
 +    const bool allowFreeze = inputContext->program() != "ukui-menu";
-+    if (composing && allowFreeze && positionFrozen_ && frozenIc_ == inputContext) {
++    // 冻结位置只有在当前窗口尺寸仍能完整放进屏幕时才沿用：
++    // 展开网格后窗口变高，若会溢出屏幕则重新计算位置（下方放不下会自动翻到光标上方），
++    // 而不是把窗口硬往上推盖住输入区。
++    const bool useFrozen = composing && allowFreeze && positionFrozen_ &&
++                           frozenIc_ == inputContext &&
++                           frozenW_ == width() && frozenH_ == height() &&
++                           contentFitsScreen(frozenX_, frozenY_);
++    if (useFrozen) {
 +        // 同一次组合输入期间保持候选窗位置不变：客户端内联预编辑会随每个字母变长，
 +        // 上报的 cursorRect 水平右移；若每次都跟随，候选窗会逐键向右抖动。
 +        x = frozenX_;
@@ -529,23 +616,15 @@
 +            frozenIc_ = inputContext;
 +            frozenX_ = x;
 +            frozenY_ = y;
++            frozenW_ = width();
++            frozenH_ = height();
 +        } else {
 +            positionFrozen_ = false;
 +            frozenIc_ = nullptr;
 +        }
 +    }
-+    // 最终兜底：无论位置是冻结的还是刚计算的，都保证整个候选窗（含安全边距）
-+    // 不超出光标所在屏幕。展开网格后窗口变高/变宽时，会在这里自动回拉而不是溢出屏幕。
-+    if (closestScreen) {
-+        auto &theme = parent_->theme();
-+        const int leftSW = theme.inputPanel->shadowMargin->marginLeft.value();
-+        const int rightSW = theme.inputPanel->shadowMargin->marginRight.value();
-+        const int topSW = theme.inputPanel->shadowMargin->marginTop.value();
-+        const int bottomSW = theme.inputPanel->shadowMargin->marginBottom.value();
-+        int actualWidth = width() - leftSW - rightSW;
-+        actualWidth = actualWidth <= 0 ? width() : actualWidth;
-+        int actualHeight = height() - topSW - bottomSW;
-+        actualHeight = actualHeight <= 0 ? height() : actualHeight;
++    // 最终兜底：极端情况下（窗口高/宽接近或超过屏幕）保证内容不越出屏幕。
++    if (closestScreen && !contentFitsScreen(x, y)) {
 +        int contentX = x + leftSW;
 +        int contentY = y + topSW;
 +        const int minX = closestScreen->left();
@@ -571,7 +650,7 @@
      wc.stack_mode = XCB_STACK_MODE_ABOVE;
      xcb_aux_configure_window(ui_->connection(), wid_,
                               XCB_CONFIG_WINDOW_STACK_MODE |
-@@ -177,11 +243,25 @@
+@@ -177,11 +263,25 @@
          updateDPI(inputContext);
      }
      auto [width, height] = InputWindow::update(inputContext);
