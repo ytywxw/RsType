@@ -26,6 +26,10 @@ pub struct RsEngine {
     config_path: PathBuf,
     /// 单按 Shift 切中/英模式：0 左右 1 仅左 2 仅右 3 关闭（与 rstype.conf 的 ShiftToggle 对应）。
     shift_toggle: u32,
+    /// 中文标点样式：0 全角（Fullwidth），1 半角（Halfwidth）。
+    punctuation_style: u32,
+    /// 自定义切中英快捷键（rstype.conf 的 ToggleKey，如 "Ctrl+Shift+Space"；空=只用 Shift）。
+    toggle_key: CString,
     user_path: PathBuf,
     data_dir: Option<PathBuf>,
     lexicon: Arc<Lexicon>,
@@ -40,6 +44,13 @@ fn shift_toggle_mode(cfg: &Config) -> u32 {
         rstype_config::ShiftToggle::Left => 1,
         rstype_config::ShiftToggle::Right => 2,
         rstype_config::ShiftToggle::Off => 3,
+    }
+}
+
+fn punctuation_style_mode(cfg: &Config) -> u32 {
+    match cfg.punctuation_style {
+        rstype_config::PunctuationStyle::Fullwidth => 0,
+        rstype_config::PunctuationStyle::Halfwidth => 1,
     }
 }
 
@@ -147,9 +158,14 @@ impl RsEngine {
             }
             Action::Commit(text) => {
                 self.commit_cache = cstring(&text);
-                self.preedit_cache = CString::new("").unwrap();
-                self.candidate_cache.clear();
                 let _ = self.engine.user_mut().save(&self.user_path);
+                if self.engine.is_composing() {
+                    // 分段上屏：只上屏了前缀候选，剩余拼音仍在组合中，刷新预编辑与候选缓存
+                    self.refresh();
+                } else {
+                    self.preedit_cache = CString::new("").unwrap();
+                    self.candidate_cache.clear();
+                }
                 ACTION_COMMIT
             }
         }
@@ -163,6 +179,8 @@ impl RsEngine {
             .unwrap_or_else(|| self.config_path.clone());
         let cfg = Config::load(&path);
         self.shift_toggle = shift_toggle_mode(&cfg);
+        self.punctuation_style = punctuation_style_mode(&cfg);
+        self.toggle_key = cstring(&cfg.toggle_key);
         self.engine.set_options(cfg.to_options());
         let phrases = Phrases::load(&paths::phrases_path());
         self.engine.set_phrases(phrases);
@@ -215,10 +233,14 @@ pub unsafe extern "C" fn rstype_engine_new(
             .with_user(UserModel::load(&user_path))
             .with_phrases(Phrases::load(&phrases_path));
         let shift_toggle = shift_toggle_mode(&cfg);
+        let punctuation_style = punctuation_style_mode(&cfg);
+        let toggle_key = cstring(&cfg.toggle_key);
         let mut rs = RsEngine {
             engine,
             config_path: cfg_path,
             shift_toggle,
+            punctuation_style,
+            toggle_key,
             user_path,
             data_dir,
             lexicon,
@@ -255,6 +277,29 @@ pub unsafe extern "C" fn rstype_shift_toggle(e: *mut RsEngine) -> u32 {
         return 0;
     }
     unsafe { (*e).shift_toggle }
+}
+
+/// 中文标点样式：0 全角（Fullwidth），1 半角（Halfwidth）。
+/// # Safety
+/// 同 `rstype_engine_free`。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_punctuation_style(e: *mut RsEngine) -> u32 {
+    if e.is_null() {
+        return 0;
+    }
+    unsafe { (*e).punctuation_style }
+}
+
+/// 自定义切中英快捷键（如 "Ctrl+Shift+Space"，空串表示仅用 Shift）。
+/// 返回内部缓存字符串，生命周期到下一次 reload 为止。
+/// # Safety
+/// 同 `rstype_engine_free`。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_toggle_key(e: *mut RsEngine) -> *const c_char {
+    if e.is_null() {
+        return c"".as_ptr();
+    }
+    unsafe { (*e).toggle_key.as_ptr() }
 }
 
 /// # Safety
@@ -602,7 +647,7 @@ mod tests {
         unsafe {
             let e = rstype_engine_new(std::ptr::null(), std::ptr::null());
             assert!(!e.is_null());
-            assert_eq!(rstype_abi_version(), 1);
+            assert_eq!(rstype_abi_version(), 2);
             for ch in "nihao".chars() {
                 assert_eq!(rstype_process_char(e, ch as u32), ACTION_UPDATE);
             }

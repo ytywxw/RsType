@@ -73,6 +73,8 @@ DEFAULT_RSTYPE = {
     "PageSize": "7",
     "CandidateLayout": "Horizontal",
     "ShiftToggle": "Both",
+    "PunctuationStyle": "Fullwidth",
+    "ToggleKey": "",
     "ThemeMode": "System",
 }
 
@@ -604,7 +606,23 @@ class SettingsWindow(QtWidgets.QWidget):
 
     # ---------------- 输入页 ----------------
     def _build_input_page(self):
-        page, lay = self._new_page("输入", "候选数量、排列方向与中英文切换方式")
+        # 输入页内容较多，放进滚动区避免小窗口下各行被垂直压缩/裁切
+        page = QtWidgets.QWidget()
+        outer = QtWidgets.QVBoxLayout(page)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        inner = QtWidgets.QWidget()
+        inner.setObjectName("scrollHost")
+        lay = QtWidgets.QVBoxLayout(inner)
+        lay.setContentsMargins(0, 0, 6, 0)
+        lay.setSpacing(14)
+        header, _hl = self._page_header("输入", "候选数量、排列方向与中英文切换方式")
+        lay.addWidget(header)
 
         cl = self._new_card(lay, "候选条")
         self.stepper_page_size = Stepper(3, 9, 7)
@@ -621,8 +639,22 @@ class SettingsWindow(QtWidgets.QWidget):
         self._add_row(cl, "单按 Shift 切换中英文",
                       "关闭后仍可按住 Shift 临时输入大写字母", self.seg_shift)
         self._add_separator(cl)
-        hint = QtWidgets.QLabel("· 切换中英文：单按 Shift 或 Ctrl+Space（fcitx5 全局）\n"
-                                "· 选词：数字键 1–9；翻页：- / = 或 ↑ / ↓；取消：Esc")
+        self.seg_punct = Segmented(["全角标点", "半角标点"])
+        self.seg_punct.changed.connect(self._on_punctuation_style)
+        self._add_row(cl, "中文标点样式",
+                      "全角：，。？！；半角：ASCII . , ? !（数字内的 . , : 始终半角）", self.seg_punct)
+        self._add_separator(cl)
+        self.edit_toggle_key = QtWidgets.QLineEdit()
+        self.edit_toggle_key.setPlaceholderText("留空只用 Shift；示例：Ctrl+Shift+Space、Alt+A、F9")
+        self.edit_toggle_key.setAttribute(QtCore.Qt.WA_InputMethodEnabled, False)
+        self.edit_toggle_key.editingFinished.connect(self._on_toggle_key_changed)
+        self._add_row(cl, "自定义切中英快捷键",
+                      "可选 Ctrl / Alt / Shift / Super 组合；修改后立即生效", self.edit_toggle_key)
+        self._add_separator(cl)
+        hint = QtWidgets.QLabel("· 切换中英文：单按 Shift 或 Ctrl+Space（fcitx5 全局），也可自定义快捷键\n"
+                                "· 选词：数字键 1–9；翻页：- / =、↑ / ↓、PgUp / PgDn、[ / ]、Tab / Shift+Tab；取消：Esc\n"
+                                "· 全 / 半角：Shift+Space 切换直接输入的全角/半角字符；数字内标点自动保持半角\n"
+                                "· 引号：中文模式下按 \" 和 ' 左右交替输出 “ ” 与 ‘ ’")
         hint.setObjectName("hint")
         hint.setWordWrap(True)
         cl.addWidget(hint)
@@ -643,6 +675,8 @@ class SettingsWindow(QtWidgets.QWidget):
         self._add_row(cl, "个人词频", "记录你选过的词，让常用同音词自动排到前面", box)
 
         lay.addStretch(1)
+        scroll.setWidget(inner)
+        outer.addWidget(scroll)
         return page
 
     # ---------------- 外观页 ----------------
@@ -751,7 +785,7 @@ class SettingsWindow(QtWidgets.QWidget):
         kv = QtWidgets.QHBoxLayout()
         kv.addWidget(self._kv("当前版本", f"v{__version__}"))
         kv.addSpacing(28)
-        kv.addWidget(self._kv("引擎 ABI", "v1"))
+        kv.addWidget(self._kv("引擎 ABI", "v2"))
         kv.addStretch(1)
         cl.addLayout(kv)
 
@@ -856,6 +890,8 @@ class SettingsWindow(QtWidgets.QWidget):
         # blocked signals until connections are attached lazily: set current is enough
         shift_map = {"Both": 0, "Left": 1, "Right": 2, "Off": 3}
         self.seg_shift.set_current(shift_map.get(self.cfg.get("ShiftToggle", "Both"), 0))
+        self.seg_punct.set_current(1 if self.cfg.get("PunctuationStyle", "Fullwidth") == "Halfwidth" else 0)
+        self.edit_toggle_key.setText(self.cfg.get("ToggleKey", ""))
 
         classic_theme = read_ini_value(classicui_conf_path(), "Theme", "rstype")
         mode = self.cfg.get("ThemeMode", "System")
@@ -937,6 +973,22 @@ class SettingsWindow(QtWidgets.QWidget):
         write_ini_keys(rstype_conf_path(), {"ShiftToggle": val})
         reload_addon("rstype")
         self._toast("已保存并生效")
+
+    def _on_punctuation_style(self, idx):
+        val = "Halfwidth" if idx == 1 else "Fullwidth"
+        self.cfg["PunctuationStyle"] = val
+        write_ini_keys(rstype_conf_path(), {"PunctuationStyle": val})
+        reload_addon("rstype")
+        self._toast("已保存并生效")
+
+    def _on_toggle_key_changed(self):
+        val = self.edit_toggle_key.text().strip()
+        if val == self.cfg.get("ToggleKey", ""):
+            return
+        self.cfg["ToggleKey"] = val
+        write_ini_keys(rstype_conf_path(), {"ToggleKey": val})
+        reload_addon("rstype")
+        self._toast("已保存自定义快捷键" if val else "已清空自定义快捷键")
 
     def _on_theme_changed(self, idx):
         dark = idx == 1
@@ -1028,7 +1080,7 @@ class SettingsWindow(QtWidgets.QWidget):
                 break
         if lp:
             size_mb = lp.stat().st_size / (1024 * 1024)
-            set_row("lexicon", str(lp), f"{size_mb:.1f} MB · 89 万中文词条 + 2.3 万英文词条 + 60 万词对")
+            set_row("lexicon", str(lp), f"{size_mb:.1f} MB · 89 万中文词条 + 2.3 万英文词条 + 400 万词对")
         else:
             set_row("lexicon", "未找到 lexicon.bin", "请先安装词库")
         pp = phrases_path()
@@ -1049,6 +1101,11 @@ def main():
     app.setStyleSheet(STYLE_SHEET)
     # 高 DPI（Kylin 桌面常见 2x 缩放）
     w = SettingsWindow()
+    # 居中到鼠标所在屏幕（没有则主屏）的可用区域
+    screen = app.screenAt(QtGui.QCursor.pos()) or app.primaryScreen()
+    if screen is not None:
+        geo = screen.availableGeometry()
+        w.move(geo.center().x() - w.width() // 2, geo.center().y() - w.height() // 2)
     w.show()
     return app.exec_()
 

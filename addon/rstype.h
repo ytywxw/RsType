@@ -23,6 +23,8 @@ const char *rstype_version(void);
 uint32_t rstype_lexicon_size(const RsEngine *e);
 uint32_t rstype_candidate_layout(RsEngine *e); /* 0 横排 1 竖排 */
 uint32_t rstype_shift_toggle(RsEngine *e);     /* 0 左右 1 仅左 2 仅右 3 关闭 */
+uint32_t rstype_punctuation_style(RsEngine *e);/* 0 全角 1 半角 */
+const char *rstype_toggle_key(RsEngine *e);    /* 自定义切中英快捷键，空串=仅用 Shift */
 
 uint32_t rstype_process_char(RsEngine *e, uint32_t ch);
 uint32_t rstype_backspace(RsEngine *e);

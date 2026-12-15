@@ -18,19 +18,20 @@ M0 技术验证完成，v0.1 MVP 的"能日用"主干已跑通：**在银河麒�
 | `crates/rstype-config`：`rstype.conf` INI 读写（默认值 / 越界夹取 / 未知键保留） | ✅ 完成，3 个单测 |
 | `crates/rstype-ffi`：C ABI（按键 / 候选 / 预编辑 / 上屏 / 重载 / 用户词库落盘） | ✅ 完成 |
 | `crates/rstype-cli`：`type` / `demo` / `bench` / `doctor` | ✅ 完成 |
-| `addon/`：fcitx5 插件（按键映射、中文标点、单按 Shift 切中英、候选条 UI、鼠标选词） | ✅ 完成，已加载运行 |
+| `addon/`：fcitx5 插件（按键映射、中文标点/引号交替/数字内半角/全半角切换、自定义切中英快捷键、单按 Shift 切中英、候选条 UI、鼠标选词） | ✅ 完成，已加载运行 |
 | `themes/rstype` 与 `themes/rstype-dark`：简约浅色 / 暗色候选窗主题 | ✅ 第一版 |
-| `scripts/e2e-dbus-test.sh`：独立临时 D-Bus 总线上、经 fcitx5 portal 前端的真实端到端测试（隔离用户词库） | ✅ 12/12 通过（`cargo test` 18+3+1、`rstype-cli demo` 10/10） |
+| `scripts/e2e-dbus-test.sh`：独立临时 D-Bus 总线上、经 fcitx5 portal 前端的真实端到端测试（隔离用户词库） | ✅ 15/15 通过（`cargo test --workspace` 24+3+2+1 全过、`rstype-cli demo` 16/16） |
 | `rstype-settings` 设置窗口（PyQt5 卡片式：输入 / 外观 / 常用语 / 关于，保存即时生效） | ✅ 完成，已实测 |
 | 状态栏、安装包（deb）、Shift 双击互译、翻译/语音/同步等 | ⏳ 待后续里程碑（见规划文档 §9） |
 
-### 实测指标（本机 Kylin V10 SP1，词库 48MB / 89 万词条 / 60 万词对）
+### 实测指标（本机 Kylin V10 SP1，词库 87 MB / 89 万中文词条 / 400 万词对）
 
-- 词库加载：约 120 ms（进程内缓存，整个 fcitx5 只加载一次）
-- 单键延迟（`bench` 逐键）：P50 0.5 ms、P90 1.3 ms、P99 2.7 ms
+- 词库加载：约 100–260 ms（进程内缓存，整个 fcitx5 只加载一次）
+- 单键延迟（`bench` 逐键）：P50 0.7 ms、P90 1.7–2.4 ms、P99 2.8 ms
 - 首候选示例：`xiangquzijieshangban` → 想去字节上班；`zhongg` → 中国；`bjdx` → 北京大学；`github` → GitHub；`woaigithub` → 我爱GitHub；`shiyongpython` → 使用python；`xi'an` → 西安；`jintiantianqizhenhaowomenyiqiqugongyuanba` → 今天天气真好我们一起去公园吧
-- 2026-12-14 修正：字表（8105）字频与词库词频量级不一致（约 10 倍），导致 `zhongg` 时「中+个」压过「中国」；已对字表权重做 0.1 缩放，`rstype-cli demo` 10/10。
-- 2026-12-15 排序优化：候选按真实分数混排并裁掉冷僻同音词（`jintian` 第 2 候选不再是「金田」）；整句解码加入词二元语法（`吧/把` 等句末虚词、常见搭配更准）；选词一次即可让同音词下次排第一（如选过「华为」后 `huawei` 首选变为「华为」）。
+- 2026-12-14 修正：字表（8105）字频与词库词频量级不一致（约 10 倍），导致 `zhongg` 时「中+个」压过「中国」；已对字表权重做 0.1 缩放。
+- 2026-12-15 排序优化：候选按真实分数混排并裁掉冷僻同音词（`jintian` 第 2 候选不再是「金田」）；整句解码加入语料校准 unigram + 词二元语法/跳词 bigram + BOS/EOS；选词一次即可让同音词下次排第一（如选过「华为」后 `huawei` 首选变为「华为」）；93 条口语评测首选命中 93/93。
+- 2026-12-15 按键与标点细节：中文引号左右交替、数字内 `.,:` 保持半角、`PunctuationStyle=Halfwidth` 半角标点、Shift+Space 全半角字符切换、翻页扩展（`- =`、`↑ ↓`、`PgUp/PgDn`、`[ ]`、`Tab/Shift+Tab`）、自定义切中英快捷键（`ToggleKey`）、选前缀候选保留剩余拼音继续选词（分段上屏）；设置窗口居中打开并新增标点样式/快捷键配置，托盘右键「配置」通过同目录 `fcitx5-config-qt` 包装打开 RsType 设置。
 
 ## 候选排序与语言模型
 
@@ -42,11 +43,19 @@ M0 技术验证完成，v0.1 MVP 的"能日用"主干已跑通：**在银河麒�
 - **候选组织**：中英混打（拼音前缀 + 英文后缀，`woaigithub` → 我爱GitHub / 我爱github）→ 整句候选（最多 3 个，分差 > 3.0 丢弃）→ 首词候选（词/单字按分数混排，冷僻候选低于最佳 9 分即裁剪）→ 英文整词精确匹配（中文整句明显不成立时置顶并隐藏噪声整句）。
 - **用户学习**：选词/选句写入 `~/.local/share/rstype/user.tsv`（带时间衰减）；整句会同时学习其构成的词，加成强度足以让选过一次的同音词下次排第一。
 
+## 按键与标点
+
+- **中英文**：单按 Shift（左右 / 仅左 / 仅右 / 可关闭）；`ToggleKey` 可配置自定义快捷键（如 `Ctrl+Shift+Space`、`Alt+A`、`F9`）；fcitx5 全局 `Ctrl+Space` 仍可用。
+- **选词/翻页/编辑**：数字键 `1`–`9` 选词；空格/回车上屏；退格删拼音；Esc 取消；`←/→` 移动候选光标；`- / =`、`↑ / ↓`、`PgUp / PgDn`、`[ / ]`、`Tab / Shift+Tab` 翻页。
+- **分段上屏**：输入长句时选中只覆盖前半段的候选（如 `juzhongdakai` 选「居中」），上屏后剩余拼音 `dakai` 留在组合中可继续选「打开」。
+- **标点**：中文模式自动输出全角标点（`，。？！；：（）【】「」《》`）；`PunctuationStyle=Halfwidth` 可切为 ASCII 半角标点；`"` / `'` 在中文模式下左右交替输出 `“ ”` / `‘ ’`（组合中 `'` 仍是隔音符）；数字后面紧跟的 `.` `,` `:` `;` `_` 始终保持半角（`3.14`、`12:30`）；Shift+Space 切换全角/半角字符模式（全角时直接输出的数字/符号转全角）。
+- 托盘右键「配置」：`scripts/install-dev.sh` 会安装 `fcitx5-config-qt` 包装脚本，直接打开 RsType 设置窗口（不再弹 fcitx5-configtool 找不到工具的错误框）。
+
 ## 设置窗口
 
-命令行运行 `rstype-settings`（或应用菜单里的「RsType 设置」），卡片式简约风格，四个页面：
+命令行运行 `rstype-settings`（或应用菜单里的「RsType 设置」，或托盘右键「配置」），卡片式简约风格，打开时居中于当前屏幕，四个页面：
 
-- **输入**：每页候选个数（3–9）、候选排列（横排 / 竖排）、单按 Shift 切中英（左右 Shift / 仅左 / 仅右 / 关闭）、用户词频学习与「清空学习记录」；
+- **输入**：每页候选个数（3–9）、候选排列（横排 / 竖排）、单按 Shift 切中英（左右 Shift / 仅左 / 仅右 / 关闭）、中文标点样式（全角 / 半角）、自定义切中英快捷键、用户词频学习与「清空学习记录」；
 - **外观**：候选窗浅色 / 暗色主题切换（实时预览，写入 classicui 主题并立即下发）；
 - **常用语**：添加 / 删除自定义词与常用短语（编码 + 内容），保存到 `~/.local/share/rstype/phrases.tsv`，立即生效；
 - **关于**：版本、引擎 ABI、配置/词库/常用语/用户词频路径与统计、打开目录按钮、开源许可说明。
@@ -164,7 +173,9 @@ crates/
 addon/           fcitx5 C++ 薄插件、rstype.h、注册配置、图标
 themes/          候选窗主题：rstype（浅色）/ rstype-dark（暗色）
 tools/e2e/       sd-bus 端到端测试客户端
-scripts/         e2e-dbus-test.sh、install-dev.sh、fetch-lexicon.sh
+tools/eval/      排序回归评测集（cases.tsv）
+settings/        PyQt5 设置窗口（rstype-settings）
+scripts/         e2e-dbus-test.sh、eval-cases.sh、install-dev.sh、switch-desktop.sh、fetch-lexicon.sh、fetch-corpus.sh
 data/            词库快照输出目录（*.bin 不入库）
 docs/            产品规划、M0 验证报告
 ```
@@ -175,8 +186,8 @@ docs/            产品规划、M0 验证报告
 常用语：`~/.local/share/rstype/phrases.tsv`（`编码<TAB>词[<TAB>权重]`，支持 `\n` 换行、简拼匹配）。
 用户词库：`~/.local/share/rstype/user.tsv`（自动生成，30 天衰减）。
 
-当前生效的配置项（引擎侧）：`PageSize`（3–9）、`CandidateLayout`（横排/竖排由主题/插件侧控制）。
-其余键已能读写并被保留，随着功能实现逐步生效。
+当前生效的配置项：`PageSize`（3–9）、`CandidateLayout`（横排/竖排）、`ShiftToggle`（Both/Left/Right/Off）、`PunctuationStyle`（Fullwidth/Halfwidth）、`ToggleKey`（自定义切中英快捷键，空=仅 Shift）、`ThemeMode`（外观页）。
+其余规划中的键已能读写并被保留，随着功能实现逐步生效。
 
 ## 许可
 

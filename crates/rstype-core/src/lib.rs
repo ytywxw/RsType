@@ -30,4 +30,4 @@ pub use user::{Phrases, UserModel};
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// C ABI 版本号；不兼容变更时递增。
-pub const ABI_VERSION: u32 = 1;
+pub const ABI_VERSION: u32 = 2;

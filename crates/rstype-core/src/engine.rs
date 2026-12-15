@@ -33,6 +33,8 @@ struct SentenceOut {
     text: String,
     score: f64,
     words: Vec<String>,
+    /// 覆盖的规范化输入字节长度（整句候选等于输入全长的 n）
+    end: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,6 +55,8 @@ pub struct Candidate {
     pub kind: CandidateKind,
     pub comment: Option<String>,
     pub score: f64,
+    /// 该候选覆盖的规范化输入字节长度；小于输入长度时，选择它后剩余拼音会留在组合中继续选词。
+    pub consumed: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,6 +102,7 @@ struct PathNode {
 struct FirstWord {
     text: String,
     score: f64,
+    end: usize,
 }
 
 /// 从某个位置开始的一个完整词匹配。
@@ -119,7 +124,7 @@ struct Decoded {
     chars: Vec<FirstWord>,
 }
 
-fn collect_path(path: &Option<Rc<PathNode>>) -> (String, Vec<usize>, Vec<String>) {
+fn collect_path_full(path: &Option<Rc<PathNode>>) -> (String, Vec<usize>, Vec<String>, usize) {
     let mut nodes: Vec<&PathNode> = Vec::new();
     let mut cur = path.as_deref();
     while let Some(n) = cur {
@@ -130,12 +135,14 @@ fn collect_path(path: &Option<Rc<PathNode>>) -> (String, Vec<usize>, Vec<String>
     let mut text = String::new();
     let mut breaks = Vec::new();
     let mut words = Vec::with_capacity(nodes.len());
+    let mut end = 0usize;
     for n in nodes {
         text.push_str(&n.text);
         breaks.extend_from_slice(&n.word_breaks);
         words.push(n.text.to_string());
+        end = n.end;
     }
-    (text, breaks, words)
+    (text, breaks, words, end)
 }
 
 /// 输入串是否完全由完整拼音音节组成；返回最少音节数。
@@ -396,9 +403,7 @@ impl Engine {
             return Action::NotHandled;
         }
         if let Some(c) = self.candidates.get(self.cursor).cloned() {
-            self.learn(&c);
-            self.clear_state();
-            Action::Commit(c.text)
+            self.finish_candidate(c)
         } else {
             self.commit_raw()
         }
@@ -411,12 +416,31 @@ impl Engine {
             return Action::NotHandled;
         }
         if let Some(c) = self.candidates.get(global).cloned() {
-            self.learn(&c);
-            self.clear_state();
-            Action::Commit(c.text)
+            self.finish_candidate(c)
         } else {
             Action::NotHandled
         }
+    }
+
+    /// 提交一个候选：整句/完整词清空组合；只覆盖输入前缀的词/单字（如 juzhongdakai 选「居中」）
+    /// 上屏后把剩余拼音（dakai）留在组合里继续选词（长句分段上屏基础行为）。
+    fn finish_candidate(&mut self, c: Candidate) -> Action {
+        self.learn(&c);
+        let text = c.text.clone();
+        let norm = normalize(&self.input);
+        if c.consumed > 0 && c.consumed < norm.len() {
+            let rest = norm[c.consumed..].to_string();
+            self.candidates.clear();
+            self.breaks.clear();
+            self.cursor = 0;
+            self.page = 0;
+            self.sentence_words.clear();
+            self.input = rest;
+            self.recompute();
+        } else {
+            self.clear_state();
+        }
+        Action::Commit(text)
     }
 
     /// 回车：原样上屏当前输入字母。
@@ -532,6 +556,7 @@ impl Engine {
                     kind: CandidateKind::Phrase,
                     comment: None,
                     score: score + 1_000_000.0,
+                    consumed: norm.len(),
                 });
             }
         }
@@ -553,6 +578,7 @@ impl Engine {
                             kind: CandidateKind::Word,
                             comment: None,
                             score: 8.0,
+                            consumed: norm.len(),
                         });
                         mixed = true;
                     }
@@ -564,6 +590,7 @@ impl Engine {
                         kind: CandidateKind::Word,
                         comment: None,
                         score: 7.9,
+                        consumed: norm.len(),
                     });
                     mixed = true;
                 }
@@ -591,6 +618,7 @@ impl Engine {
             kind: CandidateKind::Word,
             comment: None,
             score: EN_SCORE + (w.weight as f64 + 1.0).ln() * 0.01,
+            consumed: norm.len(),
         });
         let promote_en = en_exact.is_some() && best_cn_score < EN_PROMOTE_CN_BELOW;
         if promote_en && !mixed {
@@ -615,7 +643,8 @@ impl Engine {
                 if s.words.len() >= 2 {
                     self.sentence_words.insert(s.text.clone(), s.words);
                 }
-                self.candidates.push(Candidate { text: s.text, kind: CandidateKind::Sentence, comment: None, score });
+                let consumed = s.end;
+                self.candidates.push(Candidate { text: s.text, kind: CandidateKind::Sentence, comment: None, score, consumed });
             }
         }
         if !promote_en {
@@ -631,9 +660,9 @@ impl Engine {
         let mut wordish: Vec<Candidate> = decoded
             .words
             .into_iter()
-            .map(|w| Candidate { text: w.text, kind: CandidateKind::Word, comment: None, score: w.score })
+            .map(|w| Candidate { text: w.text, kind: CandidateKind::Word, comment: None, score: w.score, consumed: w.end })
             .chain(decoded.chars.into_iter().map(|w| {
-                Candidate { text: w.text, kind: CandidateKind::Char, comment: None, score: w.score }
+                Candidate { text: w.text, kind: CandidateKind::Char, comment: None, score: w.score, consumed: w.end }
             }))
             .collect();
         wordish.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
@@ -719,7 +748,7 @@ impl Engine {
                         match target.get(m.text.as_ref()) {
                             Some(old) if old.score >= score => {}
                             _ => {
-                                target.insert(m.text.to_string(), FirstWord { text: m.text.to_string(), score });
+                                target.insert(m.text.to_string(), FirstWord { text: m.text.to_string(), score, end: m.end });
                             }
                         }
                     }
@@ -777,7 +806,7 @@ impl Engine {
             eprintln!("decode {norm:?} n={n} finals={}", finals.len());
         }
         for st in finals {
-            let (text, breaks, words) = collect_path(&st.path);
+            let (text, breaks, words, end) = collect_path_full(&st.path);
             if show_paths {
                 eprintln!("  path {:.2} {}", st.score, words.join("|"));
             }
@@ -789,7 +818,7 @@ impl Engine {
                     // 分差过大的备选整句没有参考价值，直接丢弃
                     continue;
                 }
-                sentences.push(SentenceOut { text, score: st.score, words });
+                sentences.push(SentenceOut { text, score: st.score, words, end });
                 if sentences.len() >= self.options.sentence_limit.max(1) {
                     break;
                 }
@@ -1133,12 +1162,35 @@ mod tests {
     }
 
     #[test]
+    fn select_partial_candidate_keeps_remaining_input() {
+        let lex = Lexicon::build(vec![
+            ("居中".to_string(), s("ju zhong"), 100_000),
+            ("打开".to_string(), s("da kai"), 100_000),
+        ]);
+        let mut e = Engine::new(Arc::new(lex), Options::default());
+        type_str(&mut e, "juzhongdakai");
+        let idx = e
+            .candidates()
+            .iter()
+            .position(|c| c.text == "居中" && c.kind == CandidateKind::Word)
+            .expect("候选里应有首词「居中」");
+        let page = idx / e.page_size();
+        e.goto_page(page);
+        assert_eq!(e.select(idx % e.page_size()), Action::Commit("居中".into()));
+        assert!(e.is_composing());
+        assert_eq!(e.input(), "dakai");
+        assert_eq!(top(&e)[0], "打开");
+        assert_eq!(e.commit_current(), Action::Commit("打开".into()));
+        assert!(!e.is_composing());
+    }
+
+    #[test]
     fn select_page_and_backspace() {
         let mut e = test_engine();
         type_str(&mut e, "nihao");
-        // 选择第二个候选
-        let second = e.page_candidates()[1].text.clone();
-        assert_eq!(e.select(1), Action::Commit(second.clone()));
+        // 选择第一个候选（整句，覆盖全部输入）
+        let first = e.page_candidates()[0].text.clone();
+        assert_eq!(e.select(0), Action::Commit(first.clone()));
         assert!(!e.is_composing());
         assert_eq!(e.candidates().len(), 0);
 

@@ -58,6 +58,15 @@ sed "s|@EXEC@|$PREFIX/bin/rstype-settings|g" "$ROOT/settings/rstype-settings.des
 }
 chmod 644 "$PREFIX/share/applications/rstype-settings.desktop"
 
+# 托盘右键「配置」：fcitx5 自带的 fcitx5-configtool 会查找 fcitx5-config-qt，找不到会弹错；
+# 这里提供一个同名包装脚本直接打开 RsType 设置窗口。
+cat > "$PREFIX/bin/fcitx5-config-qt" <<'WRAP'
+#!/bin/sh
+# RsType v0.1 用自带设置窗口替代 fcitx5-configtool
+exec "$(dirname "$0")/rstype-settings" "$@"
+WRAP
+chmod 755 "$PREFIX/bin/fcitx5-config-qt"
+
 echo "==> 3/3 写入 fcitx5 配置"
 CFG="${XDG_CONFIG_HOME:-$HOME/.config}/fcitx5"
 mkdir -p "$CFG/conf"

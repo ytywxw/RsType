@@ -13,6 +13,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include <fcitx/addonfactory.h>
 #include <fcitx/addoninstance.h>
@@ -64,6 +65,189 @@ const char *mapPunct(KeySym sym) {
     return nullptr;
 }
 
+// 半角标点（对应 kPunctMap 的 ASCII 写法）
+const char *mapPunctHalf(KeySym sym) {
+    switch (sym) {
+    case FcitxKey_comma: return ",";
+    case FcitxKey_period: return ".";
+    case FcitxKey_question: return "?";
+    case FcitxKey_exclam: return "!";
+    case FcitxKey_colon: return ":";
+    case FcitxKey_semicolon: return ";";
+    case FcitxKey_parenleft: return "(";
+    case FcitxKey_parenright: return ")";
+    case FcitxKey_bracketleft: return "[";
+    case FcitxKey_bracketright: return "]";
+    case FcitxKey_braceleft: return "{";
+    case FcitxKey_braceright: return "}";
+    case FcitxKey_less: return "<";
+    case FcitxKey_greater: return ">";
+    case FcitxKey_asciitilde: return "~";
+    case FcitxKey_grave: return "`";
+    case FcitxKey_underscore: return "_";
+    case FcitxKey_dollar: return "$";
+    default: return nullptr;
+    }
+}
+
+// 数字内需要保持半角的标点（如 3.14 / 12:30 / 1,000）
+bool isNumericPunct(KeySym sym) {
+    return sym == FcitxKey_period || sym == FcitxKey_comma || sym == FcitxKey_colon ||
+           sym == FcitxKey_semicolon || sym == FcitxKey_underscore;
+}
+
+bool continuesNumber(KeySym sym) {
+    return sym == FcitxKey_period || sym == FcitxKey_comma || sym == FcitxKey_colon;
+}
+
+std::string utf8Encode(char32_t cp) {
+    std::string out;
+    if (cp <= 0x7f) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7ff) {
+        out.push_back(static_cast<char>(0xc0 | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3f)));
+    } else if (cp <= 0xffff) {
+        out.push_back(static_cast<char>(0xe0 | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3f)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3f)));
+    } else {
+        out.push_back(static_cast<char>(0xf0 | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3f)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3f)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3f)));
+    }
+    return out;
+}
+
+// 全角字符转换（ASCII 可见字符 0x21–0x7E → U+FF01–U+FF5E，空格 → U+3000）
+std::string fullwidthChar(unsigned char c) {
+    if (c == ' ') {
+        return utf8Encode(0x3000);
+    }
+    if (c >= 0x21 && c <= 0x7e) {
+        return utf8Encode(0xfee0 + c);
+    }
+    return std::string(1, static_cast<char>(c));
+}
+
+std::string trimAscii(const std::string &s) {
+    size_t a = 0;
+    while (a < s.size() && std::isspace(static_cast<unsigned char>(s[a]))) {
+        ++a;
+    }
+    size_t b = s.size();
+    while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) {
+        --b;
+    }
+    return s.substr(a, b - a);
+}
+
+std::string lowerAscii(std::string s) {
+    for (auto &c : s) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return s;
+}
+
+struct ToggleKeySpec {
+    bool ctrl = false;
+    bool alt = false;
+    bool shift = false;
+    bool super = false;
+    KeySym sym = static_cast<KeySym>(0);
+    bool valid = false;
+};
+
+KeySym keySymFromName(const std::string &rawName) {
+    const std::string name = lowerAscii(trimAscii(rawName));
+    if (name.empty()) {
+        return static_cast<KeySym>(0);
+    }
+    if (name.size() == 1) {
+        char c = name[0];
+        return static_cast<KeySym>(static_cast<unsigned char>(c));
+    }
+    if (name == "space") return FcitxKey_space;
+    if (name == "enter" || name == "return") return FcitxKey_Return;
+    if (name == "tab") return FcitxKey_Tab;
+    if (name == "esc" || name == "escape") return FcitxKey_Escape;
+    if (name == "backspace") return FcitxKey_BackSpace;
+    if (name == "delete" || name == "del") return FcitxKey_Delete;
+    if (name == "insert" || name == "ins") return FcitxKey_Insert;
+    if (name == "home") return FcitxKey_Home;
+    if (name == "end") return FcitxKey_End;
+    if (name == "pageup" || name == "prior") return FcitxKey_Page_Up;
+    if (name == "pagedown" || name == "next") return FcitxKey_Page_Down;
+    if (name == "up") return FcitxKey_Up;
+    if (name == "down") return FcitxKey_Down;
+    if (name == "left") return FcitxKey_Left;
+    if (name == "right") return FcitxKey_Right;
+    if (name.size() >= 2 && name[0] == 'f') {
+        char *end = nullptr;
+        long n = std::strtol(name.c_str() + 1, &end, 10);
+        if (end && *end == '\0' && n >= 1 && n <= 12) {
+            return static_cast<KeySym>(FcitxKey_F1 + (n - 1));
+        }
+    }
+    return static_cast<KeySym>(0);
+}
+
+// 解析 ToggleKey 配置，如 "Ctrl+Shift+Space"、"Alt+A"、"F9"、"Ctrl+grave"
+ToggleKeySpec parseToggleKey(const char *spec) {
+    ToggleKeySpec out;
+    if (!spec || !*spec) {
+        return out;
+    }
+    std::vector<std::string> parts;
+    std::string cur;
+    for (const char *p = spec; *p; ++p) {
+        if (*p == '+') {
+            parts.push_back(cur);
+            cur.clear();
+        } else {
+            cur.push_back(*p);
+        }
+    }
+    parts.push_back(cur);
+    if (parts.empty()) {
+        return out;
+    }
+    for (size_t i = 0; i + 1 < parts.size(); ++i) {
+        const std::string m = lowerAscii(trimAscii(parts[i]));
+        if (m.empty()) {
+            continue;
+        }
+        if (m == "ctrl" || m == "control") {
+            out.ctrl = true;
+        } else if (m == "alt") {
+            out.alt = true;
+        } else if (m == "shift") {
+            out.shift = true;
+        } else if (m == "super" || m == "meta" || m == "win" || m == "cmd") {
+            out.super = true;
+        } else {
+            return out;
+        }
+    }
+    out.sym = keySymFromName(parts.back());
+    out.valid = out.sym != static_cast<KeySym>(0);
+    return out;
+}
+
+bool toggleKeyMatches(const ToggleKeySpec &ks, KeySym sym, bool ctrl, bool alt, bool shift, bool super) {
+    if (!ks.valid) {
+        return false;
+    }
+    if (ks.ctrl != ctrl || ks.alt != alt || ks.shift != shift || ks.super != super) {
+        return false;
+    }
+    if (sym >= FcitxKey_A && sym <= FcitxKey_Z) {
+        sym = static_cast<KeySym>(sym + 32);
+    }
+    return sym == ks.sym;
+}
+
 } // namespace
 
 class RsTypeEngine;
@@ -81,6 +265,11 @@ public:
     bool english = false;
     bool shiftPressed = false;
     bool shiftUsed = false;
+    // 中文引号左右交替状态
+    bool doubleQuoteOpen = false;
+    bool singleQuoteOpen = false;
+    // 上一个直接输出的字符是否为数字（数字内 . , : 等保持半角）
+    bool lastWasDigit = false;
 };
 
 class RsTypeCandidateWord : public CandidateWord {
@@ -175,11 +364,6 @@ public:
         if (st->shiftPressed) {
             st->shiftUsed = true;
         }
-
-        // 带 Ctrl/Alt/Super 的组合键交给应用与 fcitx 热键
-        if (ctrl || alt || super) {
-            return;
-        }
         if (release) {
             return;
         }
@@ -187,8 +371,40 @@ public:
         const bool composing = rstype_is_composing(st->engine) != 0;
         static const bool trace = std::getenv("RSTYPE_TRACE") != nullptr;
         if (trace) {
-            std::fprintf(stderr, "[rstype-trace] key sym=0x%x composing=%d input=%s\n",
-                         (unsigned)sym, composing ? 1 : 0, rstype_preedit(st->engine));
+            std::fprintf(stderr, "[rstype-trace] key sym=0x%x composing=%d english=%d fullwidth=%d input=%s\n",
+                         (unsigned)sym, composing ? 1 : 0, st->english ? 1 : 0, fullwidth_ ? 1 : 0,
+                         rstype_preedit(st->engine));
+        }
+
+        // ---- 自定义切中英快捷键（rstype.conf 的 ToggleKey，如 Ctrl+Shift+Space）----
+        if (const char *toggleSpec = rstype_toggle_key(st->engine)) {
+            if (*toggleSpec) {
+                const ToggleKeySpec ks = parseToggleKey(toggleSpec);
+                if (toggleKeyMatches(ks, sym, ctrl, alt, shift, super)) {
+                    if (composing) {
+                        rstype_reset(st->engine);
+                        updateUI(ic);
+                    }
+                    st->english = !st->english;
+                    keyEvent.accept();
+                    return;
+                }
+            }
+        }
+
+        // 带 Ctrl/Alt/Super 的组合键交给应用与 fcitx 热键
+        if (ctrl || alt || super) {
+            return;
+        }
+
+        // ---- 未组合：Shift+Space 切换全角/半角（全角字符模式，默认半角）----
+        if (!composing && sym == FcitxKey_space && shift) {
+            fullwidth_ = !fullwidth_;
+            if (trace) {
+                std::fprintf(stderr, "[rstype-trace] fullwidth toggled -> %d\n", fullwidth_ ? 1 : 0);
+            }
+            keyEvent.accept();
+            return;
         }
 
         // ---- 字母 ----
@@ -200,11 +416,14 @@ public:
                 if (shift) {
                     buf[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(buf[0])));
                 }
-                ic->commitString(buf);
+                ic->commitString(fullwidth_ ? fullwidthChar(static_cast<unsigned char>(buf[0]))
+                                            : std::string(buf));
+                st->lastWasDigit = false;
                 keyEvent.accept();
                 return;
             }
             uint32_t ch = static_cast<uint32_t>(std::tolower(static_cast<int>(sym)));
+            st->lastWasDigit = false;
             applyAction(ic, st, rstype_process_char(st->engine, ch));
             keyEvent.accept();
             return;
@@ -228,17 +447,27 @@ public:
                 action = rstype_move_cursor(st->engine, -1);
             } else if (sym == FcitxKey_Right) {
                 action = rstype_move_cursor(st->engine, 1);
-            } else if (sym == FcitxKey_Up || sym == FcitxKey_Page_Up || sym == FcitxKey_minus) {
+            } else if (sym == FcitxKey_Up || sym == FcitxKey_Page_Up || sym == FcitxKey_minus ||
+                       sym == FcitxKey_bracketleft ||
+                       ((sym == FcitxKey_Tab || sym == FcitxKey_ISO_Left_Tab) && shift)) {
                 action = rstype_turn_page(st->engine, -1);
-            } else if (sym == FcitxKey_Down || sym == FcitxKey_Page_Down || sym == FcitxKey_equal) {
+            } else if (sym == FcitxKey_Down || sym == FcitxKey_Page_Down || sym == FcitxKey_equal ||
+                       sym == FcitxKey_bracketright ||
+                       ((sym == FcitxKey_Tab || sym == FcitxKey_ISO_Left_Tab) && !shift)) {
                 action = rstype_turn_page(st->engine, 1);
             } else if (sym == FcitxKey_apostrophe) {
                 action = rstype_process_char(st->engine, '\'');
-            } else if (const char *p = mapPunct(sym)) {
-                // 标点：先上屏当前候选，再上屏中文标点
+            } else if (sym == FcitxKey_quotedbl) {
+                // 组合中按英文双引号键：先上屏当前候选，再输入中文引号（左右交替）
+                applyAction(ic, st, rstype_space(st->engine));
+                commitQuote(ic, st, true);
+                st->lastWasDigit = false;
+                action = RSTYPE_ACTION_NOT_HANDLED;
+            } else if (mapPunct(sym)) {
+                // 标点：先上屏当前候选，再上屏中文标点（全角/半角按配置）
                 applyAction(ic, st, rstype_space(st->engine));
                 if (!st->english) {
-                    ic->commitString(p);
+                    commitPunct(ic, st, sym, false);
                 }
                 action = RSTYPE_ACTION_NOT_HANDLED;
             } else {
@@ -251,12 +480,39 @@ public:
             return;
         }
 
-        // ---- 未组合：中文模式下标点转全角 ----
-        if (!st->english && rstype_is_composing(st->engine) == 0) {
-            if (const char *p = mapPunct(sym)) {
-                ic->commitString(p);
+        // ---- 未组合：标点/引号/全半角/数字上下文 ----
+        if (!composing) {
+            if (!st->english) {
+                if (sym == FcitxKey_quotedbl) {
+                    commitQuote(ic, st, true);
+                    st->lastWasDigit = false;
+                    keyEvent.accept();
+                    return;
+                }
+                if (sym == FcitxKey_apostrophe) {
+                    commitQuote(ic, st, false);
+                    st->lastWasDigit = false;
+                    keyEvent.accept();
+                    return;
+                }
+                if (mapPunct(sym)) {
+                    commitPunct(ic, st, sym, st->lastWasDigit);
+                    keyEvent.accept();
+                    return;
+                }
+            }
+            // 全角字符模式：直接输出的可见 ASCII 字符 / 空格转全角
+            if (fullwidth_ && (sym == FcitxKey_space || (sym >= 0x21 && sym <= 0x7e))) {
+                ic->commitString(fullwidthChar(static_cast<unsigned char>(sym & 0x7f)));
+                st->lastWasDigit = (sym >= FcitxKey_0 && sym <= FcitxKey_9);
                 keyEvent.accept();
                 return;
+            }
+            // 数字上下文跟踪：数字键放行给应用并标记，紧随其后的 . , : 等保持半角
+            if (sym >= FcitxKey_0 && sym <= FcitxKey_9) {
+                st->lastWasDigit = true;
+            } else {
+                st->lastWasDigit = false;
             }
         }
     }
@@ -279,9 +535,15 @@ public:
         FCITX_UNUSED(entry);
         auto *ic = event.inputContext();
         auto it = states_.find(ic);
-        if (it != states_.end() && it->second->engine && rstype_is_composing(it->second->engine)) {
-            rstype_reset(it->second->engine);
-            updateUI(ic);
+        if (it != states_.end()) {
+            auto *st = it->second.get();
+            st->doubleQuoteOpen = false;
+            st->singleQuoteOpen = false;
+            st->lastWasDigit = false;
+            if (st->engine && rstype_is_composing(st->engine)) {
+                rstype_reset(st->engine);
+                updateUI(ic);
+            }
         }
     }
 
@@ -337,6 +599,44 @@ private:
         return ptr;
     }
 
+    void commitQuote(InputContext *ic, RsTypeState *st, bool doubleQ) {
+        const bool half = rstype_punctuation_style(st->engine) != 0;
+        if (half) {
+            ic->commitString(doubleQ ? "\"" : "'");
+            return;
+        }
+        if (doubleQ) {
+            ic->commitString(st->doubleQuoteOpen ? "”" : "“");
+            st->doubleQuoteOpen = !st->doubleQuoteOpen;
+        } else {
+            ic->commitString(st->singleQuoteOpen ? "’" : "‘");
+            st->singleQuoteOpen = !st->singleQuoteOpen;
+        }
+    }
+
+    void commitPunct(InputContext *ic, RsTypeState *st, KeySym sym, bool numericContext) {
+        const bool half = rstype_punctuation_style(st->engine) != 0;
+        if (numericContext && isNumericPunct(sym)) {
+            if (const char *p = mapPunctHalf(sym)) {
+                ic->commitString(p);
+                st->lastWasDigit = continuesNumber(sym);
+                return;
+            }
+        }
+        const char *p = mapPunct(sym);
+        if (!p) {
+            return;
+        }
+        if (half) {
+            if (const char *h = mapPunctHalf(sym)) {
+                ic->commitString(h);
+            }
+        } else {
+            ic->commitString(p);
+        }
+        st->lastWasDigit = false;
+    }
+
     void applyAction(InputContext *ic, RsTypeState *st, uint32_t action) {
         static const bool trace = std::getenv("RSTYPE_TRACE") != nullptr;
         if (action == RSTYPE_ACTION_COMMIT) {
@@ -347,6 +647,7 @@ private:
             if (text && *text) {
                 ic->commitString(text);
             }
+            st->lastWasDigit = false;
             updateUI(ic);
         } else if (action == RSTYPE_ACTION_UPDATE) {
             updateUI(ic);
@@ -355,6 +656,8 @@ private:
 
     Instance *instance_;
     std::unordered_map<InputContext *, std::unique_ptr<RsTypeState>> states_;
+    // 全角字符模式（Shift+Space 切换；默认半角：数字/字母等直接输出半角，中文标点仍按 PunctuationStyle）
+    bool fullwidth_ = false;
 };
 
 void RsTypeCandidateList::setPage(int page) {

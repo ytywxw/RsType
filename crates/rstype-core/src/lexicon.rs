@@ -88,7 +88,7 @@ pub fn bigram_hash(prev: &str, next: &str) -> u64 {
 /// 以 0x02 开头与普通词对哈希空间分开，仍复用同一张二分查找表。
 pub fn skip_bigram_hash(prev: &str, next: &str) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut feed = |bytes: &[u8], h: &mut u64| {
+    let feed = |bytes: &[u8], h: &mut u64| {
         for &b in bytes {
             *h ^= b as u64;
             *h = h.wrapping_mul(0x0000_0100_0000_01b3);
