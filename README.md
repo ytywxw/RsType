@@ -13,14 +13,14 @@ M0 技术验证完成，v0.1 MVP 的"能日用"主干已跑通：**在银河麒�
 
 | 模块 | 状态 |
 |---|---|
-| `crates/rstype-core`：音节切分（全拼 / 简拼 / 半成品 / 隔音符）、词网格束搜索整句解码（BOS/EOS + 词二元语法 + 跨轻量词跳词 bigram 重打分 + 上文词 bigram 上下文重排）、语料校准的 unigram、首词候选、用户词频学习（含整句分词学习）、自定义词/常用语、中英混打（拼音前缀 + 英文后缀，末尾半成品拼音优先）、分页与光标 | ✅ 完成，26 个单测 |
+| `crates/rstype-core`：音节切分（全拼 / 简拼 / 半成品 / 隔音符）、词网格束搜索整句解码（BOS/EOS + 词二元语法 + 跨轻量词跳词 bigram 重打分 + 上文词 bigram 上下文重排）、语料校准的 unigram、首词候选、用户词频学习（含整句分词学习）、自定义词/常用语、中英混打（拼音前缀 + 英文后缀，末尾半成品拼音优先）、分页与光标 | ✅ 完成，27 个单测 |
 | `crates/rstype-dict`：rime-ice（雾凇拼音）词库 + LCCC/豆瓣/DuConv 等口语对话语料校准 unigram 与词二元语法（含跳词 bigram）→ `lexicon.bin` 快照（89 万中文词条 + 2.3 万英文词条 + 400 万词对，约 87 MB） | ✅ 完成，构建约 3 分钟 |
 | `crates/rstype-config`：`rstype.conf` INI 读写（默认值 / 越界夹取 / 未知键保留） | ✅ 完成，3 个单测 |
 | `crates/rstype-ffi`：C ABI（按键 / 候选 / 预编辑 / 上屏 / 重载 / 用户词库落盘） | ✅ 完成 |
 | `crates/rstype-cli`：`type` / `demo` / `bench` / `doctor` | ✅ 完成 |
 | `addon/`：fcitx5 插件（按键映射、中文标点/括号引号自动配对/数字内半角/全半角切换、自定义切中英快捷键、单按 Shift 切中英、候选条 UI、鼠标选词） | ✅ 完成，已加载运行 |
 | `themes/rstype` 与 `themes/rstype-dark`：简约浅色 / 暗色候选窗主题 | ✅ 第一版 |
-| `scripts/e2e-dbus-test.sh`：独立临时 D-Bus 总线上、经 fcitx5 portal 前端的真实端到端测试（隔离用户词库） | ✅ 16/16 通过（`cargo test --workspace` 26+3+2+1 全过、`rstype-cli demo` 16/16） |
+| `scripts/e2e-dbus-test.sh`：独立临时 D-Bus 总线上、经 fcitx5 portal 前端的真实端到端测试（隔离用户词库） | ✅ 16/16 通过（`cargo test --workspace` 27+3+2+1 全过、`rstype-cli demo` 16/16） |
 | `rstype-settings` 设置窗口（PyQt5 卡片式：输入 / 外观 / 常用语 / 关于，保存即时生效） | ✅ 完成，已实测 |
 | 状态栏、安装包（deb）、Shift 双击互译、翻译/语音/同步等 | ⏳ 待后续里程碑（见规划文档 §9） |
 
@@ -43,14 +43,14 @@ M0 技术验证完成，v0.1 MVP 的"能日用"主干已跑通：**在银河麒�
   - 回归评测：`scripts/eval-cases.sh` 跑 `tools/eval/cases.tsv`（93 条口语/常用短句，当前首选命中 **93/93**）。
 - **候选组织**：中英混打（拼音前缀 + 英文后缀，`woaigithub` → 我爱GitHub / 我爱github；末尾残留若是合法拼音前缀如 `kais` 的 `s`、`kaishicaid` 的 `d`，则按半成品拼音处理，不切英文）→ 整句候选（最多 3 个，分差 > 3.0 丢弃）→ 首词候选（词/单字按分数混排，冷僻候选低于最佳 9 分即裁剪；末尾半成品匹配单字额外 -2 分，让同前缀多字词优先）→ 英文整词精确匹配（中文整句明显不成立时置顶并隐藏噪声整句）。
 - **用户学习**：选词/选句写入 `~/.local/share/rstype/user.tsv`（带时间衰减）；整句会同时学习其构成的词，加成强度足以让选过一次的同音词下次排第一。
-- **上文感知（上下文重排）**：同一输入框上一次上屏内容的最后一个词会作为上文（`Engine::prev_word`），下一次输入时首词/候选/整句用 `bigram(上文, 首词)` 加成替代 `BOS→首词`（未收录回退 BOS），让推荐顺序跟随前文；无上文时与原排序完全一致。例：先上屏「手机」再输入 `haoma` → 首选「号码」（无上文时 `haoma` 首选「好吗」、「号码」第 3）。
+- **上文感知（上下文重排）**：同一输入框上一次上屏内容的最后一个词会作为上文（`Engine::prev_word`），下一次输入时首词/候选/整句用 `bigram(上文, 首词) + 0.15×BOS→首词` 打分（未收录不再整额回退 BOS，否则上下文形同虚设）；整句路径中不再叠加单字用户学习加成（避免「的/好/吗」等单字被选过几次后靠 5–12 分加成压过上下文 bigram），单字候选单独输入时仍保留学习加成；无上文时与原排序完全一致。插件还按应用（`program`）跨输入上下文保留上文最后词，防止 Electron/Chromium 重建 IC 丢上下文。例：先上屏「手机」再输入 `haoma` → 首选「号码」（无上文时 `haoma` 首选「好吗」、「号码」第 3）。
 
 ## 按键与标点
 
 - **中英文**：**中英文状态是全局的**（所有应用/输入框共享，任一应用单按 Shift 或自定义快捷键切换后，其他应用包括开始菜单立即同步）。切换方式可配：单按 Shift（左右 / 仅左 / 仅右 / 关闭，设置窗口输入页）；`ToggleKey` 自定义快捷键（如 `Ctrl+Shift+Space`、`Alt+A`、`F9`）；fcitx5 全局 `Ctrl+Space` 仍可用。
 - **选词/翻页/编辑**：数字键 `1`–`9` 选词；空格/回车上屏；退格删拼音；Esc 取消；`←/→` 移动候选光标；`- / =`、`↑ / ↓`、`PgUp / PgDn`、`[ / ]`、`Tab / Shift+Tab` 翻页。
 - **分段上屏**：输入长句时选中只覆盖前半段的候选（如 `juzhongdakai` 选「居中」），上屏后剩余拼音 `dakai` 留在组合中可继续选「打开」。
-- **标点**：中文模式自动输出全角标点（`，。？！；：（）【】「」《》`）；**自动配对**（参考微信输入法）：按 `(` `[` `{` `<` `"` `'` 时先上屏左半，再补上屏右半，最后发 Left 光标键把光标移到两个符号中间（`（）` `【】` `「」` `《》` `“”` `‘’`）；**英文模式与半角标点模式同样自动配对**（ASCII `()` `[]` `{}` `<>` `""` `''` 并居中光标）；再按对应右半键会跳过已补的右字符不重复输出（支持嵌套，如 `（（））`、`“‘你好’”`；组合中按左括号会先上屏候选再配对）；`PunctuationStyle=Halfwidth` 可切为 ASCII 半角标点；组合中 `'` 仍是隔音符；数字后面紧跟的 `.` `,` `:` `;` `_` 始终保持半角（`3.14`、`12:30`）；Shift+Space 切换全角/半角字符模式（全角时直接输出的数字/符号转全角）。
+- **标点**：中文模式自动输出全角标点（`，。？！；：（）【】「」《》`）；**自动配对**（参考微信输入法）：按 `(` `[` `{` `<` `"` `'` 时先上屏左半，再补上屏右半，再补右半后用 X11 XTest 注入 Left 方向键把光标移到两个符号中间（`（）` `【】` `「」` `《》` `“”` `‘’`；注入前等待 Shift/Ctrl/Alt 等修饰键松开，避免变成 Shift+Left 选中字符；注入的 Left/Right 回到插件时不会清空配对状态）；**英文模式与半角标点模式同样自动配对**（ASCII `()` `[]` `{}` `<>` `""` `''` 并居中光标）；再按对应右半键会跳过已补的右字符不重复输出（支持嵌套，如 `（（））`、`“‘你好’”`；组合中按左括号会先上屏候选再配对）；`PunctuationStyle=Halfwidth` 可切为 ASCII 半角标点；组合中 `'` 仍是隔音符；数字后面紧跟的 `.` `,` `:` `;` `_` 始终保持半角（`3.14`、`12:30`）；Shift+Space 切换全角/半角字符模式（全角时直接输出的数字/符号转全角）。
 - 托盘右键「配置」：`scripts/install-dev.sh` 会安装 `fcitx5-config-qt` 包装脚本，直接打开 RsType 设置窗口（不再弹 fcitx5-configtool 找不到工具的错误框）。
 
 ## 设置窗口
@@ -92,6 +92,8 @@ fcitx5 5.1.12 的 classicui 托盘/输入法菜单（`XCBMenu`）在子菜单索
 ## 已知环境修复：候选窗随输入抖动
 
 classicui 的候选窗按应用上报的 `cursorRect` 定位；使用客户端内联预编辑时，预编辑拼音每多一个字母，应用上报的光标矩形就右移一次，导致候选窗在 `n`→`ni`→`nih`… 输入过程中逐键向右跳。
+
+已修复并部署 `libfcitx4frontend.so` 与 `libdbusfrontend.so`（补丁 `patches/fcitx5-5.1.12-frontend-commit-flush.patch`）：`commitStringImpl` 发送 `CommitString` 信号后立即 `bus()->flush()`，自动配对不再紧跟 `forwardKey` 时右侧符号不会滞留未发送。
 
 已修复并部署 `libclassicui.so`，补丁见 `patches/fcitx5-5.1.12-classicui-inputwindow-freeze.patch`：`XCBInputWindow::updatePosition()` 在候选窗可见且有候选/预编辑（组合中）时冻结本次组合的候选窗坐标（`positionFrozen_/frozenX_/frozenY_/frozenIc_`），同一轮组合内忽略光标矩形水平变化；候选窗隐藏（组合结束/取消）时解除冻结，下次输入重新定位。实测 GTK 输入 `n i h a o` 时候选窗坐标恒为 `+1124+460`（修复前 `1092→1100→1124→1140→1156` 逐键右移），宽度仍随候选数量正常变化。
 
@@ -204,7 +206,7 @@ tools/e2e/       sd-bus 端到端测试客户端
 tools/eval/      排序回归评测集（cases.tsv）
 settings/        PyQt5 设置窗口（rstype-settings）
 scripts/         e2e-dbus-test.sh、eval-cases.sh、install-dev.sh、switch-desktop.sh、fetch-lexicon.sh、fetch-corpus.sh
-patches/         fcitx5 5.1.12 classicui 补丁（菜单指针抓取泄漏、候选窗位置冻结）
+patches/         fcitx5 5.1.12 补丁（classicui 菜单指针抓取泄漏、候选窗位置冻结、fcitx4/dbus 前端 commitString 立即 flush）
 data/            词库快照输出目录（*.bin 不入库）
 docs/            产品规划、M0 验证报告
 ```

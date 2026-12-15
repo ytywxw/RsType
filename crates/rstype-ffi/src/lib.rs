@@ -35,6 +35,7 @@ pub struct RsEngine {
     lexicon: Arc<Lexicon>,
     preedit_cache: CString,
     commit_cache: CString,
+    context_cache: CString,
     candidate_cache: Vec<CString>,
 }
 
@@ -146,6 +147,7 @@ fn load_lexicon(data_dir: Option<&Path>) -> Arc<Lexicon> {
 impl RsEngine {
     fn refresh(&mut self) {
         self.preedit_cache = cstring(&self.engine.preedit());
+        self.context_cache = cstring(self.engine.context_word());
         self.candidate_cache = self.engine.candidates().iter().map(|c| cstring(&c.text)).collect();
     }
 
@@ -158,6 +160,7 @@ impl RsEngine {
             }
             Action::Commit(text) => {
                 self.commit_cache = cstring(&text);
+                self.context_cache = cstring(self.engine.context_word());
                 let _ = self.engine.user_mut().save(&self.user_path);
                 if self.engine.is_composing() {
                     // 分段上屏：只上屏了前缀候选，剩余拼音仍在组合中，刷新预编辑与候选缓存
@@ -246,6 +249,7 @@ pub unsafe extern "C" fn rstype_engine_new(
             lexicon,
             preedit_cache: CString::new("").unwrap(),
             commit_cache: CString::new("").unwrap(),
+            context_cache: CString::new("").unwrap(),
             candidate_cache: Vec::new(),
         };
         rs.refresh();
@@ -300,6 +304,33 @@ pub unsafe extern "C" fn rstype_toggle_key(e: *mut RsEngine) -> *const c_char {
         return c"".as_ptr();
     }
     unsafe { (*e).toggle_key.as_ptr() }
+}
+
+/// 上文最后词（候选重排用）；无上文时返回空串。
+/// # Safety
+/// 同 `rstype_engine_free`。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_context_word(e: *mut RsEngine) -> *const c_char {
+    if e.is_null() {
+        return c"".as_ptr();
+    }
+    unsafe { (*e).context_cache.as_ptr() }
+}
+
+/// 设置上文最后词（前端在新建输入上下文时恢复同一应用的上文用）。
+/// # Safety
+/// 同 `rstype_engine_free`。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_set_context_word(e: *mut RsEngine, word: *const c_char) {
+    if e.is_null() || word.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let rs = unsafe { &mut *e };
+        let w = unsafe { CStr::from_ptr(word) }.to_string_lossy();
+        rs.engine.set_context_word(&w);
+        rs.context_cache = cstring(&w);
+    }));
 }
 
 /// # Safety

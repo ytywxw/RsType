@@ -11,8 +11,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unistd.h>
 #include <vector>
@@ -20,6 +23,7 @@
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
+#include <X11/keysym.h>
 
 #include <fcitx/addonfactory.h>
 #include <fcitx/addoninstance.h>
@@ -417,6 +421,117 @@ static bool clickUkuiMenuSearchBox() {
     return ok;
 }
 
+// ---- X11 XTest 合成按键 ----
+//
+// GTK 的 fcitx4 输入模块收到 fcitx 的 ForwardKey 信号后会把按键包成 GdkEvent
+// 放进 GDK 队列，由当前 GTK 焦点控件处理；但 Electron/Chromium 等应用没有普通
+// GTK 窗口来分派这个合成事件，ForwardKey 会被直接丢掉，导致自动配对后光标没有
+// 移到两个符号中间（或者右括号跳过失败）。这里用 XTest 在 X 服务器层注入真实的
+// 左/右方向键事件，GTK/Qt/Chromium/终端都能收到，且不会依赖 GTK 事件分发。
+using XTestFakeKeyEventFn = int (*)(Display *, unsigned int, int, unsigned long);
+
+static XTestFakeKeyEventFn xTestFakeKeyEventFn() {
+    static std::mutex mu;
+    static XTestFakeKeyEventFn fn = nullptr;
+    static bool tried = false;
+    std::lock_guard<std::mutex> lock(mu);
+    if (!tried) {
+        tried = true;
+        void *handle = dlopen("libXtst.so.6", RTLD_LAZY | RTLD_LOCAL);
+        if (handle) {
+            fn = reinterpret_cast<XTestFakeKeyEventFn>(dlsym(handle, "XTestFakeKeyEvent"));
+        }
+    }
+    return fn;
+}
+
+static bool x11KeyReady() {
+    static std::mutex mu;
+    static int ready = -1;
+    std::lock_guard<std::mutex> lock(mu);
+    if (ready < 0) {
+        if (!xTestFakeKeyEventFn()) {
+            ready = 0;
+        } else {
+            Display *d = XOpenDisplay(nullptr);
+            if (!d) {
+                d = XOpenDisplay(":0");
+            }
+            ready = d ? 1 : 0;
+            if (d) {
+                XCloseDisplay(d);
+            }
+        }
+    }
+    return ready == 1;
+}
+
+// 等物理修饰键松开：中文括号/引号多由 Shift+数字/符号 输入，若在 Shift 还按着时注入
+// Left，会变成 Shift+Left（选中/按词移动），把刚补上的右半选中甚至替换掉。
+static void waitModifiersReleased(Display *d, int timeoutMs) {
+    const unsigned long mods[] = {XK_Shift_L, XK_Shift_R, XK_Control_L, XK_Control_R,
+                                  XK_Alt_L, XK_Alt_R, XK_Super_L, XK_Super_R};
+    KeyCode codes[8] = {0};
+    for (int i = 0; i < 8; ++i) {
+        codes[i] = XKeysymToKeycode(d, mods[i]);
+    }
+    for (int waited = 0; waited <= timeoutMs; waited += 5) {
+        char keys[32];
+        XQueryKeymap(d, keys);
+        bool held = false;
+        for (int i = 0; i < 8; ++i) {
+            const KeyCode kc = codes[i];
+            if (kc != 0 && (keys[kc / 8] & (1 << (kc % 8)))) {
+                held = true;
+                break;
+            }
+        }
+        if (!held) {
+            return;
+        }
+        usleep(5000);
+    }
+}
+
+static bool sendSyntheticKey(unsigned long sym) {
+    auto fn = xTestFakeKeyEventFn();
+    if (!fn) {
+        return false;
+    }
+    Display *d = XOpenDisplay(nullptr);
+    if (!d) {
+        d = XOpenDisplay(":0");
+    }
+    if (!d) {
+        return false;
+    }
+    const KeyCode keycode = XKeysymToKeycode(d, sym);
+    bool ok = false;
+    if (keycode != 0) {
+        waitModifiersReleased(d, 1000);
+        fn(d, keycode, 1, 0);
+        usleep(4000);
+        fn(d, keycode, 0, 0);
+        XSync(d, False);
+        ok = true;
+    }
+    XCloseDisplay(d);
+    return ok;
+}
+
+static void scheduleSyntheticKey(unsigned long sym, int delayMs) {
+    static std::once_flag initOnce;
+    std::call_once(initOnce, [] {
+        XInitThreads();
+    });
+    std::thread([sym, delayMs]() {
+        if (delayMs > 0) {
+            usleep(static_cast<useconds_t>(delayMs) * 1000);
+        }
+        sendSyntheticKey(sym);
+    }).detach();
+}
+
 } // namespace
 
 class RsTypeEngine;
@@ -438,6 +553,9 @@ public:
     // 自动补全的右半字符栈（括号/引号的右半）；再次按对应右半键时跳过已有右字符，
     // 光标移动/焦点切换后清空。
     std::vector<std::string> pendingClose;
+    // 插件自己通过 XTest 注入的 Left/Right 次数：这些事件回到 fcitx 时不要清空 pendingClose
+    int syntheticLeft = 0;
+    int syntheticRight = 0;
     // 上一个直接输出的字符是否为数字（数字内 . , : 等保持半角）
     bool lastWasDigit = false;
 };
@@ -726,12 +844,21 @@ public:
                 keyEvent.accept();
                 return;
             }
-            // 光标移动/换行/删除等按键：自动补全的右半可能不再紧邻光标，清空配对状态
-            if (sym == FcitxKey_Left || sym == FcitxKey_Right || sym == FcitxKey_Home ||
-                sym == FcitxKey_End || sym == FcitxKey_Up || sym == FcitxKey_Down ||
-                sym == FcitxKey_Page_Up || sym == FcitxKey_Page_Down ||
-                sym == FcitxKey_Return || sym == FcitxKey_KP_Enter || sym == FcitxKey_Tab ||
-                sym == FcitxKey_Delete) {
+            // 光标移动/换行/删除等按键：自动补全的右半可能不再紧邻光标，清空配对状态；
+            // 但插件自己注入的 Left/Right 是为了把光标移入括号中间/跳过右括号，不能清。
+            if (sym == FcitxKey_Left || sym == FcitxKey_Right) {
+                if (sym == FcitxKey_Left && st->syntheticLeft > 0) {
+                    st->syntheticLeft--;
+                } else if (sym == FcitxKey_Right && st->syntheticRight > 0) {
+                    st->syntheticRight--;
+                } else {
+                    st->pendingClose.clear();
+                }
+            } else if (sym == FcitxKey_Home || sym == FcitxKey_End || sym == FcitxKey_Up ||
+                       sym == FcitxKey_Down || sym == FcitxKey_Page_Up ||
+                       sym == FcitxKey_Page_Down || sym == FcitxKey_Return ||
+                       sym == FcitxKey_KP_Enter || sym == FcitxKey_Tab ||
+                       sym == FcitxKey_Delete) {
                 st->pendingClose.clear();
             }
             // 数字上下文跟踪：数字键放行给应用并标记，紧随其后的 . , : 等保持半角
@@ -829,26 +956,46 @@ private:
             FCITX_ERROR() << "rstype: 引擎创建失败";
             return nullptr;
         }
+        // 同一应用重建输入上下文时恢复上一次上文（Electron/Chromium 等会在部分场景重建 IC）
+        const std::string prog = ic->program();
+        auto hit = lastContextByProgram_.find(prog);
+        if (hit != lastContextByProgram_.end() && !hit->second.empty()) {
+            rstype_set_context_word(st->engine, hit->second.c_str());
+        }
         auto *ptr = st.get();
         states_.emplace(ic, std::move(st));
         return ptr;
     }
 
-    // 成对补全（参考微信输入法）：先上屏左半，再补上屏右半，最后发 Left 光标键
-    // 把光标移到两个符号中间。分数次提交也与前端输入事件顺序一致（大多数前端不实现
-    // CommitStringWithCursor，用 forwardKey 兼容 GTK/Qt/Electron/终端等）。
+    // 发送光标移动键：优先用 X11 XTest 注入真实方向键（GTK / Qt / Electron / 终端通用），
+    // 没有 X11 时退回 fcitx 的 forwardKey。
+    void moveCursorKey(InputContext *ic, RsTypeState *st, KeySym sym) {
+        if (x11KeyReady()) {
+            if (sym == FcitxKey_Left) {
+                st->syntheticLeft++;
+            } else if (sym == FcitxKey_Right) {
+                st->syntheticRight++;
+            }
+            // 等前端把前面的 CommitString 处理完（本地 D-Bus 往返通常几毫秒）
+            scheduleSyntheticKey(static_cast<unsigned long>(sym), 35);
+        } else {
+            ic->forwardKey(Key(sym));
+        }
+    }
+
+    // 成对补全（参考微信输入法）：先上屏左半，再补上屏右半，最后把光标移到两个符号中间。
     void commitPaired(InputContext *ic, RsTypeState *st, const std::string &open, const std::string &close) {
         ic->commitString(open);
         ic->commitString(close);
-        ic->forwardKey(Key(FcitxKey_Left));
         st->pendingClose.push_back(close);
+        moveCursorKey(ic, st, FcitxKey_Left);
     }
 
     // 若光标右侧紧邻的正是自动补全的右半字符，则跳过它（Right），不再重复输出。
     bool trySkipClose(InputContext *ic, RsTypeState *st, const std::string &close) {
         if (!st->pendingClose.empty() && st->pendingClose.back() == close) {
             st->pendingClose.pop_back();
-            ic->forwardKey(Key(FcitxKey_Right));
+            moveCursorKey(ic, st, FcitxKey_Right);
             return true;
         }
         return false;
@@ -957,6 +1104,15 @@ private:
             if (text && *text) {
                 ic->commitString(text);
             }
+            // 记录本次上屏后的上文最后词，供同一应用重建输入上下文后恢复
+            if (st->engine) {
+                const char *cw = rstype_context_word(st->engine);
+                if (cw && *cw) {
+                    lastContextByProgram_[ic->program()] = cw;
+                } else {
+                    lastContextByProgram_.erase(ic->program());
+                }
+            }
             st->lastWasDigit = false;
             updateUI(ic);
         } else if (action == RSTYPE_ACTION_UPDATE) {
@@ -966,6 +1122,8 @@ private:
 
     Instance *instance_;
     std::unordered_map<InputContext *, std::unique_ptr<RsTypeState>> states_;
+    // 按应用（program）记住最后一次上屏的上文词，跨输入上下文重建保留
+    std::unordered_map<std::string, std::string> lastContextByProgram_;
     // 全局中英文状态：所有应用/输入框共享（任一应用单按 Shift 或 ToggleKey 切换后全局生效）
     bool english_ = false;
     // 全角字符模式（Shift+Space 切换；默认半角：数字/字母等直接输出半角，中文标点仍按 PunctuationStyle）

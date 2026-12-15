@@ -1,0 +1,22 @@
+--- a/src/frontend/fcitx4frontend/fcitx4frontend.cpp
++++ b/src/frontend/fcitx4frontend/fcitx4frontend.cpp
+@@ -157,6 +157,8 @@
+ 
+     void commitStringImpl(const std::string &text) override {
+         commitStringDBusTo(name_, text);
++        // 立即 flush：配对补全等场景不再紧跟 forwardKey，提交文本不能滞留在发送缓冲里
++        bus()->flush();
+     }
+ 
+     void updatePreeditImpl() override {
+--- a/src/frontend/dbusfrontend/dbusfrontend.cpp
++++ b/src/frontend/dbusfrontend/dbusfrontend.cpp
+@@ -164,6 +164,8 @@
+             blockedEvents_.emplace_back(BATCHED_COMMIT_STRING, text);
+         } else {
+             commitStringDBusTo(name_, text);
++            // 立即 flush：配对补全等场景不再紧跟 forwardKey，提交文本不能滞留在发送缓冲里
++            bus()->flush();
+         }
+     }
+ 

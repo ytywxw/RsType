@@ -23,6 +23,8 @@ const PREFIX_PENALTY: f64 = 2.0;
 const HALF_CHAR_PENALTY: f64 = 2.0;
 /// 整句候选与首选分差超过该值就不再展示（避免「我们嗯」这类垃圾整句占满前排）。
 const SENTENCE_GAP: f64 = 3.0;
+/// 有上文时 BOS→候选 加成的保留比例（上下文 bigram 为主，BOS 只作微调）。
+const CONTEXT_BOS_WEIGHT: f64 = 0.15;
 /// 首词/单字候选若只覆盖输入的一部分（end < n），每少覆盖一个音节扣一点分：
 /// 让「输入」优先于「书」（shurufa），而不是让高频单字把多音节词挤到第二页。
 const PARTIAL_UNCOVERED_PENALTY: f64 = 3.0;
@@ -285,6 +287,19 @@ impl Engine {
 
     pub fn set_phrases(&mut self, phrases: Phrases) {
         self.phrases = phrases;
+        if !self.input.is_empty() {
+            self.recompute();
+        }
+    }
+
+    /// 上文最后词（候选重排用）。
+    pub fn context_word(&self) -> &str {
+        &self.prev_word
+    }
+
+    /// 设置上文最后词（输入法前端跨输入上下文保留上下文用）。
+    pub fn set_context_word(&mut self, word: &str) {
+        self.prev_word = word.to_string();
         if !self.input.is_empty() {
             self.recompute();
         }
@@ -733,18 +748,15 @@ impl Engine {
         };
     }
 
-    /// 首词/当前候选与上文的 bigram 加成：有上文时用 prev_word→候选 的条件概率，
-    /// 未收录该词对时回退到 BOS→候选；无上文时与原逻辑一致用 BOS。
+    /// 首词/当前候选与上文的 bigram 加成：有上文时以上文→候选 的条件概率为主；
+    /// BOS→候选只保留很小的权重（用于同分时的句首倾向），不再整额回退到 BOS，
+    /// 否则上文没有该词对时候选仍会被 BOS 加成左右，上下文重排形同虚设。
     fn first_word_bonus(&self, text: &str) -> f64 {
+        let bos = self.lexicon.bigram_bonus(BOS_SENTINEL, text);
         if self.prev_word.is_empty() {
-            return self.lexicon.bigram_bonus(BOS_SENTINEL, text);
+            return bos;
         }
-        let b = self.lexicon.bigram_bonus(&self.prev_word, text);
-        if b > 0.0 {
-            b
-        } else {
-            self.lexicon.bigram_bonus(BOS_SENTINEL, text)
-        }
+        self.lexicon.bigram_bonus(&self.prev_word, text) + bos * CONTEXT_BOS_WEIGHT
     }
 
     fn base_score(&self, e: &Entry, text: &str, full_input: bool) -> f64 {
@@ -823,7 +835,17 @@ impl Engine {
             for st in &states {
                 let prev_text: Option<&Rc<str>> = st.path.as_ref().map(|p| &p.text);
                 for m in matches {
-                    let mut add = m.score;
+                    // 单字用户词频加成只用于单字候选本身：整句路径里如果每个单字都叠一次
+                    // 学习加成（「的」「好」「吗」等单字被选过几次就有 5–12 分），
+                    // 会轻易压过词二元语法，导致「手机」后输入 haoma 仍出「好吗」。
+                    // 但单独输入一个音节、单字候选覆盖整段输入时仍保留学习加成。
+                    let single_char = m.text.chars().count() <= 1;
+                    let whole_input = m.end == n && st.path.is_none();
+                    let mut add = if single_char && !whole_input && self.options.user_learning {
+                        m.score - self.user.boost(&m.text, self.options.user_boost)
+                    } else {
+                        m.score
+                    };
                     if m.end == n && m.all_full && st.path.is_none() {
                         add += EXACT_WORD_BONUS;
                     }
@@ -1422,13 +1444,38 @@ mod tests {
     }
 
     #[test]
-    fn previous_word_reorders_candidates() {
+    fn single_char_user_boost_does_not_dominate_sentence_path() {
         use crate::lexicon::{bigram_hash, Builder};
+        let mut b = Builder::new();
+        b.insert("好", &s("hao"), 40_000);
+        b.insert("吗", &s("ma"), 40_000);
+        b.insert("号码", &s("hao ma"), 10_000);
+        b.insert("手机", &s("shou ji"), 40_000);
+        b.set_bigrams(vec![(bigram_hash("手机", "号码"), 4.0)]);
+        let lex = Arc::new(b.finish());
+        let mut counts = UserModel::new();
+        for _ in 0..5 { counts.record("好"); counts.record("吗"); }
+        let mut e = Engine::new(lex, Options::default());
+        *e.user_mut() = counts;
+        e.set_context_word("手机");
+        type_str(&mut e, "haoma");
+        // 单字候选被反复选择，但整句路径不应靠单字加成压过上下文 bigram
+        assert_eq!(e.candidates()[0].text, "号码");
+    }
+
+    #[test]
+    fn previous_word_reorders_candidates() {
+        use crate::lexicon::{bigram_hash, Builder, BOS_SENTINEL};
         let mut b = Builder::new();
         b.insert("我", &s("wo"), 50_000);
         b.insert("要", &s("yao"), 1_500);
         b.insert("药", &s("yao"), 4_000);
-        b.set_bigrams(vec![(bigram_hash("我", "要"), 4.0)]);
+        // 「药」带很强的句首 BOS 加成，检验有上文时不会被 BOS 回退压过上下文 bigram
+        b.set_bigrams(vec![
+            (bigram_hash("我", "要"), 4.0),
+            (bigram_hash(BOS_SENTINEL, "药"), 3.0),
+            (bigram_hash(BOS_SENTINEL, "要"), 0.5),
+        ]);
         let mut e = Engine::new(Arc::new(b.finish()), Options::default());
         type_str(&mut e, "yao");
         assert_eq!(e.candidates()[0].text, "药", "无上文时高频「药」优先");
