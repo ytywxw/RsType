@@ -1,0 +1,97 @@
+--- a/src/ui/classic/xcbmenu.h
++++ b/src/ui/classic/xcbmenu.h
+@@ -90,6 +90,9 @@
+     InputContext *lastRelevantIc();
+     void update();
+     void setHoveredIndex(int idx);
++    // 指针抓取看门狗：菜单弹出后若长时间没有任何菜单事件，强制收起并释放 XGrabPointer，
++    // 避免 classicui 菜单残留（子菜单/焦点事件错乱）把整个桌面鼠标锁死。
++    void armGrabWatchdog();
+     void setChild(XCBMenu *child);
+     void updateDPI(int x, int y);
+     std::pair<MenuItem *, Action *> actionAt(size_t index);
+@@ -113,7 +116,9 @@
+     bool visible_ = false;
+     int subMenuIndex_ = -1;
+     int hoveredIndex_ = -1;
++    uint64_t lastMenuActivity_ = 0;
+     std::unique_ptr<EventSourceTime> activateTimer_;
++    std::unique_ptr<EventSourceTime> grabWatchdog_;
+ };
+ 
+ class MenuPool {
+--- a/src/ui/classic/xcbmenu.cpp
++++ b/src/ui/classic/xcbmenu.cpp
+@@ -57,6 +57,9 @@
+ 
+ bool XCBMenu::filterEvent(xcb_generic_event_t *event) {
+     uint8_t response_type = event->response_type & ~0x80;
++    if (visible_) {
++        lastMenuActivity_ = now(CLOCK_MONOTONIC);
++    }
+     switch (response_type) {
+     case XCB_EXPOSE: {
+         auto *expose = reinterpret_cast<xcb_expose_event_t *>(event);
+@@ -85,7 +88,11 @@
+                 return true;
+             }
+             // FCITX_INFO() << this << " Focus out " << subMenuIndex_;
+-            if (subMenuIndex_ < 0) {
++            // 只有子菜单确实弹出显示时才保留父菜单（焦点可能转到子菜单窗口）；
++            // 若 subMenuIndex_ 残留但子菜单并不可见，必须收起整条菜单链，否则
++            // XCBMenu::hide() 不会被调用，XCBUI::grabPointer() 的全局指针抓取永不释放。
++            auto *child = child_.get();
++            if (subMenuIndex_ < 0 || !child || !child->visible_) {
+                 hideChilds();
+                 hide();
+                 hideParents();
+@@ -227,6 +234,7 @@
+     }
+     // FCITX_INFO() << "Hide " << this;
+     visible_ = false;
++    grabWatchdog_.reset();
+     setParent(nullptr);
+     xcb_unmap_window(ui_->connection(), wid_);
+     if (ui_->pointerGrabber() == this) {
+@@ -715,6 +723,41 @@
+     }
+     x_ = x;
+     y_ = y;
++    lastMenuActivity_ = now(CLOCK_MONOTONIC);
++    armGrabWatchdog();
++}
++
++void XCBMenu::armGrabWatchdog() {
++    grabWatchdog_.reset();
++    if (!visible_ || ui_->pointerGrabber() != this) {
++        return;
++    }
++    constexpr uint64_t kGrabIdleTimeoutUs = 15000000; // 15s
++    auto deadline = lastMenuActivity_ + kGrabIdleTimeoutUs;
++    grabWatchdog_ = ui_->parent()->instance()->eventLoop().addTimeEvent(
++        CLOCK_MONOTONIC, deadline, 0,
++        [this, that = this->watch()](EventSourceTime *, uint64_t) {
++            if (!that.isValid()) {
++                return true;
++            }
++            if (!visible_) {
++                grabWatchdog_.reset();
++                return true;
++            }
++            auto current = now(CLOCK_MONOTONIC);
++            if (current < lastMenuActivity_ + kGrabIdleTimeoutUs) {
++                grabWatchdog_.reset();
++                armGrabWatchdog();
++                return true;
++            }
++            // 无操作超时：收起整棵菜单并释放全局指针抓取（双保险）
++            hideAll();
++            if (ui_->pointerGrabber() == this) {
++                ui_->ungrabPointer();
++            }
++            grabWatchdog_.reset();
++            return true;
++        });
+ }
+ 
+ void XCBMenu::raise() {

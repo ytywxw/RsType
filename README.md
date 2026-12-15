@@ -77,6 +77,17 @@ M0 技术验证完成，v0.1 MVP 的"能日用"主干已跑通：**在银河麒�
 - 候选框内文字/序号字号与颜色跟随 fcitx5 `classicui.conf` 的 `Font` 与主题 `InputPanel` 颜色；
 - 翻页：键盘 `-`/`=` 或 `↑`/`↓`、鼠标点击 ‹ ›；`1`–`9` 选词、`←`/`→` 移动光标。
 
+## 已知环境修复：classicui 托盘菜单抓取鼠标
+
+fcitx5 5.1.12 的 classicui 托盘/输入法菜单（`XCBMenu`）在子菜单索引残留时，窗口失焦不会调用 `hide()`，`XCBUI::grabPointer()` 的全局指针抓取（`XGrabPointer`）永远不释放，表现为整个桌面所有鼠标点击都送进 fcitx5、其他程序（浏览器等）点不动；重启 fcitx5 可恢复。
+
+已修复并随本机 `~/.local/lib/x86_64-linux-gnu/fcitx5/libclassicui.so` 部署，补丁见 `patches/fcitx5-5.1.12-classicui-menu-grab.patch`：
+- `XCB_FOCUS_OUT` 仅在子菜单确实可见时才保留父菜单，否则隐藏整条菜单链并释放抓取；
+- 菜单弹出后增加 15 秒无操作看门狗，超时强制 `hideAll()` + `ungrabPointer()`。
+
+从源码重编时在 fcitx5-5.1.12 源码根目录执行 `patch -p1 < patches/fcitx5-5.1.12-classicui-menu-grab.patch`，再 `ninja -C <build> install`。若再次遇到鼠标被占，可执行
+`busctl --user call org.fcitx.Fcitx5 /controller org.fcitx.Fcitx.Controller1 Exit; sleep 1; busctl --user call org.fcitx.Fcitx5 /controller org.fcitx.Fcitx.Controller1 Activate` 立即重启释放。
+
 ## ⚠ 关于 fcitx5 安装位置（重要）
 
 - **apt 源里的 `fcitx5` 包是 2020-01 的 4.99.0 快照**（`0.0~git20200128+ds1-3`），缺少现代 5.x 的 ABI 与模块，**不能加载 RsType，也不能当日常输入法用**。如果之前执行过 `apt install fcitx5`，请卸载：
@@ -177,6 +188,7 @@ tools/e2e/       sd-bus 端到端测试客户端
 tools/eval/      排序回归评测集（cases.tsv）
 settings/        PyQt5 设置窗口（rstype-settings）
 scripts/         e2e-dbus-test.sh、eval-cases.sh、install-dev.sh、switch-desktop.sh、fetch-lexicon.sh、fetch-corpus.sh
+patches/         fcitx5 5.1.12 classicui 菜单指针抓取泄漏补丁
 data/            词库快照输出目录（*.bin 不入库）
 docs/            产品规划、M0 验证报告
 ```
