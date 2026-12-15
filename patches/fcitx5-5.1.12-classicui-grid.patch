@@ -239,10 +239,10 @@
 +    }
 +    if (nCandidates_ > 0) {
 +        int extra = avail - natural;
-+        // 剩余空间均分给候选间距，但设上限：候选很少的末页不会被拉出夸张的大空档
-+        const int maxExtra = std::max(2, fontHeight / 6);
-+        int gap = extra > 0 ? extra / static_cast<int>(nCandidates_) : 0;
-+        info.extraGap = std::min(gap, maxExtra);
++        // 参考微信输入法候选条：固定宽度内把剩余空间平均分给所有候选，
++        // 使候选从左到右均匀铺满整条面板，右侧不留下大片空白。
++        info.extraGap =
++            extra > 0 ? extra / static_cast<int>(nCandidates_) : 0;
 +    }
 +    return info;
 +}
