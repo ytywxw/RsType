@@ -114,5 +114,6 @@ run_case "候选网格展开"    $'shi\x01 '           --expect "是"
 run_case "半成品拼音 rug"   "rug "                --expect "如果"
 run_case "候选网格按行数字选词" $'shi\x01\x01'"2" --expect "师"
 run_case "网格第一行上箭头收起" $'shi\x01\x02 ' --expect "是"
+run_case "全拼加首字母简拼" "haiyousm "         --expect "还有什么"
 echo "== 结果: $pass 通过, $fail 失败 =="
 exit $((fail > 0))

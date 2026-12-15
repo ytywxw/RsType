@@ -213,6 +213,26 @@ fn pinyin_tokens_cover(s: &str) -> bool {
     dfs(s, 0, &mut memo)
 }
 
+/// 整段字符串能否仅用声母/半成品前缀 token 覆盖（如 sm = s+m、bjdx = b+j+d+x）。
+fn pinyin_prefix_cover(s: &str) -> bool {
+    fn dfs(s: &str, pos: usize, memo: &mut [Option<bool>]) -> bool {
+        if pos == s.len() {
+            return true;
+        }
+        if let Some(v) = memo[pos] {
+            return v;
+        }
+        let res = tokens_at(s, pos, s.len(), None)
+            .into_iter()
+            .filter(|t| matches!(t.kind, TokenKind::Prefix(_)))
+            .any(|t| dfs(s, t.end, memo));
+        memo[pos] = Some(res);
+        res
+    }
+    let mut memo = vec![None; s.len() + 1];
+    dfs(s, 0, &mut memo)
+}
+
 /// 检测「拼音前缀 + 英文后缀」的中英混打切分，如 woaigithub → (woai, github)。
 /// 规则：
 /// - 整个输入本身是英文词时不切（hello 保持英文整词）；
@@ -251,12 +271,14 @@ fn mixed_split<'a>(norm: &'a str, lex: &Lexicon) -> Option<(&'a str, &'a str)> {
             syllable::SYLLABLES.iter().any(|sy| sy.len() >= tail.len() && sy.starts_with(tail))
         };
         if (s + 1..n).any(|s2| {
-            full_pinyin_syllables(&norm[..s2]).is_some() && suffix_is_pinyin_prefix(s2)
+            full_pinyin_syllables(&norm[..s2]).is_some()
+                && (suffix_is_pinyin_prefix(s2) || pinyin_prefix_cover(&norm[s2..]))
         }) {
             continue;
         }
         // 后缀可以整段切成拼音 token（全拼/简拼声母/半成品前缀）时，视为简拼中文而非英文后缀：
-        // 如 gaizuosm = gai'zuo's'm → 该做什么，不能切成「该做 + sm」。
+        // 如 gaizuosm = gai'zuo's'm → 该做什么、haiyousm = hai'you's'm → 还有什么，
+        // 不能切成「该做 + sm」「还有 + usm」（更不能退而求其次把 you 拆成 yo 让后缀变成 usm）。
         // 已知英文词优先按英文处理（如 woxihuanqq 里的 QQ），但只要不是词库英文词就保留简拼。
         if lex.en_exact(suffix).is_none() && pinyin_tokens_cover(suffix) {
             continue;
@@ -3347,6 +3369,21 @@ mod tests {
     }
 
     #[test]
+    fn full_pinyin_plus_initials_is_not_mixed_english() {
+        let mut b = crate::lexicon::Builder::new();
+        b.insert("还", &s("hai"), 500_000);
+        b.insert("有", &s("you"), 500_000);
+        b.insert("还有", &s("hai you"), 600_000);
+        b.insert("什么", &s("shen me"), 400_000);
+        let lex = std::sync::Arc::new(b.finish());
+        let mut e = Engine::new(lex, Options::default());
+        type_str(&mut e, "haiyousm");
+        let texts: Vec<String> = e.candidates().iter().take(3).map(|c| c.text.clone()).collect();
+        assert_eq!(texts[0], "还有什么", "{texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("usm")), "{texts:?}");
+    }
+
+    #[test]
     fn full_pinyin_is_not_split_as_mixed() {
         let mut b = crate::lexicon::Builder::new();
         b.insert_en("NG", 1000);
@@ -3354,11 +3391,13 @@ mod tests {
         assert!(mixed_split("woxiangqubeijing", &lex).is_none());
         assert!(mixed_split("women", &lex).is_none());
         assert!(mixed_split("woaigithub", &lex).is_some());
+        assert!(mixed_split("woxihuanvscode", &lex).is_some());
         // 末尾残留是未打完的拼音前缀时不能切成英文后缀
         assert!(mixed_split("kais", &lex).is_none());
         assert!(mixed_split("kaishicaid", &lex).is_none());
-        // 末尾是简拼（声母）时按中文整句处理，不能切成「该做 + sm」
+        // 末尾是简拼（声母）时按中文整句处理，不能切成「该做 + sm」/「还有 + usm」
         assert!(mixed_split("gaizuosm", &lex).is_none());
+        assert!(mixed_split("haiyousm", &lex).is_none());
         assert!(pinyin_tokens_cover("sm"));
         assert!(pinyin_tokens_cover("bjdx"));
         assert!(!pinyin_tokens_cover("github"));
