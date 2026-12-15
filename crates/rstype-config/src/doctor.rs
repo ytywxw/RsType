@@ -136,9 +136,8 @@ pub fn collect() -> (String, usize) {
         r.ok(
             "配置文件",
             format!(
-                "{}（PageSize={}，标点={}，单机模式={}）",
+                "{}（标点={}，单机模式={}）",
                 conf_path.display(),
-                cfg.page_size,
                 match cfg.punctuation_style {
                     PunctuationStyle::Fullwidth => "全角",
                     PunctuationStyle::Halfwidth => "半角",

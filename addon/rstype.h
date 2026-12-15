@@ -67,6 +67,7 @@ uint32_t rstype_toggle_pin_current(RsEngine *e);
 uint32_t rstype_candidate_pinned(RsEngine *e, uint32_t index);
 uint32_t rstype_set_expanded(RsEngine *e, uint32_t expanded);
 uint32_t rstype_is_expanded(RsEngine *e);
+uint32_t rstype_grid_cols(RsEngine *e);
 uint32_t rstype_set_punctuation_style(RsEngine *e, uint32_t style);
 void rstype_add_clipboard_image(RsEngine *e, const char *path);
 const char *rstype_candidate_image(RsEngine *e, uint32_t index);

@@ -708,6 +708,17 @@ pub unsafe extern "C" fn rstype_hint_text(e: *mut RsEngine) -> *const c_char {
     unsafe { &*e }.hint_cache.as_ptr()
 }
 
+/// 展开网格列数（根据候选长度动态计算，1–6）。
+/// # Safety
+/// 同 `rstype_engine_free`。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_grid_cols(e: *mut RsEngine) -> u32 {
+    if e.is_null() {
+        return 6;
+    }
+    unsafe { &*e }.engine.grid_cols() as u32
+}
+
 /// 上屏文本（仅在动作码为 2 后有效）。
 /// # Safety
 /// 同 `rstype_engine_free`。

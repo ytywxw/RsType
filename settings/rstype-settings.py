@@ -71,7 +71,6 @@ def lexicon_candidates():
 # ---------------------------------------------------------------------------
 
 DEFAULT_RSTYPE = {
-    "PageSize": "7",
     "CandidateLayout": "Horizontal",
     "ShiftToggle": "Both",
     "PunctuationStyle": "Fullwidth",
@@ -738,9 +737,6 @@ class SettingsWindow(QtWidgets.QWidget):
         lay.addWidget(header)
 
         cl = self._new_card(lay, "候选条")
-        self.stepper_page_size = Stepper(3, 9, 7)
-        self.stepper_page_size.changed.connect(self._on_page_size)
-        self._add_row(cl, "每页候选个数", "", self.stepper_page_size)
         self._add_separator(cl)
         self.seg_layout = Segmented(["横排候选条", "竖排列表"])
         self.seg_layout.changed.connect(self._on_layout)
@@ -1042,14 +1038,6 @@ class SettingsWindow(QtWidgets.QWidget):
         self._status_timer.start(2600)
 
     def _sync_from_config(self):
-        try:
-            page_size = int(self.cfg.get("PageSize", "7"))
-        except ValueError:
-            page_size = 7
-        page_size = max(3, min(9, page_size))
-        self.stepper_page_size._value = page_size
-        self.stepper_page_size.lbl.setText(str(page_size))
-        self.stepper_page_size._update_buttons()
 
         layout = 0 if self.cfg.get("CandidateLayout", "Horizontal") != "Vertical" else 1
         self.seg_layout.set_current(layout)
@@ -1146,12 +1134,6 @@ class SettingsWindow(QtWidgets.QWidget):
         return row
 
     # ----- 回调 -----
-    def _on_page_size(self, value):
-        self.cfg["PageSize"] = str(value)
-        write_ini_keys(rstype_conf_path(), {"PageSize": str(value)})
-        reload_addon("rstype")
-        self._toast("已保存并生效")
-
     def _on_layout(self, idx):
         val = "Vertical" if idx == 1 else "Horizontal"
         self.cfg["CandidateLayout"] = val

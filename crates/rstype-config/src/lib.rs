@@ -79,7 +79,6 @@ pub enum AccentColor {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     pub candidate_layout: CandidateLayout,
-    pub page_size: usize,
     pub arrow_keys: ArrowKeys,
     pub fuzzy: bool,
     pub fuzzy_groups: FuzzyOptions,
@@ -115,7 +114,6 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             candidate_layout: CandidateLayout::Horizontal,
-            page_size: 7,
             arrow_keys: ArrowKeys::Candidates,
             fuzzy: true,
             fuzzy_groups: FuzzyOptions::default(),
@@ -209,9 +207,6 @@ impl Config {
                     "Vertical" => CandidateLayout::Vertical,
                     _ => d.candidate_layout,
                 };
-            }
-            "PageSize" => {
-                self.page_size = val.parse::<usize>().map(|v| v.clamp(3, 9)).unwrap_or(d.page_size);
             }
             "ArrowKeys" => {
                 self.arrow_keys = match val {
@@ -375,7 +370,6 @@ impl Config {
                 CandidateLayout::Vertical => "Vertical",
             }
         ));
-        s.push_str(&format!("PageSize={}\n", self.page_size));
         s.push_str(&format!(
             "ArrowKeys={}\n",
             match self.arrow_keys {
@@ -504,7 +498,6 @@ impl Config {
     /// 转换为引擎运行时选项。
     pub fn to_options(&self) -> Options {
         Options {
-            page_size: self.page_size.clamp(3, 9),
             candidate_layout: self.candidate_layout,
             fuzzy_enabled: self.fuzzy,
             fuzzy: self.fuzzy_groups,
@@ -553,7 +546,6 @@ mod tests {
     #[test]
     fn defaults_and_roundtrip() {
         let d = Config::default();
-        assert_eq!(d.page_size, 7);
         assert!(d.offline_mode, "MVP 默认单机模式开启");
         assert!(d.fuzzy, "模糊音默认开启");
         assert!(d.associate, "联想默认开启");
@@ -565,8 +557,7 @@ mod tests {
         assert_eq!(parsed, d);
 
         // 越界/非法值回退
-        let c = Config::parse("PageSize=99\nFuzzy=yes\nCandidateLayout=horizontal\nCandidateFontSize=1\n");
-        assert_eq!(c.page_size, 9);
+        let c = Config::parse("Fuzzy=yes\nCandidateLayout=horizontal\nCandidateFontSize=1\n");
         // 非法布尔值回退到默认（默认模糊音开启）
         assert!(c.fuzzy);
         assert_eq!(c.candidate_layout, CandidateLayout::Horizontal);
@@ -575,10 +566,8 @@ mod tests {
 
     #[test]
     fn unknown_keys_preserved() {
-        let text = "PageSize=5\n[Hotkey]\nTriggerKey=Control+space\nCustomThing=hello\n";
+        let text = "[Hotkey]\nTriggerKey=Control+space\nCustomThing=hello\n";
         let mut c = Config::parse(text);
-        assert_eq!(c.page_size, 5);
-        c.page_size = 6;
         let out = c.to_ini();
         assert!(out.contains("CustomThing=hello"));
         assert!(out.contains("[Hotkey]"));
@@ -588,10 +577,9 @@ mod tests {
     }
 
     #[test]
-    fn to_options_maps_page_size_and_fuzzy() {
-        let c = Config::parse("PageSize=5\nFuzzy=True\nFuzzyZh=False\n");
+    fn to_options_maps_fuzzy() {
+        let c = Config::parse("Fuzzy=True\nFuzzyZh=False\n");
         let o = c.to_options();
-        assert_eq!(o.page_size, 5);
         assert!(o.fuzzy_enabled);
         assert!(!o.fuzzy.zh_z);
     }

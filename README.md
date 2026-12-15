@@ -46,7 +46,7 @@ M0 技术验证完成，v0.1 MVP 的"能日用"主干已跑通：**在银河麒�
   - 语料由 `scripts/fetch-corpus.sh` 获取（维基百科摘要 CC-BY-SA 样本 + SFT 中文语料 CC-BY-SA + LCCC 微博口语对话 base_train 前 128MB/约 8500 万字 + DuConv/NaturalConv/KDConv 多轮对话 + 豆瓣对话第 6–116MB/约 3100 万字 + 本地可选现代小说文本，当前约 1.44 亿汉字），**语料本身不进仓库**，只有统计结果进入 `lexicon.bin`。
   - 口语长句/短语示例（当前词库）：`qingchuli → 请处理`、`qingchuliyixia → 请处理一下`、`mingtiangaishangbanle → 明天该上班了`、`bangwochongyixiadian → 帮我充一下电`、`haimanguiyi → 还蛮诡异`、`qingshuruzhengquedeshoujihaoma → 请输入正确的手机号码`。
   - 回归评测：`scripts/eval-cases.sh` 跑 `tools/eval/cases.tsv`（93 条口语/常用短句，当前首选命中 **93/93**）。
-- **候选组织**：中英混打（拼音前缀 + 英文后缀，`woaigithub` → 我爱GitHub / 我爱github；末尾残留若是合法拼音前缀如 `kais` 的 `s`、`kaishicaid` 的 `d`，则按半成品拼音处理，不切英文）→ 整句候选（最多 3 个，分差 > 3.0 丢弃）→ 首词候选（词/单字按分数混排，冷僻**词**低于最佳词候选 9 分裁剪；裁剪基准排除用户学习加成，避免常选词把其他候选整批挤掉；**单字候选不按该阈值裁剪**，输入起点词条上限 48（单音节 512），`nihao` 可翻页看到 30 个候选，`hui` 列出「绘」等 49 个同音字；末尾半成品匹配单字额外 -2 分，让同前缀多字词优先）→ 英文整词精确匹配（中文整句明显不成立时置顶并隐藏噪声整句；但输入能完整解释为拼音或末尾是半成品拼音时禁止英文置顶，如 `rug = ru + g → 如果` 不会让英文词 `rug` 排第一）。
+- **候选组织**：中英混打（拼音前缀 + 英文后缀，`woaigithub` → 我爱GitHub / 我爱github；末尾残留若是合法拼音前缀如 `kais` 的 `s`、`kaishicaid` 的 `d`，则按半成品拼音处理，不切英文）→ 整句候选（最多 3 个，分差 > 3.0 丢弃）→ 首词候选（词/单字按分数混排，冷僻**词**低于最佳词候选 9 分裁剪；裁剪基准排除用户学习加成，避免常选词把其他候选整批挤掉；**单字候选不按该阈值裁剪**，输入起点词条上限 48（单音节 512），`nihao` 可翻页看到 30 个候选；**每页默认最多显示 9 个候选**，按候选显示宽度（中文=1、ASCII≈0.55）自动减少每页数量（如长句/长剪贴板 1–4 个），候选框最大宽度约 30 个汉字宽，不再提供候选数量设置项；`hui` 列出「绘」等 49 个同音字；末尾半成品匹配单字额外 -2 分，让同前缀多字词优先）→ 英文整词精确匹配（中文整句明显不成立时置顶并隐藏噪声整句；但输入能完整解释为拼音或末尾是半成品拼音时禁止英文置顶，如 `rug = ru + g → 如果` 不会让英文词 `rug` 排第一）。
 - **用户学习**：选词/选句写入 `~/.local/share/rstype/user.tsv`（带时间衰减）；整句会同时学习其构成的词，加成强度足以让选过一次的同音词下次排第一。
 - **上文感知（上下文重排）**：同一输入框上一次上屏内容的最后一个词会作为上文（`Engine::prev_word`），下一次输入时首词/候选/整句用 `bigram(上文, 首词) + 0.15×BOS→首词` 打分（未收录不再整额回退 BOS，否则上下文形同虚设）；整句路径中不再叠加单字用户学习加成（避免「的/好/吗」等单字被选过几次后靠 5–12 分加成压过上下文 bigram），单字候选单独输入时仍保留学习加成；无上文时与原排序完全一致。插件还按应用（`program`）跨输入上下文保留上文最后词，防止 Electron/Chromium 重建 IC 丢上下文。例：先上屏「手机」再输入 `haoma` → 首选「号码」（无上文时 `haoma` 首选「好吗」、「号码」第 3）。
 
@@ -75,14 +75,14 @@ M0 技术验证完成，v0.1 MVP 的"能日用"主干已跑通：**在银河麒�
 - **联想**：`Associate=True`（默认开启，设置页可关）。上屏一个词后按 `Tab` 显示基于词库词二元语法的后续词（如 `wo` 选「我」后按 `Tab` 给出「爱 / 是 / 觉得」等），数字/空格选择继续上屏，Esc 关闭。
 - **剪贴板历史**：`ClipboardHistory=True` 默认开启。按 `v` 时通过**原生 Xlib 选择请求**直接读取系统剪贴板（不再每次启动 `xclip` 子进程，支持 INCR 大块传输）；文本和 `image/png` 图片都支持。文本最多保存 50 条、按 `ClipboardRetentionDays`（默认 7 天，1–90 天）自动清理过期记录；本地落盘到 `~/.local/share/rstype/clipboard.tsv`（图片存到 `~/.local/share/rstype/clipboard-images/`，仅本机、不联网、不上传，设置页可一键清空）。在「剪贴板」面板中 `Ctrl+P` 切换置顶（显示 `★`，置顶条目不随数量/天数淘汰）；图片条目只显示尺寸（如 `图片 1920×1080`），选中后会重新放入系统剪贴板并自动发送 Ctrl+V 粘贴；候选条对超长或多行文本只显示前 28 字 + `…`（换行转空格），上屏仍输出完整内容。
 - **状态栏**：`ShowStatusBar=True`（默认开）。在 fcitx5 状态区/托盘菜单提供「中 / 英」切换和「全角标点 / 半角标点」切换两个动作，随全局状态更新；可在设置页关闭。（点击后只更新动作文本，不触发状态区重建，避免托盘菜单下次右键立即收起。）
-- **候选展开面板**：组合中按 `↓` 把当前一页候选展开为 **6 列 × 6 行网格**（每页 36 条，classicui 补丁支持 `CandidateLayoutHint::Grid`）；展开状态下方向键在网格内上下左右移动选中项，`PgUp/PgDn`、`Tab/Shift+Tab`、`- =` 翻页，`Esc` 先收起面板（不清空输入），再次 `Esc` 才取消组合。对齐微信输入法：**只有当前选中行显示序号、且每行都从 1 开始编号（1–6）**，其他行不显示序号；数字键盘 1–6 选择当前行的对应列；每列宽度至少可容纳约 4 个汉字并均匀铺满面板宽度（短候选不再挤在左侧、右侧无大片空白），网格模式不显示/不预留翻页箭头宽度，移动时窗口宽度和文字位置不跳动；普通候选条仍显示 1–9 序号。
+- **候选展开面板**：组合中按 `↓` 把当前一页候选展开为网格（最多 6 列 × 6 行；候选内容较长时自动减少列数，例如句子候选常见 4 列、超长剪贴板 1 列，每行显示数量随之减少）。展开状态下方向键在网格内上下左右移动选中项，`PgUp/PgDn`、`Tab/Shift+Tab`、`- =` 翻页，**`Esc` 直接关闭候选框并取消本次组合**（与微信输入法一致）。对齐微信输入法：**只有当前选中行显示序号、且每行都从 1 开始编号（1–N）**，其他行不显示序号；数字键盘按列号选择当前行对应候选；网格面板宽度按固定的约 17 个行高像素铺满（无右侧大片空白），列宽由引擎按候选长度估算并传到 classicui，网格模式不显示/不预留翻页箭头宽度。候选序号颜色弱化（约 50% 不透明度），高亮候选的序号保持高亮。
 - **分段上屏与半成品**：选中前缀候选（`consumed < 输入长度`）时上屏该词并把剩余拼音留在组合中继续出候选（如 `beijingdaxue` 选「北京」后继续显示「大学」）；半成品输入（`zhongg`、`beijingd`、`kaishicaid`）继续按整词补全与首词候选排序，且展开面板状态在分段上屏后自动收起。
 
 ## 设置窗口
 
 命令行运行 `rstype-settings`（或应用菜单里的「RsType 设置」，或托盘右键「配置」），卡片式简约风格，打开时居中于当前屏幕；无边框窗口 + 自绘透明标题栏（与侧栏/内容背景融为一体，可拖动，右上角最小化/关闭）；滚动区完全隐藏滚动条（滚轮/触控板滚动）；输入页新增「功能」开关（错键还原/表情推荐/日期时间/v 工具栏/计算器/联想/状态栏/剪贴板历史）、剪贴板保留天数与「清空剪贴板历史」按钮（含本地隐私提示）及「模糊音」总开关 + 16 组独立开关；四个页面：
 
-- **输入**：每页候选个数（3–9）、候选排列（横排 / 竖排）、单按 Shift 切中英（左右 Shift / 仅左 / 仅右 / 关闭）、中文标点样式（全角 / 半角）、自定义切中英快捷键、用户词频学习与「清空学习记录」；
+- **输入**：候选排列（横排 / 竖排）、单按 Shift 切中英（左右 Shift / 仅左 / 仅右 / 关闭）、中文标点样式（全角 / 半角）、自定义切中英快捷键、用户词频学习与「清空学习记录」；（每页候选数量不再手动设置：默认最多 9 个，按候选显示宽度自动减少）
 - **外观**：候选窗浅色 / 暗色主题切换（实时预览，写入 classicui 主题并立即下发）；
 - **常用语**：添加 / 删除自定义词与常用短语（编码 + 内容），保存到 `~/.local/share/rstype/phrases.tsv`，立即生效；
 - **关于**：版本、引擎 ABI、配置/词库/常用语/用户词频路径与统计、打开目录按钮、开源许可说明。
@@ -249,7 +249,7 @@ tools/e2e/       sd-bus 端到端测试客户端
 tools/eval/      排序回归评测集（cases.tsv）
 settings/        PyQt5 设置窗口（rstype-settings）
 scripts/         e2e-dbus-test.sh、eval-cases.sh、install-dev.sh、switch-desktop.sh、fetch-lexicon.sh、fetch-corpus.sh、annotate-tencent.py
-patches/         fcitx5 5.1.12 补丁（classicui 菜单指针抓取泄漏、候选窗位置冻结、ukui-menu 不冻结位置、classicui 6 列网格候选展开与 auxDown 多行提示、fcitx4/dbus 前端 commitString 立即 flush、notificationitem 托盘菜单打开期间不发 LayoutUpdated）
+patches/         fcitx5 5.1.12 补丁（classicui 菜单指针抓取泄漏、候选窗位置冻结、ukui-menu 不冻结位置、classicui 可变列网格展开/序号弱化/候选窗屏幕边界约束、CandidateList::gridColumns 接口、auxDown 多行提示、fcitx4/dbus 前端 commitString 立即 flush、notificationitem 托盘菜单打开期间不发 LayoutUpdated）
 data/            词库快照输出目录（*.bin 不入库）
 docs/            产品规划、M0 验证报告
 ```
@@ -260,7 +260,7 @@ docs/            产品规划、M0 验证报告
 常用语：`~/.local/share/rstype/phrases.tsv`（`编码<TAB>词[<TAB>权重]`，支持 `\n` 换行、简拼匹配）。
 用户词库：`~/.local/share/rstype/user.tsv`（自动生成，30 天衰减）。
 
-当前生效的配置项：`PageSize`（3–9）、`CandidateLayout`（横排/竖排）、`ShiftToggle`（Both/Left/Right/Off）、`PunctuationStyle`（Fullwidth/Halfwidth）、`ToggleKey`（自定义切中英快捷键，空=仅 Shift）、`ThemeMode`（外观页）、`OfflineMode`（单机模式，默认 `True`）、`TypoCorrection`（错键还原，默认 `True`）、`Fuzzy` + 16 组 `Fuzzy*`（模糊音默认开启，默认组与微信一致：平翘舌 3 组 + 前后鼻音 5 组开，其余关）、`DateTime`/`Calculator`/`Toolbar`/`EmojiSuggest`/`Associate`（联想）/`ShowStatusBar`（状态栏动作）/`ClipboardHistory`（剪贴板历史，默认 `True`）、`ClipboardRetentionDays`（剪贴板保留天数，默认 7，1–90）。
+当前生效的配置项：`CandidateLayout`（横排/竖排）、`ShiftToggle`（Both/Left/Right/Off）、`PunctuationStyle`（Fullwidth/Halfwidth）、`ToggleKey`（自定义切中英快捷键，空=仅 Shift）、`ThemeMode`（外观页）、`OfflineMode`（单机模式，默认 `True`）、`TypoCorrection`（错键还原，默认 `True`）、`Fuzzy` + 16 组 `Fuzzy*`（模糊音默认开启，默认组与微信一致：平翘舌 3 组 + 前后鼻音 5 组开，其余关）、`DateTime`/`Calculator`/`Toolbar`/`EmojiSuggest`/`Associate`（联想）/`ShowStatusBar`（状态栏动作）/`ClipboardHistory`（剪贴板历史，默认 `True`）、`ClipboardRetentionDays`（剪贴板保留天数，默认 7，1–90）。
 其余规划中的键已能读写并被保留，随着功能实现逐步生效。用户词库/配置文件均采用「写临时文件 → fsync → 原子 rename」保存，避免异常退出/断电损坏。
 
 ## 许可

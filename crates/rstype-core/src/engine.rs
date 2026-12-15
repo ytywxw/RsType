@@ -39,6 +39,13 @@ const FUZZY_STEP_PENALTY: f64 = 8.0;
 /// 候选展开网格：6 列 × 6 行（参考微信输入法展开面板）。
 pub const EXPANDED_COLS: usize = 6;
 pub const EXPANDED_ROWS: usize = 6;
+/// 候选框单行最大宽度预算（单位：1 = 一个汉字宽；ASCII 约 0.55）。
+/// 微信输入法候选框宽度上限固定，候选较长时自动减少每页/每行数量。
+const CANDIDATE_WIDTH_BUDGET: f64 = 30.0;
+/// 常规候选每页最多 9 个（去掉候选数量设置项后的默认值）。
+const MAX_NORMAL_CANDIDATES: usize = 9;
+/// 候选显示文本最大估算宽度（与插件 displayCandidateText 的截断保持同一量级）。
+const MAX_DISPLAY_UNITS: f64 = 24.0;
 
 /// 整句解码结果：文本、分数、分词（用于用户学习）。
 struct SentenceOut {
@@ -298,8 +305,12 @@ pub struct Engine {
     v_panel: VPanel,
     /// v 工具栏剪贴板历史（按时间倒序保存，置顶优先展示；持久化由 FFI 负责）。
     clipboard_items: Vec<ClipEntry>,
-    /// 候选展开面板（6 列网格）：临时放大每页候选数。
+    /// 候选展开面板（网格）：临时放大每页候选数。
     expanded: bool,
+    /// 按候选长度自动计算出的常规每页候选数（1–9）。
+    dynamic_page_size: usize,
+    /// 展开网格按候选长度自动计算出的列数（1–6）。
+    grid_cols: usize,
     /// 最近一次上屏是否为剪贴板图片（保存图片路径，供插件设置图片剪贴板并粘贴）。
     last_commit_image: Option<String>,
 }
@@ -309,6 +320,34 @@ fn now_unix() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+fn char_display_units(c: char) -> f64 {
+    if c.is_ascii() {
+        if c == ' ' || c == '\'' {
+            0.3
+        } else {
+            0.55
+        }
+    } else {
+        1.0
+    }
+}
+
+fn display_units_capped(text: &str) -> f64 {
+    let mut u = 0.0;
+    for c in text.chars() {
+        u += char_display_units(c);
+        if u >= MAX_DISPLAY_UNITS {
+            return MAX_DISPLAY_UNITS;
+        }
+    }
+    u
+}
+
+/// 单个候选占用的估算宽度（含序号槽与间隔）。
+fn candidate_slot_units(text: &str) -> f64 {
+    0.65 + display_units_capped(text) + 0.5
 }
 
 impl Engine {
@@ -330,6 +369,8 @@ impl Engine {
             v_panel: VPanel::Menu,
             clipboard_items: Vec::new(),
             expanded: false,
+            dynamic_page_size: MAX_NORMAL_CANDIDATES,
+            grid_cols: EXPANDED_COLS,
             last_commit_image: None,
         }
     }
@@ -419,10 +460,15 @@ impl Engine {
 
     pub fn page_size(&self) -> usize {
         if self.expanded {
-            EXPANDED_COLS * EXPANDED_ROWS
+            self.grid_cols.max(1) * EXPANDED_ROWS
         } else {
-            self.options.clamped_page_size()
+            self.dynamic_page_size.max(1)
         }
+    }
+
+    /// 展开网格的列数（按本页候选平均宽度动态计算，1–6）。
+    pub fn grid_cols(&self) -> usize {
+        self.grid_cols.max(1)
     }
 
     pub fn is_expanded(&self) -> bool {
@@ -973,11 +1019,11 @@ impl Engine {
         if self.candidates.is_empty() || !self.expanded {
             return Action::NotHandled;
         }
-        const COLS: isize = 6;
+        let cols = self.grid_cols.max(1) as isize;
         let last = self.candidates.len() as isize - 1;
         let cur = self.cursor as isize;
-        let col = cur % COLS;
-        let row = cur / COLS;
+        let col = cur % cols;
+        let row = cur / cols;
         let mut new_col = col + dx;
         let mut new_row = row + dy;
         if dy != 0 {
@@ -987,13 +1033,13 @@ impl Engine {
         if new_col < 0 {
             new_col = 0;
         }
-        if new_col >= COLS {
-            new_col = COLS - 1;
+        if new_col >= cols {
+            new_col = cols - 1;
         }
         if new_row < 0 {
             new_row = 0;
         }
-        let mut next = new_row * COLS + new_col;
+        let mut next = new_row * cols + new_col;
         if next > last {
             if dy > 0 {
                 next = last;
@@ -1048,6 +1094,8 @@ impl Engine {
         self.assoc_active = false;
         self.v_panel = VPanel::Menu;
         self.expanded = false;
+        self.dynamic_page_size = MAX_NORMAL_CANDIDATES;
+        self.grid_cols = EXPANDED_COLS;
     }
 
     // -----------------------------------------------------------------------
@@ -1055,11 +1103,35 @@ impl Engine {
     // -----------------------------------------------------------------------
 
     fn recompute(&mut self) {
+        self.recompute_inner();
+        self.refresh_layout_metrics();
+    }
+
+    /// 根据候选长度估算每页候选数（1–9）和网格列数（1–6），替代固定候选数量设置。
+    fn refresh_layout_metrics(&mut self) {
+        let max_slot = self
+            .candidates
+            .iter()
+            .map(|c| candidate_slot_units(&c.text))
+            .fold(0.0_f64, f64::max);
+        if max_slot <= 0.0 {
+            self.dynamic_page_size = MAX_NORMAL_CANDIDATES;
+            self.grid_cols = EXPANDED_COLS;
+            return;
+        }
+        let fit = (CANDIDATE_WIDTH_BUDGET / max_slot).floor() as usize;
+        self.dynamic_page_size = fit.clamp(1, MAX_NORMAL_CANDIDATES);
+        self.grid_cols = fit.clamp(1, EXPANDED_COLS);
+    }
+
+    fn recompute_inner(&mut self) {
         self.candidates.clear();
         self.breaks.clear();
         self.cursor = 0;
         self.page = 0;
         self.sentence_words.clear();
+        self.dynamic_page_size = MAX_NORMAL_CANDIDATES;
+        self.grid_cols = EXPANDED_COLS;
 
         // 0) v 工具栏面板（符号 / 表情 / 常用语）与 v 计算器
         if self.options.toolbar && self.input == "v" {
@@ -2387,8 +2459,8 @@ mod tests {
         type_str(&mut e, "shi");
         let n = e.candidates().len();
         assert!(n > 1);
-        e.set_options(Options { page_size: 3, ..Options::default() });
-        assert_eq!(e.page_size(), 3);
+        // 短候选默认每页最多 9 个
+        assert!(e.page_size() <= 9 && e.page_size() >= 1);
         assert_eq!(e.turn_page(-1), Action::NotHandled);
         if e.page_count() > 1 {
             assert_eq!(e.turn_page(1), Action::Update);
@@ -2799,6 +2871,32 @@ mod tests {
         assert_eq!(e.select(idx % e.page_size()), Action::Commit("北京".into()));
         assert!(e.is_composing());
         assert_eq!(e.candidates()[0].text, "大学");
+    }
+
+    #[test]
+    fn candidate_count_and_grid_cols_adapt_to_length() {
+        let mut b = crate::lexicon::Builder::new();
+        // 9 个 2 字词 → 一页 9 个、网格 6 列
+        let words = ["甲乙", "丙丁", "戊己", "庚辛", "壬癸", "子丑", "寅卯", "辰巳", "午未"];
+        for (i, text) in words.iter().enumerate() {
+            let syl = s("ce shi");
+            b.insert(text, &syl, 100_000 - i as u32);
+        }
+        let lex = std::sync::Arc::new(b.finish());
+        let mut e = Engine::new(lex.clone(), Options::default());
+        type_str(&mut e, "ceshi");
+        assert_eq!(e.page_size(), 9);
+        assert_eq!(e.grid_cols(), 6);
+
+        // 很长的候选（如剪贴板文本）→ 每页 1 个、网格 1 列
+        let long = "这是一个非常非常长的剪贴板候选文本内容超过预算";
+        let mut b2 = crate::lexicon::Builder::new();
+        b2.insert(long, &s("ce shi"), 100_000);
+        let lex2 = std::sync::Arc::new(b2.finish());
+        let mut e2 = Engine::new(lex2, Options::default());
+        type_str(&mut e2, "ceshi");
+        assert_eq!(e2.page_size(), 1);
+        assert_eq!(e2.grid_cols(), 1);
     }
 
     #[test]

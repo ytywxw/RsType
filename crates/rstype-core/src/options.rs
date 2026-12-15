@@ -54,8 +54,6 @@ impl Default for FuzzyOptions {
 
 #[derive(Clone, Debug)]
 pub struct Options {
-    /// 每页候选个数（3–9）。
-    pub page_size: usize,
     /// 候选排列方向。
     pub candidate_layout: CandidateLayout,
     /// 候选总数上限。
@@ -89,7 +87,6 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
-            page_size: 7,
             candidate_layout: CandidateLayout::Horizontal,
             max_candidates: 60,
             sentence_limit: 3,
@@ -109,9 +106,3 @@ impl Default for Options {
     }
 }
 
-impl Options {
-    /// 把每页个数夹到 3–9。
-    pub fn clamped_page_size(&self) -> usize {
-        self.page_size.clamp(3, 9)
-    }
-}

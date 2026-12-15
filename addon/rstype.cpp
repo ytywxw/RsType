@@ -520,12 +520,13 @@ static void copyImageToClipboard(const std::string &path) {
     pasteClipboardShortcutAsync();
 }
 
-// 候选条显示截断：剪贴板等候选可能包含整段长文本，直接显示会撑爆候选窗。
+// 候选条显示截断：按显示宽度估算（中文/全角=1，ASCII≈0.55）限制在约 24 个汉字宽，
+// 避免剪贴板等长文本撑爆候选窗；换行/制表符转为空格，超出加 …。
 // 只影响显示文本，选中上屏仍使用引擎里的完整文本。
-std::string displayCandidateText(const std::string &text, size_t maxChars = 28) {
+std::string displayCandidateText(const std::string &text, double maxUnits = 24.0) {
     std::string out;
-    out.reserve(std::min<size_t>(text.size(), maxChars * 4 + 4));
-    size_t chars = 0;
+    out.reserve(std::min<size_t>(text.size(), 100));
+    double units = 0.0;
     bool truncated = false;
     for (size_t i = 0; i < text.size();) {
         unsigned char c = static_cast<unsigned char>(text[i]);
@@ -540,21 +541,22 @@ std::string displayCandidateText(const std::string &text, size_t maxChars = 28) 
         if (i + len > text.size()) {
             break;
         }
-        char ch = text[i];
-        if (len == 1 && (ch == '\n' || ch == '\r' || ch == '\t')) {
+        if (len == 1 && (text[i] == '\n' || text[i] == '\r' || text[i] == '\t')) {
             if (!out.empty() && out.back() != ' ') {
                 out.push_back(' ');
+                units += 0.3;
             }
             i += len;
             continue;
         }
-        if (chars >= maxChars) {
+        const double w = len == 1 ? (text[i] == ' ' ? 0.3 : 0.55) : 1.0;
+        if (units + w > maxUnits + 1e-6) {
             truncated = true;
             break;
         }
         out.append(text, i, len);
+        units += w;
         i += len;
-        ++chars;
     }
     if (truncated) {
         while (!out.empty() && out.back() == ' ') {
@@ -1003,10 +1005,13 @@ class RsTypeCandidateList : public CommonCandidateList {
 public:
     RsTypeCandidateList(RsTypeEngine *owner, InputContext *ic) : owner_(owner), ic_(ic) {}
     void setPage(int page) override;
+    int gridColumns() const override { return gridCols_; }
+    void setGridColumns(int cols) { gridCols_ = cols > 0 ? cols : 6; }
 
 private:
     RsTypeEngine *owner_;
     InputContext *ic_;
+    int gridCols_ = 6;
 };
 
 class RsTypeEngine : public InputMethodEngine {
@@ -1287,7 +1292,8 @@ public:
             }
             if (sym == FcitxKey_Escape && !shift && !ctrl && !alt && !super &&
                 rstype_is_expanded(st->engine)) {
-                applyAction(ic, st, rstype_set_expanded(st->engine, 0));
+                // 参考微信输入法：展开网格时按 Esc 直接关闭候选框并取消本次组合
+                applyAction(ic, st, rstype_escape(st->engine));
                 keyEvent.accept();
                 return;
             }
@@ -1308,9 +1314,10 @@ public:
                     const uint32_t psi = rstype_page_size(st->engine);
                     const uint32_t cur = rstype_cursor(st->engine);
                     const uint32_t pg = rstype_page(st->engine);
+                    const uint32_t cols = std::max<uint32_t>(1, rstype_grid_cols(st->engine));
                     const uint32_t inPage = cur >= pg * psi ? cur - pg * psi : 0;
-                    const uint32_t rowStart = (inPage / 6) * 6;
-                    if (keyIdx < 6 && rowStart + keyIdx < psi) {
+                    const uint32_t rowStart = (inPage / cols) * cols;
+                    if (keyIdx < cols && rowStart + keyIdx < psi) {
                         action = rstype_select(st->engine, rowStart + keyIdx);
                     } else {
                         action = RSTYPE_ACTION_NOT_HANDLED;
@@ -1804,6 +1811,8 @@ void RsTypeEngine::updateUI(InputContext *ic) {
     auto candidateList = std::make_unique<RsTypeCandidateList>(this, ic);
     candidateList->setPageSize(static_cast<int>(pageSize));
     const bool expanded = rstype_is_expanded(st->engine) != 0;
+    const uint32_t gridCols = expanded ? std::max<uint32_t>(1, rstype_grid_cols(st->engine)) : 6;
+    candidateList->setGridColumns(static_cast<int>(gridCols));
     if (expanded) {
         candidateList->setLayoutHint(CandidateLayoutHint::Grid);
     } else {
@@ -1817,13 +1826,13 @@ void RsTypeEngine::updateUI(InputContext *ic) {
     // 标签数量必须覆盖 pageSize（否则 CommonCandidateList 会抛异常闪退）。
     const uint32_t cursorInPage =
         cursor >= page * pageSize ? cursor - page * pageSize : 0;
-    const uint32_t gridRow = cursorInPage / 6;
-    const uint32_t rowStart = gridRow * 6;
+    const uint32_t gridRow = cursorInPage / gridCols;
+    const uint32_t rowStart = gridRow * gridCols;
     std::vector<std::string> labels;
     labels.reserve(pageSize);
     for (uint32_t i = 0; i < pageSize; ++i) {
         if (expanded) {
-            if (i >= rowStart && i < rowStart + 6) {
+            if (i >= rowStart && i < rowStart + gridCols) {
                 labels.push_back(std::to_string(i - rowStart + 1) + " ");
             } else {
                 labels.push_back(std::string());
