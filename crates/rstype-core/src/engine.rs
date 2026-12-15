@@ -170,6 +170,24 @@ fn full_pinyin_syllables(s: &str) -> Option<usize> {
     dp[n]
 }
 
+/// 整段字符串能否被切成合法的拼音 token 序列（完整音节 / 声母简拼 / 半成品前缀）。
+/// 用于区分「简拼中文」（gaizuosm 的 sm = 什么）与真正的英文后缀（github）。
+fn pinyin_tokens_cover(s: &str) -> bool {
+    fn dfs(s: &str, pos: usize, memo: &mut [Option<bool>]) -> bool {
+        if pos == s.len() {
+            return true;
+        }
+        if let Some(v) = memo[pos] {
+            return v;
+        }
+        let res = tokens_at(s, pos, s.len()).into_iter().any(|t| dfs(s, t.end, memo));
+        memo[pos] = Some(res);
+        res
+    }
+    let mut memo = vec![None; s.len() + 1];
+    dfs(s, 0, &mut memo)
+}
+
 /// 检测「拼音前缀 + 英文后缀」的中英混打切分，如 woaigithub → (woai, github)。
 /// 规则：
 /// - 整个输入本身是英文词时不切（hello 保持英文整词）；
@@ -210,6 +228,12 @@ fn mixed_split<'a>(norm: &'a str, lex: &Lexicon) -> Option<(&'a str, &'a str)> {
         if (s + 1..n).any(|s2| {
             full_pinyin_syllables(&norm[..s2]).is_some() && suffix_is_pinyin_prefix(s2)
         }) {
+            continue;
+        }
+        // 后缀可以整段切成拼音 token（全拼/简拼声母/半成品前缀）时，视为简拼中文而非英文后缀：
+        // 如 gaizuosm = gai'zuo's'm → 该做什么，不能切成「该做 + sm」。
+        // 已知英文词优先按英文处理（如 woxihuanqq 里的 QQ），但只要不是词库英文词就保留简拼。
+        if lex.en_exact(suffix).is_none() && pinyin_tokens_cover(suffix) {
             continue;
         }
         let known = lex.en_exact(suffix).is_some();
@@ -1512,6 +1536,11 @@ mod tests {
         // 末尾残留是未打完的拼音前缀时不能切成英文后缀
         assert!(mixed_split("kais", &lex).is_none());
         assert!(mixed_split("kaishicaid", &lex).is_none());
+        // 末尾是简拼（声母）时按中文整句处理，不能切成「该做 + sm」
+        assert!(mixed_split("gaizuosm", &lex).is_none());
+        assert!(pinyin_tokens_cover("sm"));
+        assert!(pinyin_tokens_cover("bjdx"));
+        assert!(!pinyin_tokens_cover("github"));
         assert_eq!(full_pinyin_syllables("woxiangqubeijing"), Some(5));
         assert!(full_pinyin_syllables("github").is_none());
     }
