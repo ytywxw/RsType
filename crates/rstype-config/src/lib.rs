@@ -7,12 +7,13 @@
 //! - 注释只支持整行 `#`；
 //! - 不使用任何第三方依赖。
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::Path;
 
 use rstype_core::{CandidateLayout, FuzzyOptions, Options};
+
+pub mod doctor;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArrowKeys {
@@ -134,7 +135,7 @@ impl Default for Config {
             accent_color: AccentColor::Green,
             candidate_font_size: 16,
             show_status_bar: true,
-            offline_mode: false,
+            offline_mode: true,
             check_update: false,
             typing_stats: false,
             developer_mode: false,
@@ -477,7 +478,12 @@ impl Config {
             fs::create_dir_all(parent)?;
         }
         let tmp = path.with_extension("conf.tmp");
-        fs::write(&tmp, self.to_ini())?;
+        {
+            use std::io::Write;
+            let mut f = fs::File::create(&tmp)?;
+            f.write_all(self.to_ini().as_bytes())?;
+            f.sync_all()?;
+        }
         fs::rename(&tmp, path)?;
         Ok(())
     }
@@ -528,6 +534,7 @@ mod tests {
     fn defaults_and_roundtrip() {
         let d = Config::default();
         assert_eq!(d.page_size, 7);
+        assert!(d.offline_mode, "MVP 默认单机模式开启");
         assert_eq!(d.candidate_layout, CandidateLayout::Horizontal);
         let ini = d.to_ini();
         let parsed = Config::parse(&ini);

@@ -1,0 +1,521 @@
+//! rstype-config：环境自检、一键配置（加入 fcitx5 输入法列表）、重载、导出诊断日志、打开设置窗口。
+//!
+//! 用法：
+//!   rstype-config doctor
+//!   rstype-config setup [--no-restart]
+//!   rstype-config reload
+//!   rstype-config logs
+//!   rstype-config open
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use std::time::Duration;
+
+use rstype_config::{doctor, Config};
+use rstype_core::paths;
+
+fn home() -> PathBuf {
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
+}
+
+fn fcitx5_bin() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("RSTYPE_FCITX5_BIN").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(p);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    for p in [
+        home().join(".local/bin/fcitx5"),
+        PathBuf::from("/usr/local/bin/fcitx5"),
+        PathBuf::from("/usr/bin/fcitx5"),
+    ] {
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    let out = Command::new("sh").arg("-c").arg("command -v fcitx5").output().ok()?;
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(s))
+    }
+}
+
+fn busctl(args: &[&str]) -> bool {
+    Command::new("busctl")
+        .arg("--user")
+        .args(args)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn fcitx_running() -> bool {
+    let out = Command::new("busctl")
+        .args([
+            "--user",
+            "call",
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "NameHasOwner",
+            "s",
+            "org.fcitx.Fcitx5",
+        ])
+        .output()
+        .ok();
+    out.map(|o| String::from_utf8_lossy(&o.stdout).trim().ends_with("true"))
+        .unwrap_or(false)
+}
+
+fn write_atomic(path: &Path, content: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("tmp");
+    {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, path)
+}
+
+fn set_ini_value_preserve(text: &str, key: &str, value: &str) -> String {
+    let mut found = false;
+    let mut lines: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let s = line.trim();
+        if !s.is_empty() && !s.starts_with('#') && !s.starts_with('[') {
+            if let Some((k, _)) = s.split_once('=') {
+                if k.trim() == key {
+                    lines.push(format!("{key}={value}"));
+                    found = true;
+                    continue;
+                }
+            }
+        }
+        lines.push(line.to_string());
+    }
+    if !found {
+        lines.push(format!("{key}={value}"));
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
+/// 解析 fcitx5 profile 的分段结构，更新后原样保留其他分组/条目。
+struct Section {
+    header: String,
+    lines: Vec<String>,
+}
+
+fn parse_sections(text: &str) -> Vec<Section> {
+    let mut sections: Vec<Section> = Vec::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with('[') && t.ends_with(']') {
+            sections.push(Section { header: t.to_string(), lines: Vec::new() });
+        } else if let Some(last) = sections.last_mut() {
+            last.lines.push(line.to_string());
+        } else if !t.is_empty() {
+            // 顶部注释/空行：用空 header 的伪段承载
+            sections.push(Section { header: String::new(), lines: vec![line.to_string()] });
+        }
+    }
+    sections
+}
+
+fn render_sections(sections: &[Section]) -> String {
+    let mut out = String::new();
+    for s in sections {
+        if !s.header.is_empty() {
+            if !out.is_empty() && !out.ends_with("\n\n") {
+                out.push('\n');
+            }
+            out.push_str(&s.header);
+            out.push('\n');
+        }
+        for l in &s.lines {
+            out.push_str(l);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn get_key(section: &Section, key: &str) -> Option<String> {
+    for l in &section.lines {
+        let s = l.trim();
+        if s.is_empty() || s.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = s.split_once('=') {
+            if k.trim() == key {
+                return Some(v.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+fn set_key(section: &mut Section, key: &str, value: &str) {
+    for l in section.lines.iter_mut() {
+        let s = l.trim();
+        if s.is_empty() || s.starts_with('#') {
+            continue;
+        }
+        if let Some((k, _)) = s.split_once('=') {
+            if k.trim() == key {
+                *l = format!("{key}={value}");
+                return;
+            }
+        }
+    }
+    section.lines.push(format!("{key}={value}"));
+}
+
+fn group_index(header: &str) -> Option<usize> {
+    let inner = header.trim().strip_prefix('[')?.strip_suffix(']')?;
+    let rest = inner.strip_prefix("Groups/")?;
+    if rest.contains('/') {
+        return None;
+    }
+    rest.parse::<usize>().ok()
+}
+
+fn update_profile(existing: Option<&str>) -> (String, Vec<String>) {
+    let mut changes = Vec::new();
+    let mut sections = existing.map(parse_sections).unwrap_or_default();
+    let group = sections
+        .iter()
+        .filter_map(|s| group_index(&s.header))
+        .min()
+        .unwrap_or(0);
+    let group_header = format!("[Groups/{group}]");
+    if !sections.iter().any(|s| s.header == group_header) {
+        sections.push(Section {
+            header: group_header.clone(),
+            lines: vec!["Name=Default".into(), "Default Layout=us".into(), "DefaultIM=rstype".into()],
+        });
+        changes.push(format!("新建 {group_header}"));
+    } else {
+        let sec = sections.iter_mut().find(|s| s.header == group_header).unwrap();
+        if get_key(sec, "Name").is_none() {
+            set_key(sec, "Name", "Default");
+            changes.push("补充组名 Default".into());
+        }
+        if get_key(sec, "Default Layout").is_none() {
+            set_key(sec, "Default Layout", "us");
+        }
+        if get_key(sec, "DefaultIM").as_deref() != Some("rstype") {
+            set_key(sec, "DefaultIM", "rstype");
+            changes.push("默认输入法设为 rstype".into());
+        }
+    }
+    // 查找组内条目
+    let item_prefix = format!("[Groups/{group}/Items/");
+    let has_item = sections.iter().any(|s| {
+        s.header.starts_with(&item_prefix)
+            && get_key(s, "Name").as_deref() == Some("rstype")
+    });
+    if !has_item {
+        let next = sections
+            .iter()
+            .filter_map(|s| {
+                let inner = s.header.strip_prefix(&item_prefix)?.strip_suffix(']')?;
+                inner.parse::<usize>().ok()
+            })
+            .max()
+            .map(|m| m + 1)
+            .unwrap_or(0);
+        let item_sec = Section {
+            header: format!("{item_prefix}{next}]"),
+            lines: vec!["Name=rstype".into(), "Layout=".into()],
+        };
+        match sections.iter().position(|s| s.header == "[GroupOrder]") {
+            Some(idx) => sections.insert(idx, item_sec),
+            None => sections.push(item_sec),
+        }
+        changes.push(format!("加入输入法条目 [{}{}]", item_prefix, next));
+    }
+    // GroupOrder
+    let go = sections.iter().position(|s| s.header == "[GroupOrder]");
+    let group_name = sections
+        .iter()
+        .find(|s| s.header == group_header)
+        .and_then(|s| get_key(s, "Name"))
+        .unwrap_or_else(|| "Default".into());
+    match go {
+        Some(idx) => {
+            let key = group.to_string();
+            let sec = &mut sections[idx];
+            let has = sec.lines.iter().any(|l| l.trim().starts_with(&format!("{key}=")));
+            if !has {
+                set_key(sec, &key, &group_name);
+                changes.push("补充 GroupOrder".into());
+            }
+        }
+        None => {
+            sections.push(Section {
+                header: "[GroupOrder]".into(),
+                lines: vec![format!("{group}={group_name}")],
+            });
+            changes.push("新建 [GroupOrder]".into());
+        }
+    }
+    (render_sections(&sections), changes)
+}
+
+fn cmd_setup(no_restart: bool) -> Result<(), String> {
+    println!("RsType 一键配置");
+    let lex = paths::lexicon_candidates().into_iter().find(|p| p.exists());
+    if lex.is_none() {
+        return Err(format!(
+            "未找到词库 lexicon.bin（已查找: {:?}）。请先安装词库，例如 cp data/lexicon.bin {}",
+            paths::lexicon_candidates(),
+            paths::data_dir().join("lexicon.bin").display()
+        ));
+    }
+    println!("  词库: {}", lex.unwrap().display());
+
+    let cfg_dir = paths::fcitx5_config_dir();
+    let conf_path = cfg_dir.join("conf/rstype.conf");
+    if !conf_path.exists() {
+        Config::default()
+            .save(&conf_path)
+            .map_err(|e| format!("写入 {} 失败: {e}", conf_path.display()))?;
+        println!("  配置: 已创建默认配置 {}", conf_path.display());
+    } else {
+        println!("  配置: 保留现有 {}", conf_path.display());
+    }
+
+    // classicui 主题：缺失时写默认配置；已有但主题为默认/未设置时切到 rstype
+    let classic_path = cfg_dir.join("conf/classicui.conf");
+    if !classic_path.exists() {
+        let conf = "Vertical Candidate List=False\nPerScreenDPI=False\nFont=\"Noto Sans CJK SC 11\"\nMenuFont=\"Noto Sans CJK SC 11\"\nTooltipFont=\"Noto Sans CJK SC 10\"\nUseDarkTheme=False\nUseAccentColor=False\nTheme=rstype\n";
+        write_atomic(&classic_path, conf).map_err(|e| format!("写入 {} 失败: {e}", classic_path.display()))?;
+        println!("  主题: 已创建 {}（Theme=rstype）", classic_path.display());
+    } else {
+        let text = fs::read_to_string(&classic_path).unwrap_or_default();
+        let cur = text
+            .lines()
+            .find_map(|l| {
+                let s = l.trim();
+                let (k, v) = s.split_once('=')?;
+                if k.trim() == "Theme" { Some(v.trim().to_string()) } else { None }
+            })
+            .unwrap_or_default();
+        if cur.is_empty() || cur == "default" {
+            let new_text = set_ini_value_preserve(&text, "Theme", "rstype");
+            write_atomic(&classic_path, &new_text)
+                .map_err(|e| format!("写入 {} 失败: {e}", classic_path.display()))?;
+            println!("  主题: 已设置 Theme=rstype");
+        } else {
+            println!("  主题: 保留现有 Theme={cur}");
+        }
+    }
+
+    // fcitx5 profile
+    let profile_path = cfg_dir.join("profile");
+    let existing = fs::read_to_string(&profile_path).ok();
+    let (new_profile, changes) = update_profile(existing.as_deref());
+    if changes.is_empty() && profile_path.exists() {
+        println!("  输入法列表: {} 已包含 RsType", profile_path.display());
+    } else {
+        write_atomic(&profile_path, &new_profile)
+            .map_err(|e| format!("写入 {} 失败: {e}", profile_path.display()))?;
+        println!(
+            "  输入法列表: 已更新 {}（{}）",
+            profile_path.display(),
+            if changes.is_empty() { "写入默认 profile".to_string() } else { changes.join("，") }
+        );
+    }
+
+    // 托盘右键「配置」包装脚本（同目录可写且 rstype-settings 存在时）
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let wrapper = dir.join("fcitx5-config-qt");
+            let settings = dir.join("rstype-settings");
+            if settings.exists() && !wrapper.exists() {
+                let script = "#!/bin/sh\nexec \"$(dirname \"$0\")/rstype-settings\" \"$@\"\n";
+                if write_atomic(&wrapper, script).is_ok() {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755));
+                    }
+                    println!("  托盘配置入口: 已创建 {}", wrapper.display());
+                }
+            }
+        }
+    }
+
+    if no_restart {
+        println!("  输入法: 跳过重启 fcitx5（--no-restart）");
+    } else {
+        restart_fcitx5()?;
+    }
+    println!("完成。");
+    Ok(())
+}
+
+fn restart_fcitx5() -> Result<(), String> {
+    let was_running = fcitx_running();
+    if was_running {
+        busctl(&[
+            "call",
+            "org.fcitx.Fcitx5",
+            "/controller",
+            "org.fcitx.Fcitx.Controller1",
+            "Exit",
+        ]);
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    if fcitx_running() {
+        println!("  输入法: fcitx5 已重新加载");
+        return Ok(());
+    }
+    // 先试 D-Bus 激活（系统/打包安装会随服务启动）
+    if was_running {
+        busctl(&[
+            "call",
+            "org.fcitx.Fcitx5",
+            "/controller",
+            "org.fcitx.Fcitx.Controller1",
+            "Activate",
+        ]);
+        std::thread::sleep(Duration::from_millis(300));
+        if fcitx_running() {
+            println!("  输入法: fcitx5 已重新启动");
+            return Ok(());
+        }
+    }
+    let bin = fcitx5_bin().ok_or("未找到 fcitx5 可执行文件")?;
+    let mut cmd = Command::new(&bin);
+    cmd.arg("-r").arg("-d");
+    if let Some(lib) = home().join(".local/lib/x86_64-linux-gnu").to_str() {
+        let old = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
+        cmd.env("LD_LIBRARY_PATH", format!("{lib}:{old}"));
+    }
+    match cmd.status() {
+        Ok(st) if st.success() => {
+            println!("  输入法: 已启动 {}", bin.display());
+            Ok(())
+        }
+        Ok(st) => Err(format!("启动 {} 失败（退出码 {:?}）", bin.display(), st.code())),
+        Err(e) => Err(format!("启动 {} 失败: {e}", bin.display())),
+    }
+}
+
+fn cmd_reload() -> Result<(), String> {
+    if !fcitx_running() {
+        return Err("fcitx5 未运行".into());
+    }
+    for addon in ["rstype", "classicui"] {
+        let ok = busctl(&[
+            "call",
+            "org.fcitx.Fcitx5",
+            "/controller",
+            "org.fcitx.Fcitx.Controller1",
+            "ReloadAddonConfig",
+            "s",
+            addon,
+        ]);
+        println!("重载 {addon}: {}", if ok { "成功" } else { "失败" });
+    }
+    Ok(())
+}
+
+fn cmd_logs() -> Result<(), String> {
+    let (report, _issues) = doctor::collect();
+    let mut text = String::new();
+    text.push_str(&report);
+    text.push_str("\n--- fcitx5 相关日志（不含用户输入内容） ---\n");
+    let mut got_log = false;
+    for args in [vec!["--user", "-n", "300", "--no-pager"], vec!["-n", "300", "--no-pager"]] {
+        if let Ok(out) = Command::new("journalctl").args(&args).output() {
+            if out.status.success() {
+                let raw = String::from_utf8_lossy(&out.stdout);
+                let mut any = false;
+                for line in raw.lines() {
+                    let low = line.to_ascii_lowercase();
+                    if low.contains("rstype-trace") || line.contains("rstype-trace") {
+                        continue;
+                    }
+                    if low.contains("fcitx") || low.contains("rstype") {
+                        text.push_str(line);
+                        text.push('\n');
+                        any = true;
+                    }
+                }
+                if any {
+                    got_log = true;
+                    break;
+                }
+            }
+        }
+    }
+    if !got_log {
+        text.push_str("(没有可读取的 fcitx5 日志)\n");
+    }
+    let dir = paths::state_dir();
+    fs::create_dir_all(&dir).map_err(|e| format!("创建日志目录失败: {e}"))?;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let path = dir.join(format!("diagnostics-{ts}.txt"));
+    write_atomic(&path, &text).map_err(|e| format!("写入 {} 失败: {e}", path.display()))?;
+    println!("已导出诊断日志（不含输入内容）: {}", path.display());
+    Ok(())
+}
+
+fn cmd_open() -> Result<(), String> {
+    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from));
+    if let Some(dir) = exe_dir {
+        let local = dir.join("rstype-settings");
+        if local.exists() {
+            Command::new(local)
+                .spawn()
+                .map_err(|e| format!("打开设置窗口失败: {e}"))?;
+            return Ok(());
+        }
+    }
+    Command::new("rstype-settings")
+        .spawn()
+        .map_err(|e| format!("找不到 rstype-settings（{e}），请先运行安装脚本"))?;
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let cmd = args.first().map(|s| s.as_str()).unwrap_or("help");
+    let res = match cmd {
+        "doctor" => doctor::run(),
+        "setup" => cmd_setup(args.iter().any(|a| a == "--no-restart")),
+        "reload" => cmd_reload(),
+        "logs" => cmd_logs(),
+        "open" => cmd_open(),
+        "version" | "--version" => {
+            println!("rstype-config {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        _ => {
+            eprintln!("用法:\n  rstype-config doctor\n  rstype-config setup [--no-restart]\n  rstype-config reload\n  rstype-config logs\n  rstype-config open");
+            return ExitCode::FAILURE;
+        }
+    };
+    match res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("错误: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

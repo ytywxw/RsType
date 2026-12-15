@@ -14,20 +14,21 @@ M0 技术验证完成，v0.1 MVP 的"能日用"主干已跑通：**在银河麒�
 | 模块 | 状态 |
 |---|---|
 | `crates/rstype-core`：音节切分（全拼 / 简拼 / 半成品 / 隔音符）、词网格束搜索整句解码（BOS/EOS + 词二元语法 + 跨轻量词跳词 bigram 重打分 + 上文词 bigram 上下文重排）、语料校准的 unigram、首词候选、用户词频学习（含整句分词学习）、自定义词/常用语、中英混打（拼音前缀 + 英文后缀，末尾半成品拼音优先）、分页与光标 | ✅ 完成，27 个单测 |
-| `crates/rstype-dict`：rime-ice（雾凇拼音）词库 + LCCC/豆瓣/DuConv 等口语对话语料校准 unigram 与词二元语法（含跳词 bigram）→ `lexicon.bin` 快照（89 万中文词条 + 2.3 万英文词条 + 400 万词对，约 87 MB） | ✅ 完成，构建约 3 分钟 |
+| `crates/rstype-dict`：rime-ice（雾凇拼音）+ 腾讯词向量长尾词（`scripts/annotate-tencent.py` 用 pypinyin 补注音）词库 + LCCC/豆瓣/DuConv 等口语对话语料校准 unigram 与词二元语法（含跳词 bigram）→ `lexicon.bin` 快照（187 万中文词条，含腾讯词向量长尾词 + 2.3 万英文词条 + 400 万词对，约 134 MB） | ✅ 完成，构建约 10 分钟 |
 | `crates/rstype-config`：`rstype.conf` INI 读写（默认值 / 越界夹取 / 未知键保留） | ✅ 完成，3 个单测 |
 | `crates/rstype-ffi`：C ABI（按键 / 候选 / 预编辑 / 上屏 / 重载 / 用户词库落盘） | ✅ 完成 |
 | `crates/rstype-cli`：`type` / `demo` / `bench` / `doctor` | ✅ 完成 |
+| `rstype-config`：`doctor` 环境自检、`setup` 一键加入 fcitx5 输入法列表并重启、`reload` 重载配置、`logs` 导出诊断日志（不含输入内容）、`open` 打开设置 | ✅ 完成，已实测（临时 XDG 目录） |
 | `addon/`：fcitx5 插件（按键映射、中文标点/括号引号自动配对/数字内半角/全半角切换、自定义切中英快捷键、单按 Shift 切中英、候选条 UI、鼠标选词） | ✅ 完成，已加载运行 |
 | `themes/rstype` 与 `themes/rstype-dark`：简约浅色 / 暗色候选窗主题 | ✅ 第一版 |
 | `scripts/e2e-dbus-test.sh`：独立临时 D-Bus 总线上、经 fcitx5 portal 前端的真实端到端测试（隔离用户词库） | ✅ 16/16 通过（`cargo test --workspace` 27+3+2+1 全过、`rstype-cli demo` 16/16） |
 | `rstype-settings` 设置窗口（PyQt5 卡片式：输入 / 外观 / 常用语 / 关于，保存即时生效） | ✅ 完成，已实测 |
 | 状态栏、安装包（deb）、Shift 双击互译、翻译/语音/同步等 | ⏳ 待后续里程碑（见规划文档 §9） |
 
-### 实测指标（本机 Kylin V10 SP1，词库 87 MB / 89 万中文词条 / 400 万词对）
+### 实测指标（本机 Kylin V10 SP1，词库 134 MB / 187 万中文词条 / 400 万词对）
 
-- 词库加载：约 100–260 ms（进程内缓存，整个 fcitx5 只加载一次）
-- 单键延迟（`bench` 逐键）：P50 0.7 ms、P90 1.7–2.4 ms、P99 2.8 ms
+- 词库加载：约 140–200 ms（进程内缓存，整个 fcitx5 只加载一次）
+- 单键延迟（`bench` 逐键）：P50 1.1–1.3 ms、P90 3.4–3.8 ms、P99 5.3–7.4 ms
 - 首候选示例：`xiangquzijieshangban` → 想去字节上班；`zhongg` → 中国；`bjdx` → 北京大学；`github` → GitHub；`woaigithub` → 我爱GitHub；`shiyongpython` → 使用python；`xi'an` → 西安；`jintiantianqizhenhaowomenyiqiqugongyuanba` → 今天天气真好我们一起去公园吧
 - 2026-12-14 修正：字表（8105）字频与词库词频量级不一致（约 10 倍），导致 `zhongg` 时「中+个」压过「中国」；已对字表权重做 0.1 缩放。
 - 2026-12-15 排序优化：候选按真实分数混排并裁掉冷僻同音词（`jintian` 第 2 候选不再是「金田」）；整句解码加入语料校准 unigram + 词二元语法/跳词 bigram + BOS/EOS；选词一次即可让同音词下次排第一（如选过「华为」后 `huawei` 首选变为「华为」）；93 条口语评测首选命中 93/93。
@@ -38,6 +39,7 @@ M0 技术验证完成，v0.1 MVP 的"能日用"主干已跑通：**在银河麒�
 
 - **词频（unigram）**：雾凇词库 + 8105 字表（字频 ×0.1 对齐量级）。
 - **语料校准 unigram + 词二元语法（bigram）+ 跳词 bigram**：`rstype-dict build --corpus <语料>` 先按词典权重（归一化为概率）分词统计词频（3 字及以上词条带长度惩罚，避免「在讨论 / 明天再 / 这个功能」这类组合短语吞掉常用词词频与跨词 bigram），再用语料词频与词典先验（默认 8%）融合校准每个词的 unigram 权重；冷僻读音按原词典权重占比拆分（`了 le / liao`）。第二遍用校准后的 unigram 重新分词并统计词对，按 `ln(1 + P(b|a)/P(b)) × c/(c+0.5)` 存为加成（上限 4.0、保留 400 万条，句首 BOS→首词 与 词→EOS 全部保留避免截断偏差）；另外统计「中间隔一个轻量词（的/了/一下/个/次/点…）」的跳词词对（`充|一下|电` 里的 充→电），解码时叠加在束搜索首词/相邻转移/跳词转移/句末；未收录词对回退 unigram。句中每个音节节点保留前 6 个同音词条再参与束搜索，避免「号码」等同音词被剪掉；音节边界判定只在更长音节分支确实能继续时才算截断（修复 `haimanguiyi` 因 `mang` 死路被判无效）。
+  - 长尾词：启用 rime-ice 的 `tencent.dict.yaml`（腾讯词向量，约 98 万条 3 字以上词，原文件只有词+权重两列，由 `scripts/annotate-tencent.py` 调用 pypinyin 补全拼音列后经 `--tencent-dict` 传入）。抽样 80 个长尾词首选命中从 55（旧词库）提升到 78；豆瓣留出集 87→88/150；`tools/eval` 93 条仍 93/93；词库体积 88→134 MB、加载约 +60 ms、单键延迟仍 P50 ≈1.3 ms / P99 ≈7 ms。
   - 语料由 `scripts/fetch-corpus.sh` 获取（维基百科摘要 CC-BY-SA 样本 + SFT 中文语料 CC-BY-SA + LCCC 微博口语对话 base_train 前 128MB/约 8500 万字 + DuConv/NaturalConv/KDConv 多轮对话 + 豆瓣对话第 6–116MB/约 3100 万字 + 本地可选现代小说文本，当前约 1.44 亿汉字），**语料本身不进仓库**，只有统计结果进入 `lexicon.bin`。
   - 口语长句/短语示例（当前词库）：`qingchuli → 请处理`、`qingchuliyixia → 请处理一下`、`mingtiangaishangbanle → 明天该上班了`、`bangwochongyixiadian → 帮我充一下电`、`haimanguiyi → 还蛮诡异`、`qingshuruzhengquedeshoujihaoma → 请输入正确的手机号码`。
   - 回归评测：`scripts/eval-cases.sh` 跑 `tools/eval/cases.tsv`（93 条口语/常用短句，当前首选命中 **93/93**）。
@@ -50,7 +52,7 @@ M0 技术验证完成，v0.1 MVP 的"能日用"主干已跑通：**在银河麒�
 - **中英文**：**中英文状态是全局的**（所有应用/输入框共享，任一应用单按 Shift 或自定义快捷键切换后，其他应用包括开始菜单立即同步）。切换方式可配：单按 Shift（左右 / 仅左 / 仅右 / 关闭，设置窗口输入页）；`ToggleKey` 自定义快捷键（如 `Ctrl+Shift+Space`、`Alt+A`、`F9`）；fcitx5 全局 `Ctrl+Space` 仍可用。
 - **选词/翻页/编辑**：数字键 `1`–`9` 选词；空格/回车上屏；退格删拼音；Esc 取消；`←/→` 移动候选光标；`- / =`、`↑ / ↓`、`PgUp / PgDn`、`[ / ]`、`Tab / Shift+Tab` 翻页。
 - **分段上屏**：输入长句时选中只覆盖前半段的候选（如 `juzhongdakai` 选「居中」），上屏后剩余拼音 `dakai` 留在组合中可继续选「打开」。
-- **标点**：中文模式自动输出全角标点（`，。？！；：（）【】「」《》`）；**自动配对**（参考微信输入法）：按 `(` `[` `{` `<` `"` `'` 时先上屏左半，再补上屏右半，再补右半后用 X11 XTest 注入 Left 方向键把光标移到两个符号中间（`（）` `【】` `「」` `《》` `“”` `‘’`；注入前等待 Shift/Ctrl/Alt 等修饰键松开，避免变成 Shift+Left 选中字符；注入的 Left/Right 回到插件时不会清空配对状态）；**英文模式与半角标点模式同样自动配对**（ASCII `()` `[]` `{}` `<>` `""` `''` 并居中光标）；再按对应右半键会跳过已补的右字符不重复输出（支持嵌套，如 `（（））`、`“‘你好’”`；组合中按左括号会先上屏候选再配对）；`PunctuationStyle=Halfwidth` 可切为 ASCII 半角标点；组合中 `'` 仍是隔音符；数字后面紧跟的 `.` `,` `:` `;` `_` 始终保持半角（`3.14`、`12:30`）；Shift+Space 切换全角/半角字符模式（全角时直接输出的数字/符号转全角）。
+- **标点**：中文模式自动输出全角标点（`，。？！；：、（）【】「」《》`；`\` 键输出顿号 `、`）；**自动配对**（参考微信输入法）：按 `(` `[` `{` `<` `"` `'` 时先上屏左半，再补上屏右半，再补右半后用 X11 XTest 注入 Left 方向键把光标移到两个符号中间（`（）` `【】` `「」` `《》` `“”` `‘’`；注入前等待 Shift/Ctrl/Alt 等修饰键松开，避免变成 Shift+Left 选中字符；注入的 Left/Right 回到插件时不会清空配对状态）；**英文模式与半角标点模式同样自动配对**（ASCII `()` `[]` `{}` `<>` `""` `''` 并居中光标）；再按对应右半键会跳过已补的右字符不重复输出（支持嵌套，如 `（（））`、`“‘你好’”`；组合中按左括号会先上屏候选再配对）；`PunctuationStyle=Halfwidth` 可切为 ASCII 半角标点；组合中 `'` 仍是隔音符；数字后面紧跟的 `.` `,` `:` `;` `_` 始终保持半角（`3.14`、`12:30`）；Shift+Space 切换全角/半角字符模式（全角时直接输出的数字/符号转全角）。
 - 托盘右键「配置」：`scripts/install-dev.sh` 会安装 `fcitx5-config-qt` 包装脚本，直接打开 RsType 设置窗口（不再弹 fcitx5-configtool 找不到工具的错误框）。
 
 ## 设置窗口
@@ -146,7 +148,9 @@ cargo build --release -p rstype-ffi -p rstype-cli -p rstype-dict
 # 2) 生成词库快照（需要 rime-ice 词库目录，见 scripts/fetch-lexicon.sh；
 #    --corpus 为可选词二元语法语料，见 scripts/fetch-corpus.sh，不提供也能构建）
 ./scripts/fetch-corpus.sh   # 可选：下载维基语料样本到 .cache/corpus/corpus_all.txt
-./target/release/rstype-dict build --rime-dir .cache/rime-ice --out data/lexicon.bin --no-tencent \
+python3 scripts/annotate-tencent.py   # 可选：给 rime-ice tencent.dict.yaml 补拼音列
+./target/release/rstype-dict build --rime-dir .cache/rime-ice --out data/lexicon.bin \
+  --tencent-dict .cache/tencent.dict.yaml \
   --corpus .cache/corpus/corpus_all.txt
 mkdir -p ~/.local/share/rstype && cp data/lexicon.bin ~/.local/share/rstype/lexicon.bin
 
@@ -161,6 +165,9 @@ ninja -C .cache/build-addon install
 
 # 4) 构建安装插件 + 写 fcitx5 用户配置（profile / classicui.conf）
 ./scripts/install-dev.sh
+#    一键检查 / 加入输入法列表（已有安装可用 rstype-config setup）：
+rstype-config doctor
+rstype-config setup
 #    如需把当前桌面会话切到 RsType：./scripts/switch-desktop.sh enable
 
 # 5) 运行私有 fcitx5 并做端到端验证
@@ -184,8 +191,13 @@ ninja -C .cache/build-addon install
 ./target/release/rstype-cli --lexicon data/lexicon.bin bench 20
 ./scripts/eval-cases.sh data/lexicon.bin
 
-# 环境自检
+# 环境自检（检查 fcitx5 版本、插件、词库、主题、profile、会话类型）
 ./target/release/rstype-cli doctor
+# 或安装后的完整工具：
+~/.local/bin/rstype-config doctor
+~/.local/bin/rstype-config setup       # 加入 fcitx5 输入法列表为默认并重启
+~/.local/bin/rstype-config logs        # 导出诊断日志（不含输入内容）
+~/.local/bin/rstype-config reload      # 重载 rstype/classicui 配置
 
 # 全部单测
 cargo test --workspace
@@ -197,7 +209,7 @@ cargo test --workspace
 crates/
   rstype-core/   引擎核心（无 fcitx / GUI 依赖）：syllable, lexicon, options, user, engine, paths
   rstype-dict/   词库构建：rime-ice YAML → lexicon.bin
-  rstype-config/ rstype.conf INI 读写
+  rstype-config/ rstype.conf INI 读写 + doctor 自检 + rstype-config 工具（setup/reload/logs/open）
   rstype-ffi/    C ABI（staticlib + cdylib）
   rstype-cli/    type / demo / bench / doctor
 addon/           fcitx5 C++ 薄插件、rstype.h、注册配置、图标
@@ -205,7 +217,7 @@ themes/          候选窗主题：rstype（浅色）/ rstype-dark（暗色）
 tools/e2e/       sd-bus 端到端测试客户端
 tools/eval/      排序回归评测集（cases.tsv）
 settings/        PyQt5 设置窗口（rstype-settings）
-scripts/         e2e-dbus-test.sh、eval-cases.sh、install-dev.sh、switch-desktop.sh、fetch-lexicon.sh、fetch-corpus.sh
+scripts/         e2e-dbus-test.sh、eval-cases.sh、install-dev.sh、switch-desktop.sh、fetch-lexicon.sh、fetch-corpus.sh、annotate-tencent.py
 patches/         fcitx5 5.1.12 补丁（classicui 菜单指针抓取泄漏、候选窗位置冻结、fcitx4/dbus 前端 commitString 立即 flush）
 data/            词库快照输出目录（*.bin 不入库）
 docs/            产品规划、M0 验证报告
@@ -217,8 +229,8 @@ docs/            产品规划、M0 验证报告
 常用语：`~/.local/share/rstype/phrases.tsv`（`编码<TAB>词[<TAB>权重]`，支持 `\n` 换行、简拼匹配）。
 用户词库：`~/.local/share/rstype/user.tsv`（自动生成，30 天衰减）。
 
-当前生效的配置项：`PageSize`（3–9）、`CandidateLayout`（横排/竖排）、`ShiftToggle`（Both/Left/Right/Off）、`PunctuationStyle`（Fullwidth/Halfwidth）、`ToggleKey`（自定义切中英快捷键，空=仅 Shift）、`ThemeMode`（外观页）。
-其余规划中的键已能读写并被保留，随着功能实现逐步生效。
+当前生效的配置项：`PageSize`（3–9）、`CandidateLayout`（横排/竖排）、`ShiftToggle`（Both/Left/Right/Off）、`PunctuationStyle`（Fullwidth/Halfwidth）、`ToggleKey`（自定义切中英快捷键，空=仅 Shift）、`ThemeMode`（外观页）、`OfflineMode`（单机模式，默认 `True`；当前版本本身无任何联网代码，关于页可切换）。
+其余规划中的键已能读写并被保留，随着功能实现逐步生效。用户词库/配置文件均采用「写临时文件 → fsync → 原子 rename」保存，避免异常退出/断电损坏。
 
 ## 许可
 

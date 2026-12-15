@@ -125,8 +125,19 @@ impl UserModel {
             }
         }
         let tmp = path.with_extension("tmp");
-        fs::write(&tmp, lines)?;
+        // 崩溃/断电不丢数据：先 write + fsync 临时文件，再原子 rename 覆盖正式文件
+        {
+            use std::io::Write;
+            let mut f = fs::File::create(&tmp)?;
+            f.write_all(lines.as_bytes())?;
+            f.sync_all()?;
+        }
         fs::rename(&tmp, path)?;
+        if let Some(parent) = path.parent() {
+            if let Ok(dir) = fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
         self.dirty = false;
         Ok(())
     }

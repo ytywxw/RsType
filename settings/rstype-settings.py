@@ -76,6 +76,7 @@ DEFAULT_RSTYPE = {
     "PunctuationStyle": "Fullwidth",
     "ToggleKey": "",
     "ThemeMode": "System",
+    "OfflineMode": "True",
 }
 
 
@@ -827,6 +828,15 @@ class SettingsWindow(QtWidgets.QWidget):
         btns.addStretch(1)
         lay.addLayout(btns)
 
+        cl = self._new_card(lay, "单机与隐私")
+        self.chk_offline = QtWidgets.QCheckBox("单机模式（关闭所有联网能力）")
+        self.chk_offline.setCursor(QtCore.Qt.PointingHandCursor)
+        self.chk_offline.stateChanged.connect(self._on_offline_mode_changed)
+        self._add_row(cl, "不联网",
+                      "RsType 当前版本本身不发起任何网络请求：不上传输入内容、不检查更新、无账号与同步；"
+                      "此开关关闭后仍保持纯本地运行，供后续版本（翻译/更新检查等）统一拦截网络能力。",
+                      self.chk_offline)
+
         cl = self._new_card(lay, "开源与致谢")
         lic = QtWidgets.QLabel("RsType 代码以 MIT OR Apache-2.0 双许可发布。\n"
                                "词库基于 rime-ice（雾凇拼音）整理；词二元语法统计来自公开中文语料（维基百科样本 CC-BY-SA、"
@@ -895,6 +905,10 @@ class SettingsWindow(QtWidgets.QWidget):
 
         classic_theme = read_ini_value(classicui_conf_path(), "Theme", "rstype")
         mode = self.cfg.get("ThemeMode", "System")
+        if hasattr(self, "chk_offline"):
+            self.chk_offline.blockSignals(True)
+            self.chk_offline.setChecked(self.cfg.get("OfflineMode", "True") != "False")
+            self.chk_offline.blockSignals(False)
         dark = (mode == "Dark") or (classic_theme == "rstype-dark")
         self.seg_theme.set_current(1 if dark else 0)
         self.preview.dark = dark
@@ -990,6 +1004,13 @@ class SettingsWindow(QtWidgets.QWidget):
         reload_addon("rstype")
         self._toast("已保存自定义快捷键" if val else "已清空自定义快捷键")
 
+    def _on_offline_mode_changed(self, state):
+        val = "True" if state == QtCore.Qt.Checked else "False"
+        self.cfg["OfflineMode"] = val
+        write_ini_keys(rstype_conf_path(), {"OfflineMode": val})
+        reload_addon("rstype")
+        self._toast("已保存单机模式设置")
+
     def _on_theme_changed(self, idx):
         dark = idx == 1
         self.preview.dark = dark
@@ -1080,7 +1101,7 @@ class SettingsWindow(QtWidgets.QWidget):
                 break
         if lp:
             size_mb = lp.stat().st_size / (1024 * 1024)
-            set_row("lexicon", str(lp), f"{size_mb:.1f} MB · 89 万中文词条 + 2.3 万英文词条 + 400 万词对")
+            set_row("lexicon", str(lp), f"{size_mb:.1f} MB · 本地词库快照（雾凇拼音 + 腾讯词向量长尾词 + 语料词对）")
         else:
             set_row("lexicon", "未找到 lexicon.bin", "请先安装词库")
         pp = phrases_path()

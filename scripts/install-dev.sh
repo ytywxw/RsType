@@ -16,7 +16,7 @@ export PKG_CONFIG_PATH="$PREFIX/$LIBDIR/pkgconfig:${PKG_CONFIG_PATH:-}"
 
 echo "==> 1/3 构建 Rust 组件"
 cd "$ROOT"
-cargo build --release -p rstype-ffi -p rstype-cli -p rstype-dict
+cargo build --release -p rstype-ffi -p rstype-cli -p rstype-dict -p rstype-config
 
 if [ ! -f "$ROOT/data/lexicon.bin" ]; then
     if [ ! -f "$ROOT/.cache/rime-ice/cn_dicts/base.dict.yaml" ]; then
@@ -29,8 +29,16 @@ if [ ! -f "$ROOT/data/lexicon.bin" ]; then
     if [ -s "$ROOT/.cache/corpus/corpus_all.txt" ]; then
         CORPUS_ARGS=(--corpus "$ROOT/.cache/corpus/corpus_all.txt")
     fi
+    if [ -f "$ROOT/.cache/rime-ice/cn_dicts/tencent.dict.yaml" ]; then
+        if [ ! -s "$ROOT/.cache/tencent.dict.yaml" ]; then
+            python3 "$ROOT/scripts/annotate-tencent.py" || true
+        fi
+        if [ -s "$ROOT/.cache/tencent.dict.yaml" ]; then
+            CORPUS_ARGS+=(--tencent-dict "$ROOT/.cache/tencent.dict.yaml")
+        fi
+    fi
     echo "==> 构建词库快照"
-    "$ROOT/target/release/rstype-dict" build --rime-dir "$ROOT/.cache/rime-ice" --out "$ROOT/data/lexicon.bin" --no-tencent "${CORPUS_ARGS[@]}"
+    "$ROOT/target/release/rstype-dict" build --rime-dir "$ROOT/.cache/rime-ice" --out "$ROOT/data/lexicon.bin" "${CORPUS_ARGS[@]}"
 fi
 mkdir -p "$PREFIX/share/rstype"
 cp -f "$ROOT/data/lexicon.bin" "$PREFIX/share/rstype/lexicon.bin"
@@ -47,6 +55,9 @@ cmake -S "$ROOT/addon" -B "$ROOT/.cache/build-addon" -G Ninja \
     -DRSTYPE_FCITX5_ADDON_DIR="$PREFIX/$LIBDIR/fcitx5" \
     -DRSTYPE_CORE_LIB="$ROOT/target/release/librstype_ffi.a" >/dev/null
 ninja -C "$ROOT/.cache/build-addon" install >/dev/null
+
+# 命令行工具（自检 / 一键配置 / 重载 / 诊断日志 / 打开设置）
+install -Dm755 "$ROOT/target/release/rstype-config" "$PREFIX/bin/rstype-config"
 
 # 设置窗口（PyQt5，系统自带；通过 fcitx 的 Qt 输入法模块可正常输入中文）
 install -Dm755 "$ROOT/settings/rstype-settings.py" "$PREFIX/bin/rstype-settings"

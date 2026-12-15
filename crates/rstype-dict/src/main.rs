@@ -86,7 +86,7 @@ fn main() -> ExitCode {
             }
         },
         _ => {
-            eprintln!("用法:\n  rstype-dict build --rime-dir <rime-ice 目录> --out <lexicon.bin> [--corpus <语料.txt>] [--no-en] [--no-tencent]\n  rstype-dict check <lexicon.bin>");
+            eprintln!("用法:\n  rstype-dict build --rime-dir <rime-ice 目录> --out <lexicon.bin> [--corpus <语料.txt>] [--tencent-dict <已注音 tencent.dict.yaml>] [--no-en] [--no-tencent]\n  rstype-dict check <lexicon.bin>");
             ExitCode::FAILURE
         }
     }
@@ -97,6 +97,7 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     let mut out: Option<PathBuf> = None;
     let mut with_en = true;
     let mut with_tencent = true;
+    let mut tencent_dict: Option<PathBuf> = None;
     let mut corpus: Option<PathBuf> = None;
     let mut min_bigram: u32 = 2;
     let mut prior: f64 = DEFAULT_PRIOR_WEIGHT;
@@ -135,12 +136,16 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
                 with_tencent = false;
                 i += 1;
             }
+            "--tencent-dict" => {
+                tencent_dict = args.get(i + 1).map(PathBuf::from);
+                i += 2;
+            }
             other => return Err(format!("未知参数: {other}")),
         }
     }
     let rime_dir = rime_dir.ok_or("缺少 --rime-dir")?;
     let out = out.ok_or("缺少 --out")?;
-    build(&rime_dir, &out, with_en, with_tencent, corpus.as_deref(), min_bigram, prior)
+    build(&rime_dir, &out, with_en, with_tencent, tencent_dict.as_deref(), corpus.as_deref(), min_bigram, prior)
 }
 
 fn build(
@@ -148,6 +153,7 @@ fn build(
     out: &Path,
     with_en: bool,
     with_tencent: bool,
+    tencent_dict: Option<&Path>,
     corpus: Option<&Path>,
     min_bigram: u32,
     prior: f64,
@@ -157,7 +163,7 @@ fn build(
     let mut stats = Stats::default();
 
     for rel in DEFAULT_CN_DICTS {
-        if *rel == "cn_dicts/tencent.dict.yaml" && !with_tencent {
+        if *rel == "cn_dicts/tencent.dict.yaml" && (!with_tencent || tencent_dict.is_some()) {
             continue;
         }
         let path = rime_dir.join(rel);
@@ -166,6 +172,12 @@ fn build(
             continue;
         }
         load_cn_dict(&path, &mut builder, &mut stats)?;
+    }
+    if let Some(tp) = tencent_dict {
+        if !tp.exists() {
+            return Err(format!("tencent 词库不存在: {}（先运行 scripts/annotate-tencent.py 生成注音版）", tp.display()));
+        }
+        load_cn_dict(tp, &mut builder, &mut stats)?;
     }
     // 每个文本按读音合并后的原始词典权重之和（先验与第一遍分词用）
     let dict_totals = builder.text_weight_totals();
@@ -301,6 +313,9 @@ fn load_cn_dict(path: &Path, builder: &mut Builder, stats: &mut Stats) -> Result
         inserted,
         if bad > 0 { format!("（跳过非法编码 {bad} 条）") } else { String::new() }
     );
+    if inserted == 0 && bad > 0 && path.to_string_lossy().contains("tencent") {
+        eprintln!("    提示: tencent.dict.yaml 只有「词+权重」两列，请先用 scripts/annotate-tencent.py 注音后再用 --tencent-dict 指定");
+    }
     Ok(())
 }
 

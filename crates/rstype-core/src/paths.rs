@@ -67,5 +67,8 @@ pub fn phrases_path() -> PathBuf {
 
 /// 用户词频文件路径。
 pub fn user_model_path() -> PathBuf {
-    data_dir().join("user.tsv")
+    match env_dir("RSTYPE_USER_MODEL") {
+        Some(p) => p,
+        None => data_dir().join("user.tsv"),
+    }
 }

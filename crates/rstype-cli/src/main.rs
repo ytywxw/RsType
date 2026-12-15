@@ -7,7 +7,7 @@
 //! rstype-cli doctor
 //! ```
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
@@ -231,22 +231,5 @@ fn cmd_bench(lexicon_arg: &Option<PathBuf>, config_arg: &Option<PathBuf>, iters:
 }
 
 fn cmd_doctor(_lexicon_arg: &Option<PathBuf>, _config_arg: &Option<PathBuf>) -> Result<(), String> {
-    println!("RsType 引擎版本: {}", rstype_core::VERSION);
-    println!("C ABI 版本: {}", rstype_core::ABI_VERSION);
-    println!("配置文件: {} (存在: {})", paths::fcitx5_config_dir().join("conf/rstype.conf").display(), paths::fcitx5_config_dir().join("conf/rstype.conf").exists());
-    println!("数据目录: {} (存在: {})", paths::data_dir().display(), paths::data_dir().exists());
-    println!("常用语文件: {} (存在: {})", paths::phrases_path().display(), paths::phrases_path().exists());
-    println!("用户词库: {} (存在: {})", paths::user_model_path().display(), paths::user_model_path().exists());
-    let cands = paths::lexicon_candidates();
-    let found = cands.iter().find(|p| p.exists());
-    match found {
-        Some(p) => {
-            let lex = Lexicon::load(p).map_err(|e| format!("词库加载失败: {e}"))?;
-            println!("词库: {}", p.display());
-            println!("  节点 {}，词条 {}，英文 {}，约 {:.1} MB 内存", lex.node_count(), lex.entry_count(), lex.en_count(), lex.mem_size() as f64 / 1_048_576.0);
-        }
-        None => println!("词库: 未找到（查找路径: {:?}）", cands),
-    }
-    println!("fcitx5: {}", if Path::new("/usr/bin/fcitx5").exists() { "已安装" } else { "未安装" });
-    Ok(())
+    rstype_config::doctor::run()
 }

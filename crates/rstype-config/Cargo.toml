@@ -7,3 +7,7 @@ license.workspace = true
 
 [dependencies]
 rstype-core = { path = "../rstype-core" }
+
+[[bin]]
+name = "rstype-config"
+path = "src/bin/rstype-config.rs"

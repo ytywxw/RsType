@@ -64,6 +64,7 @@ const PunctMapping kPunctMap[] = {
     {FcitxKey_less, "《"},         {FcitxKey_greater, "》"},
     {FcitxKey_asciitilde, "～"},   {FcitxKey_grave, "·"},
     {FcitxKey_underscore, "——"},  {FcitxKey_dollar, "￥"},
+    {FcitxKey_backslash, "、"},
 };
 
 const char *mapPunct(KeySym sym) {
@@ -96,6 +97,7 @@ const char *mapPunctHalf(KeySym sym) {
     case FcitxKey_grave: return "`";
     case FcitxKey_underscore: return "_";
     case FcitxKey_dollar: return "$";
+    case FcitxKey_backslash: return "\\";
     default: return nullptr;
     }
 }
