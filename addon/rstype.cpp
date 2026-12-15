@@ -265,9 +265,9 @@ public:
     bool english = false;
     bool shiftPressed = false;
     bool shiftUsed = false;
-    // 中文引号左右交替状态
-    bool doubleQuoteOpen = false;
-    bool singleQuoteOpen = false;
+    // 自动补全的右半字符栈（括号/引号的右半）；再次按对应右半键时跳过已有右字符，
+    // 光标移动/焦点切换后清空。
+    std::vector<std::string> pendingClose;
     // 上一个直接输出的字符是否为数字（数字内 . , : 等保持半角）
     bool lastWasDigit = false;
 };
@@ -302,6 +302,16 @@ public:
             [this](Event &event) {
                 auto &icEvent = static_cast<InputContextEvent &>(event);
                 states_.erase(icEvent.inputContext());
+            });
+        // 失焦后光标位置不可知，清空自动配对状态
+        instance_->watchEvent(
+            EventType::InputContextFocusOut, EventWatcherPhase::Default,
+            [this](Event &event) {
+                auto &icEvent = static_cast<InputContextEvent &>(event);
+                auto it = states_.find(icEvent.inputContext());
+                if (it != states_.end() && it->second) {
+                    it->second->pendingClose.clear();
+                }
             });
     }
 
@@ -458,7 +468,7 @@ public:
             } else if (sym == FcitxKey_apostrophe) {
                 action = rstype_process_char(st->engine, '\'');
             } else if (sym == FcitxKey_quotedbl) {
-                // 组合中按英文双引号键：先上屏当前候选，再输入中文引号（左右交替）
+                // 组合中按英文双引号键：先上屏当前候选，再输入中文引号（自动配对、光标居中）
                 applyAction(ic, st, rstype_space(st->engine));
                 commitQuote(ic, st, true);
                 st->lastWasDigit = false;
@@ -508,6 +518,14 @@ public:
                 keyEvent.accept();
                 return;
             }
+            // 光标移动/换行/删除等按键：自动补全的右半可能不再紧邻光标，清空配对状态
+            if (sym == FcitxKey_Left || sym == FcitxKey_Right || sym == FcitxKey_Home ||
+                sym == FcitxKey_End || sym == FcitxKey_Up || sym == FcitxKey_Down ||
+                sym == FcitxKey_Page_Up || sym == FcitxKey_Page_Down ||
+                sym == FcitxKey_Return || sym == FcitxKey_KP_Enter || sym == FcitxKey_Tab ||
+                sym == FcitxKey_Delete) {
+                st->pendingClose.clear();
+            }
             // 数字上下文跟踪：数字键放行给应用并标记，紧随其后的 . , : 等保持半角
             if (sym >= FcitxKey_0 && sym <= FcitxKey_9) {
                 st->lastWasDigit = true;
@@ -528,6 +546,10 @@ public:
 
     void deactivate(const InputMethodEntry &entry, InputContextEvent &event) override {
         FCITX_UNUSED(entry);
+        auto it = states_.find(event.inputContext());
+        if (it != states_.end() && it->second) {
+            it->second->pendingClose.clear();
+        }
         reset(entry, event);
     }
 
@@ -537,8 +559,9 @@ public:
         auto it = states_.find(ic);
         if (it != states_.end()) {
             auto *st = it->second.get();
-            st->doubleQuoteOpen = false;
-            st->singleQuoteOpen = false;
+            // 注意：客户端每次提交文本/移动光标后都会发 Reset(Client)，这里不能清空
+            // pendingClose（否则自动补全的右括号永远无法跳过），改由 deactivate/focusOut
+            // 与光标移动键负责清理。
             st->lastWasDigit = false;
             if (st->engine && rstype_is_composing(st->engine)) {
                 rstype_reset(st->engine);
@@ -599,23 +622,83 @@ private:
         return ptr;
     }
 
+    // 成对补全：一次提交左+右半，再发 Left 光标键把光标移到中间（大多数前端不实现
+    // CommitStringWithCursor，用 forwardKey 兼容 GTK/Qt/Electron/终端等）。
+    void commitPaired(InputContext *ic, RsTypeState *st, const std::string &open, const std::string &close) {
+        ic->commitString(open + close);
+        ic->forwardKey(Key(FcitxKey_Left));
+        st->pendingClose.push_back(close);
+    }
+
+    // 若光标右侧紧邻的正是自动补全的右半字符，则跳过它（Right），不再重复输出。
+    bool trySkipClose(InputContext *ic, RsTypeState *st, const std::string &close) {
+        if (!st->pendingClose.empty() && st->pendingClose.back() == close) {
+            st->pendingClose.pop_back();
+            ic->forwardKey(Key(FcitxKey_Right));
+            return true;
+        }
+        return false;
+    }
+
     void commitQuote(InputContext *ic, RsTypeState *st, bool doubleQ) {
         const bool half = rstype_punctuation_style(st->engine) != 0;
         if (half) {
+            // 半角标点：直接输入 ASCII 引号，不做配对
             ic->commitString(doubleQ ? "\"" : "'");
             return;
         }
-        if (doubleQ) {
-            ic->commitString(st->doubleQuoteOpen ? "”" : "“");
-            st->doubleQuoteOpen = !st->doubleQuoteOpen;
-        } else {
-            ic->commitString(st->singleQuoteOpen ? "’" : "‘");
-            st->singleQuoteOpen = !st->singleQuoteOpen;
+        const std::string open = doubleQ ? "“" : "‘";
+        const std::string close = doubleQ ? "”" : "’";
+        // 处于自动补齐的引号内时，再按同一引号键 = 关闭引号（跳过已补的右引号）
+        if (trySkipClose(ic, st, close)) {
+            return;
+        }
+        commitPaired(ic, st, open, close);
+    }
+
+    // 自动配对的中文括号；返回 true 表示已处理（左半补齐 / 右半跳过或输出）。
+    bool handlePairedBracket(InputContext *ic, RsTypeState *st, KeySym sym) {
+        switch (sym) {
+        case FcitxKey_parenleft:
+            commitPaired(ic, st, "（", "）");
+            return true;
+        case FcitxKey_bracketleft:
+            commitPaired(ic, st, "【", "】");
+            return true;
+        case FcitxKey_braceleft:
+            commitPaired(ic, st, "「", "」");
+            return true;
+        case FcitxKey_less:
+            commitPaired(ic, st, "《", "》");
+            return true;
+        case FcitxKey_parenright:
+            if (!trySkipClose(ic, st, "）")) {
+                ic->commitString("）");
+            }
+            return true;
+        case FcitxKey_bracketright:
+            if (!trySkipClose(ic, st, "】")) {
+                ic->commitString("】");
+            }
+            return true;
+        case FcitxKey_braceright:
+            if (!trySkipClose(ic, st, "」")) {
+                ic->commitString("」");
+            }
+            return true;
+        case FcitxKey_greater:
+            if (!trySkipClose(ic, st, "》")) {
+                ic->commitString("》");
+            }
+            return true;
+        default:
+            return false;
         }
     }
 
     void commitPunct(InputContext *ic, RsTypeState *st, KeySym sym, bool numericContext) {
         const bool half = rstype_punctuation_style(st->engine) != 0;
+        // 数字内的 . , : ; _ 始终半角（如 3.14 / 12:30 / 1,000）
         if (numericContext && isNumericPunct(sym)) {
             if (const char *p = mapPunctHalf(sym)) {
                 ic->commitString(p);
@@ -623,17 +706,23 @@ private:
                 return;
             }
         }
-        const char *p = mapPunct(sym);
-        if (!p) {
-            return;
-        }
         if (half) {
             if (const char *h = mapPunctHalf(sym)) {
                 ic->commitString(h);
             }
-        } else {
-            ic->commitString(p);
+            st->lastWasDigit = false;
+            return;
         }
+        // 全角标点：括号自动配对（左半补右半、光标居中；右半跳过已补字符）
+        if (handlePairedBracket(ic, st, sym)) {
+            st->lastWasDigit = false;
+            return;
+        }
+        const char *p = mapPunct(sym);
+        if (!p) {
+            return;
+        }
+        ic->commitString(p);
         st->lastWasDigit = false;
     }
 
