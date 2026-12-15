@@ -28,6 +28,8 @@ pub struct RsEngine {
     shift_toggle: u32,
     /// 中文标点样式：0 全角（Fullwidth），1 半角（Halfwidth）。
     punctuation_style: u32,
+    /// 是否显示状态栏（中/英）动作。
+    show_status_bar: bool,
     /// 自定义切中英快捷键（rstype.conf 的 ToggleKey，如 "Ctrl+Shift+Space"；空=只用 Shift）。
     toggle_key: CString,
     user_path: PathBuf,
@@ -184,6 +186,7 @@ impl RsEngine {
         self.shift_toggle = shift_toggle_mode(&cfg);
         self.punctuation_style = punctuation_style_mode(&cfg);
         self.toggle_key = cstring(&cfg.toggle_key);
+        self.show_status_bar = cfg.show_status_bar;
         self.engine.set_options(cfg.to_options());
         let phrases = Phrases::load(&paths::phrases_path());
         self.engine.set_phrases(phrases);
@@ -238,11 +241,13 @@ pub unsafe extern "C" fn rstype_engine_new(
         let shift_toggle = shift_toggle_mode(&cfg);
         let punctuation_style = punctuation_style_mode(&cfg);
         let toggle_key = cstring(&cfg.toggle_key);
+        let show_status_bar = cfg.show_status_bar;
         let mut rs = RsEngine {
             engine,
             config_path: cfg_path,
             shift_toggle,
             punctuation_style,
+            show_status_bar,
             toggle_key,
             user_path,
             data_dir,
@@ -646,6 +651,75 @@ pub unsafe extern "C" fn rstype_page_count(e: *mut RsEngine) -> u32 {
         return 0;
     }
     unsafe { &*e }.engine.page_count() as u32
+}
+
+/// 是否处于 v 计算器模式。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_is_calc_mode(e: *mut RsEngine) -> u32 {
+    if e.is_null() {
+        return 0;
+    }
+    unsafe { &*e }.engine.is_calc_mode() as u32
+}
+
+/// 是否显示状态栏（ShowStatusBar 配置）。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_show_status_bar(e: *mut RsEngine) -> u32 {
+    if e.is_null() {
+        return 0;
+    }
+    unsafe { &*e }.show_status_bar as u32
+}
+
+/// 以词定字：取当前候选的首字/尾字并上屏。
+/// # Safety
+/// 同 `rstype_engine_free`。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_word_char(e: *mut RsEngine, last: u32) -> u32 {
+    let rs = engine_mut!(e);
+    ffi_guard!(ACTION_NOT_HANDLED, {
+        let a = rs.engine.word_char(last != 0);
+        rs.apply_action(a)
+    })
+}
+
+/// 忘词：删除当前候选的学习记录并立即落盘。
+/// # Safety
+/// 同 `rstype_engine_free`。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_forget_current(e: *mut RsEngine) -> u32 {
+    let rs = engine_mut!(e);
+    ffi_guard!(ACTION_NOT_HANDLED, {
+        let a = rs.engine.forget_current();
+        if a != Action::NotHandled {
+            let _ = rs.engine.user_mut().save(&rs.user_path);
+        }
+        rs.apply_action(a)
+    })
+}
+
+/// 进入联想行（Tab）。
+/// # Safety
+/// 同 `rstype_engine_free`。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_start_associations(e: *mut RsEngine) -> u32 {
+    let rs = engine_mut!(e);
+    ffi_guard!(ACTION_NOT_HANDLED, {
+        let a = rs.engine.start_associations();
+        rs.apply_action(a)
+    })
+}
+
+/// 打开 v 工具栏面板（0 符号 / 1 表情 / 2 常用语）。
+/// # Safety
+/// 同 `rstype_engine_free`。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_open_v_panel(e: *mut RsEngine, which: u32) -> u32 {
+    let rs = engine_mut!(e);
+    ffi_guard!(ACTION_NOT_HANDLED, {
+        let a = rs.engine.open_v_panel(which);
+        rs.apply_action(a)
+    })
 }
 
 /// 保存用户词库。

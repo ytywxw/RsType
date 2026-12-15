@@ -51,6 +51,12 @@ uint32_t rstype_page_size(RsEngine *e);
 uint32_t rstype_page_count(RsEngine *e);
 uint32_t rstype_goto_page(RsEngine *e, uint32_t page);
 uint32_t rstype_save_user(RsEngine *e);
+uint32_t rstype_is_calc_mode(RsEngine *e);
+uint32_t rstype_show_status_bar(RsEngine *e);
+uint32_t rstype_word_char(RsEngine *e, uint32_t last);
+uint32_t rstype_forget_current(RsEngine *e);
+uint32_t rstype_start_associations(RsEngine *e);
+uint32_t rstype_open_v_panel(RsEngine *e, uint32_t which);
 
 #ifdef __cplusplus
 }

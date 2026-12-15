@@ -71,6 +71,17 @@ pub struct Options {
     /// 模糊音总开关与分组。
     pub fuzzy_enabled: bool,
     pub fuzzy: FuzzyOptions,
+    /// 错键还原。
+    pub typo_correction: bool,
+    /// 日期/时间/星期快捷词（riqi / shijian / xingqi）。
+    pub date_time: bool,
+    /// `v` 计算器模式与工具栏。
+    pub calculator: bool,
+    pub toolbar: bool,
+    /// 联想（Tab 进入）。
+    pub associate: bool,
+    /// 候选中的 emoji 推荐。
+    pub emoji_suggest: bool,
 }
 
 impl Default for Options {
@@ -85,6 +96,12 @@ impl Default for Options {
             user_boost: 7.0,
             fuzzy_enabled: false,
             fuzzy: FuzzyOptions::default(),
+            typo_correction: true,
+            date_time: true,
+            calculator: true,
+            toolbar: true,
+            associate: false,
+            emoji_suggest: true,
         }
     }
 }

@@ -14,6 +14,9 @@
 //!
 //! 实际使用见 `crates/rstype-cli` 与 `crates/rstype-ffi`。
 
+pub mod calc;
+pub mod datetime;
+pub mod emoji;
 pub mod engine;
 pub mod lexicon;
 pub mod options;

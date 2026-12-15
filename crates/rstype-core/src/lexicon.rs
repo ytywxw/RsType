@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use crate::syllable;
 
@@ -62,6 +63,8 @@ pub struct Lexicon {
     /// 词二元语法加成（按 (prev,next) 的 64 位哈希升序）：值 >= 0，
     /// 表示相对 unigram 的对数概率增量；未出现的词对按回退处理（加成为 0）。
     bigrams: Vec<(u64, f32)>,
+    /// 常用词缓存（按权重排序，供联想按 bigram 扫描）。
+    top_words: OnceLock<Vec<String>>,
 }
 
 /// 句首（BOS）的占位词：词对 (BOS, w) 表示 w 出现在句首的概率，
@@ -191,7 +194,7 @@ impl Lexicon {
             let bonus = f32::from_le_bytes(r.take(4)?.try_into().unwrap());
             bigrams.push((key, bonus));
         }
-        Ok(Self { nodes, children, entries, blob, en, bigrams })
+        Ok(Self { nodes, children, entries, blob, en, bigrams, top_words: OnceLock::new() })
     }
 
     /// 序列化为快照字节。
@@ -353,6 +356,62 @@ impl Lexicon {
     }
 
     /// 词对 (prev, next) 的二元语法加成；`next == ""` 表示句末。未收录返回 0。
+    /// 常用词列表（权重最高的 900 个 2–4 字词），供联想候选按 bigram 扫描。
+    fn top_words(&self) -> &[String] {
+        self.top_words.get_or_init(|| {
+            use std::cmp::Reverse;
+            use std::collections::{BinaryHeap, HashSet};
+            let mut heap: BinaryHeap<Reverse<(u32, String)>> = BinaryHeap::new();
+            for e in &self.entries {
+                let text = self.entry_text(*e);
+                let n = text.chars().count();
+                if !(1..=4).contains(&n) {
+                    continue;
+                }
+                if !text.chars().all(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)) {
+                    continue;
+                }
+                if heap.len() < 900 {
+                    heap.push(Reverse((e.weight, text.to_string())));
+                } else if let Some(Reverse((w, _))) = heap.peek() {
+                    if e.weight > *w {
+                        heap.pop();
+                        heap.push(Reverse((e.weight, text.to_string())));
+                    }
+                }
+            }
+            let mut items: Vec<(u32, String)> = heap.into_iter().map(|Reverse(x)| x).collect();
+            items.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            let mut seen = HashSet::new();
+            let mut out = Vec::with_capacity(items.len());
+            for (_, w) in items {
+                if seen.insert(w.clone()) {
+                    out.push(w);
+                }
+            }
+            out
+        })
+    }
+
+    /// 给定上文词，按 bigram 加成返回最可能的后续词（联想候选）。
+    pub fn associations_for(&self, prev: &str) -> Vec<String> {
+        if prev.is_empty() || self.top_words().is_empty() {
+            return Vec::new();
+        }
+        let mut scored: Vec<(f64, &str)> = Vec::new();
+        for w in self.top_words() {
+            if w.as_str() == prev {
+                continue;
+            }
+            let b = self.bigram_bonus(prev, w);
+            if b >= 0.35 {
+                scored.push((b, w.as_str()));
+            }
+        }
+        scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        scored.into_iter().take(8).map(|(_, w)| w.to_string()).collect()
+    }
+
     pub fn bigram_bonus(&self, prev: &str, next: &str) -> f64 {
         self.bigram_bonus_by_key(bigram_hash(prev, next))
     }
@@ -568,7 +627,7 @@ impl Builder {
                 entry_len: bn.entries.len() as u16,
             });
         }
-        Lexicon { nodes, children, entries, blob, en, bigrams }
+        Lexicon { nodes, children, entries, blob, en, bigrams, top_words: OnceLock::new() }
     }
 }
 

@@ -77,6 +77,30 @@ DEFAULT_RSTYPE = {
     "ToggleKey": "",
     "ThemeMode": "System",
     "OfflineMode": "True",
+    "TypoCorrection": "True",
+    "DateTime": "True",
+    "Calculator": "True",
+    "Toolbar": "True",
+    "Associate": "False",
+    "EmojiSuggest": "True",
+    "ShowStatusBar": "True",
+    "Fuzzy": "False",
+    "FuzzyZh": "True",
+    "FuzzyCh": "True",
+    "FuzzySh": "True",
+    "FuzzyNL": "False",
+    "FuzzyFH": "False",
+    "FuzzyRL": "False",
+    "FuzzyAn": "True",
+    "FuzzyEn": "True",
+    "FuzzyIn": "True",
+    "FuzzyIan": "True",
+    "FuzzyUan": "True",
+    "FuzzyUn": "False",
+    "FuzzyAnAi": "False",
+    "FuzzyHuangWang": "False",
+    "FuzzyUnIong": "False",
+    "FuzzyEngOng": "False",
 }
 
 
@@ -444,6 +468,9 @@ QSizeGrip { background: transparent; width: 16px; height: 16px; }
 #kvKey { color: #86909C; font-size: 12px; }
 #kvVal { color: #1F2329; font-size: 12px; }
 #kvSub { color: #A0A6AE; font-size: 11px; }
+QCheckBox { spacing: 7px; font-size: 13px; color: #1F2329; }
+QCheckBox::indicator { width: 16px; height: 16px; }
+QCheckBox:disabled { color: #A0A6AE; }
 QMessageBox { background: #FFFFFF; }
 """
 
@@ -732,10 +759,56 @@ class SettingsWindow(QtWidgets.QWidget):
         self._add_row(cl, "自定义切中英快捷键", "", self.edit_toggle_key)
         self._add_separator(cl)
         hint = QtWidgets.QLabel("· 切换中英文：单按 Shift、Ctrl+Space 或自定义快捷键\n"
-                                "· 选词 1–9 · 翻页 - = / ↑ ↓ / [ ] / Tab · Esc 取消 · 引号括号自动配对")
+                                "· 选词 1–9 · 翻页 - = / ↑ ↓ / Tab · Esc 取消 · [ ] 取首尾字 · Ctrl+Delete 忘词\n"
+                                "· v 工具栏 · Super+. 表情 · 联想开启后按 Tab 显示关联词")
         hint.setObjectName("hint")
         hint.setWordWrap(True)
         cl.addWidget(hint)
+
+        cl = self._new_card(lay, "功能")
+        features = [
+            ("TypoCorrection", "错键还原"),
+            ("EmojiSuggest", "表情推荐"),
+            ("DateTime", "日期时间"),
+            ("Toolbar", "v 工具栏"),
+            ("Calculator", "计算器"),
+            ("Associate", "联想（Tab）"),
+            ("ShowStatusBar", "状态栏"),
+        ]
+        grid = QtWidgets.QGridLayout()
+        grid.setHorizontalSpacing(28)
+        grid.setVerticalSpacing(10)
+        self.feature_checks = {}
+        for i, (key, label) in enumerate(features):
+            cb = QtWidgets.QCheckBox(label)
+            cb.setCursor(QtCore.Qt.PointingHandCursor)
+            cb.stateChanged.connect(lambda state, k=key: self._on_toggle_flag(k, state))
+            self.feature_checks[key] = cb
+            grid.addWidget(cb, i // 2, i % 2)
+        cl.addLayout(grid)
+
+        cl = self._new_card(lay, "模糊音")
+        self.chk_fuzzy = QtWidgets.QCheckBox("启用模糊音")
+        self.chk_fuzzy.setCursor(QtCore.Qt.PointingHandCursor)
+        self.chk_fuzzy.stateChanged.connect(self._on_fuzzy_enabled)
+        cl.addWidget(self.chk_fuzzy)
+        fuzzy_groups = [
+            ("FuzzyZh", "zh / z"), ("FuzzyCh", "ch / c"), ("FuzzySh", "sh / s"), ("FuzzyNL", "n / l"),
+            ("FuzzyFH", "f / h"), ("FuzzyRL", "r / l"), ("FuzzyAn", "an / ang"), ("FuzzyEn", "en / eng"),
+            ("FuzzyIn", "in / ing"), ("FuzzyIan", "ian / iang"), ("FuzzyUan", "uan / uang"), ("FuzzyUn", "un / ong"),
+            ("FuzzyAnAi", "an / ai"), ("FuzzyHuangWang", "huang / wang"), ("FuzzyUnIong", "un / iong"), ("FuzzyEngOng", "eng / ong"),
+        ]
+        fgrid = QtWidgets.QGridLayout()
+        fgrid.setHorizontalSpacing(18)
+        fgrid.setVerticalSpacing(8)
+        self.fuzzy_checks = {}
+        for i, (key, label) in enumerate(fuzzy_groups):
+            cb = QtWidgets.QCheckBox(label)
+            cb.setCursor(QtCore.Qt.PointingHandCursor)
+            cb.stateChanged.connect(lambda state, k=key: self._on_toggle_flag(k, state))
+            self.fuzzy_checks[key] = cb
+            fgrid.addWidget(cb, i // 4, i % 4)
+        cl.addLayout(fgrid)
 
         cl = self._new_card(lay, "用户词频学习")
         self.lbl_learn = QtWidgets.QLabel("已学习 0 个词")
@@ -970,6 +1043,18 @@ class SettingsWindow(QtWidgets.QWidget):
             self.chk_offline.blockSignals(True)
             self.chk_offline.setChecked(self.cfg.get("OfflineMode", "True") != "False")
             self.chk_offline.blockSignals(False)
+        for group_name in ("feature_checks", "fuzzy_checks"):
+            checks = getattr(self, group_name, {})
+            for key, cb in checks.items():
+                cb.blockSignals(True)
+                cb.setChecked(self.cfg.get(key, DEFAULT_RSTYPE.get(key, "False")) != "False")
+                cb.blockSignals(False)
+        if hasattr(self, "chk_fuzzy"):
+            self.chk_fuzzy.blockSignals(True)
+            self.chk_fuzzy.setChecked(self.cfg.get("Fuzzy", "False") != "False")
+            self.chk_fuzzy.blockSignals(False)
+            for cb in self.fuzzy_checks.values():
+                cb.setEnabled(self.chk_fuzzy.isChecked())
         dark = (mode == "Dark") or (classic_theme == "rstype-dark")
         self.seg_theme.set_current(1 if dark else 0)
         self.preview.dark = dark
@@ -1071,6 +1156,22 @@ class SettingsWindow(QtWidgets.QWidget):
         write_ini_keys(rstype_conf_path(), {"OfflineMode": val})
         reload_addon("rstype")
         self._toast("已保存单机模式设置")
+
+    def _on_toggle_flag(self, key, state):
+        val = "True" if state == QtCore.Qt.Checked else "False"
+        self.cfg[key] = val
+        write_ini_keys(rstype_conf_path(), {key: val})
+        reload_addon("rstype")
+        self._toast("已保存并生效")
+
+    def _on_fuzzy_enabled(self, state):
+        val = "True" if state == QtCore.Qt.Checked else "False"
+        self.cfg["Fuzzy"] = val
+        write_ini_keys(rstype_conf_path(), {"Fuzzy": val})
+        for cb in self.fuzzy_checks.values():
+            cb.setEnabled(state == QtCore.Qt.Checked)
+        reload_addon("rstype")
+        self._toast("已保存并生效")
 
     def _on_theme_changed(self, idx):
         dark = idx == 1

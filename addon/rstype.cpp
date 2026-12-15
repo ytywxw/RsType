@@ -27,6 +27,7 @@
 
 #include <fcitx/addonfactory.h>
 #include <fcitx/addoninstance.h>
+#include <fcitx/action.h>
 #include <fcitx/addonmanager.h>
 #include <fcitx/candidatelist.h>
 #include <fcitx/event.h>
@@ -35,7 +36,9 @@
 #include <fcitx/inputmethodentry.h>
 #include <fcitx/inputpanel.h>
 #include <fcitx/instance.h>
+#include <fcitx/statusarea.h>
 #include <fcitx/userinterface.h>
+#include <fcitx/userinterfacemanager.h>
 #include <fcitx-utils/capabilityflags.h>
 #include <fcitx-utils/key.h>
 #include <fcitx-utils/keysym.h>
@@ -587,6 +590,21 @@ private:
 class RsTypeEngine : public InputMethodEngine {
 public:
     explicit RsTypeEngine(Instance *instance) : instance_(instance) {
+        langAction_.setShortText("中");
+        langAction_.setLongText("切换中/英文");
+        langAction_.connect<SimpleAction::Activated>([this](InputContext *ic) {
+            english_ = !english_;
+            if (ic) {
+                auto it = states_.find(ic);
+                if (it != states_.end() && it->second && it->second->engine &&
+                    rstype_is_composing(it->second->engine)) {
+                    rstype_reset(it->second->engine);
+                    updateUI(ic);
+                }
+            }
+            syncStatusAction(ic);
+        });
+        instance_->userInterfaceManager().registerAction("rstype-toggle-language", &langAction_);
         instance_->watchEvent(
             EventType::InputContextDestroyed, EventWatcherPhase::Default,
             [this](Event &event) {
@@ -606,7 +624,10 @@ public:
             });
     }
 
-    ~RsTypeEngine() override { states_.clear(); }
+    ~RsTypeEngine() override {
+        states_.clear();
+        instance_->userInterfaceManager().unregisterAction(&langAction_);
+    }
 
     // fcitx5 的 ReloadAddonConfig("rstype") 会调用这里：设置窗口保存后立即重载配置/常用语/用户词库
     void reloadConfig() override {
@@ -614,7 +635,25 @@ public:
             if (kv.second && kv.second->engine) {
                 rstype_engine_reload(kv.second->engine, nullptr);
                 rstype_reset(kv.second->engine);
+                auto *ic = kv.first;
+                if (rstype_show_status_bar(kv.second->engine)) {
+                    ic->statusArea().addAction(StatusGroup::InputMethod, &langAction_);
+                } else {
+                    ic->statusArea().removeAction(&langAction_);
+                }
+                langAction_.setShortText(english_ ? "英" : "中");
             }
+        }
+    }
+
+    void syncStatusAction(InputContext *ic) {
+        langAction_.setShortText(english_ ? "英" : "中");
+        if (!ic) {
+            ic = instance_->mostRecentInputContext();
+        }
+        if (ic) {
+            langAction_.update(ic);
+            ic->updateUserInterface(UserInterfaceComponent::StatusArea, true);
         }
     }
 
@@ -653,6 +692,7 @@ public:
                         rstype_reset(st->engine);
                         updateUI(ic);
                     }
+                    syncStatusAction(ic);
                 }
                 st->shiftPressed = false;
                 st->shiftUsed = false;
@@ -687,12 +727,30 @@ public:
                         updateUI(ic);
                     }
                     english_ = !english_;
+                    syncStatusAction(ic);
                     keyEvent.accept();
                     return;
                 }
             }
         }
 
+        // 忘词：组合中 Ctrl+Delete 删除当前候选的学习记录
+        if (ctrl && !alt && !super && sym == FcitxKey_Delete && composing) {
+            uint32_t a = rstype_forget_current(st->engine);
+            if (a != RSTYPE_ACTION_NOT_HANDLED) {
+                applyAction(ic, st, a);
+            }
+            keyEvent.accept();
+            return;
+        }
+        // Super+. 打开表情面板
+        if (super && !ctrl && !alt && sym == FcitxKey_period) {
+            if (rstype_open_v_panel(st->engine, 1) != RSTYPE_ACTION_NOT_HANDLED) {
+                updateUI(ic);
+                keyEvent.accept();
+                return;
+            }
+        }
         // 带 Ctrl/Alt/Super 的组合键交给应用与 fcitx 热键
         if (ctrl || alt || super) {
             return;
@@ -750,6 +808,15 @@ public:
 
         // ---- 组合中的功能键 ----
         if (composing) {
+            // v 计算器模式：数字与运算符作为表达式字符送进引擎
+            if (rstype_is_calc_mode(st->engine)) {
+                int ch = calcInputChar(sym);
+                if (ch > 0) {
+                    applyAction(ic, st, rstype_process_char(st->engine, static_cast<uint32_t>(ch)));
+                    keyEvent.accept();
+                    return;
+                }
+            }
             uint32_t action = RSTYPE_ACTION_NOT_HANDLED;
             bool handled = true;
             if (sym == FcitxKey_BackSpace) {
@@ -767,13 +834,17 @@ public:
             } else if (sym == FcitxKey_Right) {
                 action = rstype_move_cursor(st->engine, 1);
             } else if (sym == FcitxKey_Up || sym == FcitxKey_Page_Up || sym == FcitxKey_minus ||
-                       sym == FcitxKey_bracketleft ||
                        ((sym == FcitxKey_Tab || sym == FcitxKey_ISO_Left_Tab) && shift)) {
                 action = rstype_turn_page(st->engine, -1);
             } else if (sym == FcitxKey_Down || sym == FcitxKey_Page_Down || sym == FcitxKey_equal ||
-                       sym == FcitxKey_bracketright ||
                        ((sym == FcitxKey_Tab || sym == FcitxKey_ISO_Left_Tab) && !shift)) {
                 action = rstype_turn_page(st->engine, 1);
+            } else if (sym == FcitxKey_bracketleft) {
+                // 以词定字：取当前候选首字
+                action = rstype_word_char(st->engine, 0);
+            } else if (sym == FcitxKey_bracketright) {
+                // 以词定字：取当前候选尾字
+                action = rstype_word_char(st->engine, 1);
             } else if (sym == FcitxKey_apostrophe) {
                 action = rstype_process_char(st->engine, '\'');
             } else if (sym == FcitxKey_quotedbl) {
@@ -801,6 +872,15 @@ public:
 
         // ---- 未组合：标点/引号/全半角/数字上下文 ----
         if (!composing) {
+            // 联想：刚上屏后按 Tab 显示关联词
+            if (!english_ && !shift && (sym == FcitxKey_Tab || sym == FcitxKey_ISO_Left_Tab)) {
+                uint32_t a = rstype_start_associations(st->engine);
+                if (a != RSTYPE_ACTION_NOT_HANDLED) {
+                    applyAction(ic, st, a);
+                    keyEvent.accept();
+                    return;
+                }
+            }
             if (!english_) {
                 if (sym == FcitxKey_quotedbl) {
                     commitQuote(ic, st, true);
@@ -880,6 +960,12 @@ public:
             st->ukuiMenuFocused = false;
             if (st->engine) {
                 rstype_engine_reload(st->engine, nullptr);
+                if (rstype_show_status_bar(st->engine)) {
+                    ic->statusArea().addAction(StatusGroup::InputMethod, &langAction_);
+                } else {
+                    ic->statusArea().removeAction(&langAction_);
+                }
+                langAction_.setShortText(english_ ? "英" : "中");
             }
         }
     }
@@ -1096,6 +1182,25 @@ private:
         st->lastWasDigit = false;
     }
 
+    static int calcInputChar(KeySym sym) {
+        if (sym >= FcitxKey_0 && sym <= FcitxKey_9) {
+            return '0' + static_cast<int>(sym - FcitxKey_0);
+        }
+        switch (sym) {
+        case FcitxKey_plus: return '+';
+        case FcitxKey_minus: return '-';
+        case FcitxKey_asterisk: return '*';
+        case FcitxKey_slash: return '/';
+        case FcitxKey_parenleft: return '(';
+        case FcitxKey_parenright: return ')';
+        case FcitxKey_period: return '.';
+        case FcitxKey_percent: return '%';
+        case FcitxKey_asciicircum: return '^';
+        case FcitxKey_equal: return '=';
+        default: return 0;
+        }
+    }
+
     void applyAction(InputContext *ic, RsTypeState *st, uint32_t action) {
         static const bool trace = std::getenv("RSTYPE_TRACE") != nullptr;
         if (action == RSTYPE_ACTION_COMMIT) {
@@ -1128,6 +1233,8 @@ private:
     std::unordered_map<std::string, std::string> lastContextByProgram_;
     // 全局中英文状态：所有应用/输入框共享（任一应用单按 Shift 或 ToggleKey 切换后全局生效）
     bool english_ = false;
+    // 状态栏（托盘菜单）中的中/英切换动作
+    SimpleAction langAction_;
     // 全角字符模式（Shift+Space 切换；默认半角：数字/字母等直接输出半角，中文标点仍按 PunctuationStyle）
     bool fullwidth_ = false;
 };

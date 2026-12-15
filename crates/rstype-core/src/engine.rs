@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::lexicon::{Entry, Lexicon, BOS_SENTINEL};
-use crate::options::Options;
+use crate::options::{FuzzyOptions, Options};
 use crate::syllable;
 use crate::user::{syllables_match, Phrases, UserModel};
 
@@ -78,6 +78,8 @@ pub enum Action {
 #[derive(Clone, Debug)]
 enum TokenKind {
     Full(u16),
+    /// 模糊音匹配到的同音近音音节（如输入 zong 命中 zhong）。
+    Fuzzy(u16),
     /// 声母简拼或半成品前缀（如 "zh"、"b"、"gu"）。
     Prefix(String),
 }
@@ -86,6 +88,8 @@ enum TokenKind {
 struct Token {
     end: usize,
     kind: TokenKind,
+    /// 模糊音等匹配的扣分。
+    penalty: f64,
 }
 
 #[derive(Clone)]
@@ -180,7 +184,7 @@ fn pinyin_tokens_cover(s: &str) -> bool {
         if let Some(v) = memo[pos] {
             return v;
         }
-        let res = tokens_at(s, pos, s.len()).into_iter().any(|t| dfs(s, t.end, memo));
+        let res = tokens_at(s, pos, s.len(), None).into_iter().any(|t| dfs(s, t.end, memo));
         memo[pos] = Some(res);
         res
     }
@@ -245,6 +249,14 @@ fn mixed_split<'a>(norm: &'a str, lex: &Lexicon) -> Option<(&'a str, &'a str)> {
     None
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VPanel {
+    Menu,
+    Symbols,
+    Emoji,
+    Phrases,
+}
+
 pub struct Engine {
     lexicon: Arc<Lexicon>,
     options: Options,
@@ -260,6 +272,12 @@ pub struct Engine {
     /// 上文：同一输入框上一次上屏内容的最后一个词，用于让候选/整句排序结合前文
     /// （如先上屏「手机」后输入 haoma，bigram(手机,号码) 让「号码」优先）。
     prev_word: String,
+    /// 联想：最近一次上屏词的可能后续词（Tab 进入联想行）。
+    next_suggestions: Vec<String>,
+    /// 当前是否正在展示联想候选。
+    assoc_active: bool,
+    /// v 工具栏当前面板。
+    v_panel: VPanel,
 }
 
 impl Engine {
@@ -276,6 +294,9 @@ impl Engine {
             breaks: Vec::new(),
             sentence_words: HashMap::new(),
             prev_word: String::new(),
+            next_suggestions: Vec::new(),
+            assoc_active: false,
+            v_panel: VPanel::Menu,
         }
     }
 
@@ -346,7 +367,7 @@ impl Engine {
     }
 
     pub fn is_composing(&self) -> bool {
-        !self.input.is_empty()
+        !self.input.is_empty() || self.assoc_active
     }
 
     pub fn candidates(&self) -> &[Candidate] {
@@ -395,6 +416,15 @@ impl Engine {
         if self.input.is_empty() {
             return String::new();
         }
+        // v 工具栏面板不显示预编辑；v 计算器显示原始表达式
+        if self.input.starts_with('v') {
+            if self.input == "v" && self.options.toolbar {
+                return String::new();
+            }
+            if self.input.len() > 1 {
+                return self.input.clone();
+            }
+        }
         let norm = normalize(&self.input);
         if self.breaks.is_empty() || self.breaks.last() != Some(&norm.len()) {
             return norm;
@@ -425,8 +455,17 @@ impl Engine {
     // -----------------------------------------------------------------------
 
     pub fn process_char(&mut self, c: char) -> Action {
+        if self.assoc_active {
+            // 联想状态下开始新输入：关闭联想行
+            self.assoc_active = false;
+            self.candidates.clear();
+            self.breaks.clear();
+        }
         if c.is_ascii_alphabetic() {
             self.input.push(c.to_ascii_lowercase());
+            if self.input == "v" && self.options.toolbar {
+                self.v_panel = VPanel::Menu;
+            }
             self.recompute();
             Action::Update
         } else if c == '\'' {
@@ -436,18 +475,40 @@ impl Engine {
             self.input.push('\'');
             self.recompute();
             Action::Update
+        } else if self.input.starts_with('v') && matches!(c, '0'..='9' | '+' | '-' | '*' | '/' | '(' | ')' | '.' | '%' | '^' | '=') {
+            // v 计算器表达式字符：只在 v 模式下接收
+            self.input.push(c);
+            self.recompute();
+            Action::Update
         } else {
             Action::NotHandled
         }
     }
 
+    /// 是否处于 v 计算器模式：输入以 v 开头且长度 > 1；
+    /// 或刚输入 v 且处于工具栏主菜单时（此时输入数字/运算符直接进入计算器表达式）。
+    pub fn is_calc_mode(&self) -> bool {
+        self.options.calculator
+            && self.input.starts_with('v')
+            && (self.input.len() > 1 || (self.input == "v" && (!self.options.toolbar || self.v_panel == VPanel::Menu)))
+    }
+
     pub fn backspace(&mut self) -> Action {
+        if self.assoc_active {
+            self.assoc_active = false;
+            self.candidates.clear();
+            self.breaks.clear();
+            return Action::Update;
+        }
         if self.input.is_empty() {
             return Action::NotHandled;
         }
         self.input.pop();
         while self.input.ends_with('\'') {
             self.input.pop();
+        }
+        if self.input == "v" && self.options.toolbar {
+            self.v_panel = VPanel::Menu;
         }
         if self.input.is_empty() {
             self.clear_state();
@@ -461,7 +522,11 @@ impl Engine {
 
     /// 上屏当前选中的候选（空格）。
     pub fn commit_current(&mut self) -> Action {
-        if self.input.is_empty() {
+        // v 工具栏主菜单：空格确认当前选中的分类（默认第一个：符号）
+        if self.input == "v" && self.options.toolbar && self.v_panel == VPanel::Menu {
+            return self.select(self.cursor_in_page());
+        }
+        if self.input.is_empty() && !self.assoc_active {
             return Action::NotHandled;
         }
         if let Some(c) = self.candidates.get(self.cursor).cloned() {
@@ -474,7 +539,20 @@ impl Engine {
     /// 数字键 / 鼠标选择当前页第 `index` 个候选（0 起）。
     pub fn select(&mut self, index: usize) -> Action {
         let global = self.page * self.page_size() + index;
-        if self.input.is_empty() {
+        // v 工具栏主菜单：选择分类而不是直接上屏
+        if self.input == "v" && self.options.toolbar && self.v_panel == VPanel::Menu {
+            if let Some(c) = self.candidates.get(global) {
+                self.v_panel = match c.text.as_str() {
+                    "符号" => VPanel::Symbols,
+                    "表情" => VPanel::Emoji,
+                    "常用语" => VPanel::Phrases,
+                    _ => VPanel::Menu,
+                };
+                self.recompute();
+                return Action::Update;
+            }
+        }
+        if self.input.is_empty() && !self.assoc_active {
             return Action::NotHandled;
         }
         if let Some(c) = self.candidates.get(global).cloned() {
@@ -505,6 +583,12 @@ impl Engine {
         } else {
             self.clear_state();
         }
+        // 上屏后准备联想候选（默认关闭，Tab 进入联想行）
+        if self.options.associate && !self.prev_word.is_empty() {
+            self.next_suggestions = self.lexicon.associations_for(&self.prev_word);
+        } else {
+            self.next_suggestions.clear();
+        }
         Action::Commit(text)
     }
 
@@ -521,6 +605,14 @@ impl Engine {
 
     /// Esc：清空组合。
     pub fn cancel(&mut self) -> Action {
+        if self.assoc_active {
+            self.assoc_active = false;
+            self.candidates.clear();
+            self.breaks.clear();
+            self.cursor = 0;
+            self.page = 0;
+            return Action::Update;
+        }
         if self.input.is_empty() {
             return Action::NotHandled;
         }
@@ -528,6 +620,96 @@ impl Engine {
         self.candidates.clear();
         self.breaks.clear();
         Action::Update
+    }
+
+    /// 以词定字：取当前选中候选的首字（last=false）或尾字（last=true）上屏。
+    pub fn word_char(&mut self, last: bool) -> Action {
+        if self.input.is_empty() && !self.assoc_active {
+            return Action::NotHandled;
+        }
+        let Some(c) = self.candidates.get(self.cursor).cloned() else {
+            return Action::NotHandled;
+        };
+        let ch = if last { c.text.chars().last() } else { c.text.chars().next() };
+        let Some(ch) = ch else { return Action::NotHandled };
+        let text = ch.to_string();
+        self.prev_word = text.clone();
+        self.clear_state();
+        self.candidates.clear();
+        self.breaks.clear();
+        Action::Commit(text)
+    }
+
+    /// 忘词：删除当前选中候选的学习加成并刷新候选。
+    pub fn forget_current(&mut self) -> Action {
+        let Some(c) = self.candidates.get(self.cursor).cloned() else {
+            return Action::NotHandled;
+        };
+        self.user.forget(&c.text);
+        if let Some(ws) = self.sentence_words.get(&c.text).cloned() {
+            for w in ws {
+                if w.chars().count() >= 2 {
+                    self.user.forget(&w);
+                }
+            }
+        }
+        if !self.input.is_empty() {
+            self.recompute();
+        } else if self.assoc_active {
+            self.candidates.retain(|x| x.text != c.text);
+            if self.candidates.is_empty() {
+                self.assoc_active = false;
+            }
+        }
+        Action::Update
+    }
+
+    /// 进入联想行（Tab，在已上屏后没有组合输入时调用）。
+    pub fn start_associations(&mut self) -> Action {
+        if !self.input.is_empty() || self.assoc_active || self.next_suggestions.is_empty() {
+            return Action::NotHandled;
+        }
+        let mut seen = HashSet::new();
+        let items: Vec<Candidate> = self
+            .next_suggestions
+            .iter()
+            .filter(|w| seen.insert((*w).clone()))
+            .map(|w| Candidate {
+                text: w.clone(),
+                kind: CandidateKind::Word,
+                comment: None,
+                score: 1.0,
+                consumed: 0,
+            })
+            .collect();
+        if items.is_empty() {
+            return Action::NotHandled;
+        }
+        self.assoc_active = true;
+        self.candidates = items;
+        self.breaks.clear();
+        self.cursor = 0;
+        self.page = 0;
+        Action::Update
+    }
+
+    /// 直接打开 v 工具栏面板：0 符号、1 表情、2 常用语（供 Super+. 等快捷键调用）。
+    pub fn open_v_panel(&mut self, which: u32) -> Action {
+        self.clear_state();
+        self.assoc_active = false;
+        self.input = "v".to_string();
+        self.v_panel = match which {
+            0 => VPanel::Symbols,
+            1 => VPanel::Emoji,
+            2 => VPanel::Phrases,
+            _ => VPanel::Menu,
+        };
+        self.recompute();
+        Action::Update
+    }
+
+    pub fn has_associations(&self) -> bool {
+        !self.next_suggestions.is_empty()
     }
 
     /// 翻页：delta > 0 下一页，delta < 0 上一页。
@@ -595,6 +777,8 @@ impl Engine {
         self.cursor = 0;
         self.page = 0;
         self.sentence_words.clear();
+        self.assoc_active = false;
+        self.v_panel = VPanel::Menu;
     }
 
     // -----------------------------------------------------------------------
@@ -608,12 +792,45 @@ impl Engine {
         self.page = 0;
         self.sentence_words.clear();
 
+        // 0) v 工具栏面板（符号 / 表情 / 常用语）与 v 计算器
+        if self.options.toolbar && self.input == "v" {
+            self.recompute_v_panel();
+            return;
+        }
+        if self.input.starts_with('v') && self.input.len() > 1 && self.options.calculator {
+            let expr = &self.input[1..];
+            if let Ok(result) = crate::calc::eval(expr) {
+                self.candidates.push(Candidate {
+                    text: result,
+                    kind: CandidateKind::Sentence,
+                    comment: None,
+                    score: 1_000_000.0,
+                    consumed: self.input.len(),
+                });
+            }
+            self.breaks = vec![self.input.len()];
+            return;
+        }
         let (norm, boundaries) = normalize_with_boundaries(&self.input);
         if norm.is_empty() {
             return;
         }
         // 1) 自定义词 / 常用语（精确编码或拼音前缀匹配，置顶）
         let mut seen: HashSet<String> = HashSet::new();
+        // 1.0) 日期 / 时间 / 星期快捷词
+        if self.options.date_time && boundaries.is_empty() {
+            for text in crate::datetime::special_candidates(&norm) {
+                if seen.insert(text.clone()) {
+                    self.candidates.push(Candidate {
+                        text,
+                        kind: CandidateKind::Phrase,
+                        comment: None,
+                        score: 900_000.0,
+                        consumed: norm.len(),
+                    });
+                }
+            }
+        }
         let mut phrase_cands: Vec<Candidate> = Vec::new();
         for (p, score) in self.phrases.match_input(&norm) {
             if seen.insert(p.text.clone()) {
@@ -676,6 +893,18 @@ impl Engine {
             self.breaks = decoded.best_breaks;
         }
         let best_cn_score = decoded.sentences.first().map(|s| s.score).unwrap_or(f64::NEG_INFINITY);
+        // 2.2) 错键还原：输入不是合法全拼时，尝试一编辑距离内的合法拼音并解码
+        let typo_matches = if self.options.typo_correction
+            && !mixed
+            && self.lexicon.en_exact(&norm).is_none()
+            && full_pinyin_syllables(&norm).is_none()
+            && !has_partial_tail(&norm)
+            && norm.len() >= 2
+        {
+            self.typo_decode(&norm)
+        } else {
+            Vec::new()
+        };
 
         // 2.5) 英文整词精确匹配（中英混打：github → GitHub、hello → hello）
         // 中文整句很差（如 hello/ok/good）时排到最前；中文有像样整句（women→我们、beijing→北京）时排在整句之后。
@@ -697,20 +926,40 @@ impl Engine {
             }
             // 中文整句明显不成立（hello→和玲珑 之类），不展示这些噪声整句
         } else if !mixed {
+            // 正常整句与错键还原整句按分数合并排序（错键候选分数已扣修正代价）
+            let mut merged: Vec<(String, f64, Vec<String>, usize)> = Vec::new();
+            for (text, score, words) in typo_matches {
+                merged.push((text, score, words, norm.len()));
+            }
             for s in decoded.sentences {
-                if !seen.insert(s.text.clone()) {
-                    continue;
-                }
                 let mut score = s.score;
                 // 之前选过的整句优先（用户习惯）。
                 if self.options.user_learning {
                     score += self.user.boost(&s.text, self.options.user_boost);
                 }
-                if s.words.len() >= 2 {
-                    self.sentence_words.insert(s.text.clone(), s.words);
+                merged.push((s.text, score, s.words, s.end));
+            }
+            merged.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            let limit = self.options.sentence_limit.max(1);
+            let mut emitted = 0usize;
+            for (text, score, words, consumed) in merged {
+                if emitted >= limit {
+                    break;
                 }
-                let consumed = s.end;
-                self.candidates.push(Candidate { text: s.text, kind: CandidateKind::Sentence, comment: None, score, consumed });
+                if !seen.insert(text.clone()) {
+                    continue;
+                }
+                if words.len() >= 2 {
+                    self.sentence_words.insert(text.clone(), words);
+                }
+                self.candidates.push(Candidate {
+                    text,
+                    kind: CandidateKind::Sentence,
+                    comment: None,
+                    score,
+                    consumed,
+                });
+                emitted += 1;
             }
         }
         if !promote_en {
@@ -761,6 +1010,86 @@ impl Engine {
             self.options.max_candidates.max(self.page_size())
         };
         self.candidates.truncate(cap);
+        // 4) emoji 推荐：词候选第三位给 emoji（单字不推荐）
+        if self.options.emoji_suggest {
+            let target = self
+                .candidates
+                .iter()
+                .find(|c| matches!(c.kind, CandidateKind::Word | CandidateKind::Sentence) && c.text.chars().count() >= 2)
+                .map(|c| c.text.clone());
+            if let Some(t) = target {
+                if let Some(em) = crate::emoji::suggest(&t) {
+                    if !self.candidates.iter().any(|c| c.text == em) {
+                        let idx = self.candidates.len().min(2);
+                        self.candidates.insert(
+                            idx,
+                            Candidate {
+                                text: em.to_string(),
+                                kind: CandidateKind::Phrase,
+                                comment: None,
+                                score: 0.0,
+                                consumed: norm.len(),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn recompute_v_panel(&mut self) {
+        let mut items: Vec<String> = match self.v_panel {
+            VPanel::Menu => vec!["符号".into(), "表情".into(), "常用语".into()],
+            VPanel::Symbols => crate::emoji::SYMBOLS.iter().map(|s| (*s).to_string()).collect(),
+            VPanel::Emoji => crate::emoji::EMOJIS.iter().map(|s| (*s).to_string()).collect(),
+            VPanel::Phrases => {
+                let mut seen = HashSet::new();
+                self.phrases
+                    .entries()
+                    .iter()
+                    .filter(|p| seen.insert(p.text.clone()))
+                    .map(|p| p.text.clone())
+                    .collect()
+            }
+        };
+        if items.is_empty() && self.v_panel == VPanel::Phrases {
+            items = vec!["暂无常用语".into()];
+        }
+        let consumed = self.input.len();
+        self.candidates = items
+            .into_iter()
+            .map(|text| Candidate {
+                text,
+                kind: CandidateKind::Phrase,
+                comment: None,
+                score: 100.0,
+                consumed,
+            })
+            .collect();
+        self.breaks = vec![consumed];
+    }
+
+    /// 生成错键还原候选：相邻键替换 / 相邻字母颠倒 / 多按删除 / 漏按插入，
+    /// 只保留能完整切分为合法拼音的修正串，并解码取整句候选。
+    fn typo_decode(&self, norm: &str) -> Vec<(String, f64, Vec<String>)> {
+        let corrections = typo_corrections(norm);
+        if corrections.is_empty() {
+            return Vec::new();
+        }
+        let mut out: Vec<(String, f64, Vec<String>)> = Vec::new();
+        let mut seen = HashSet::new();
+        for (cand, cost) in corrections.into_iter().take(10) {
+            let dec = self.decode(&cand, &[]);
+            if let Some(s) = dec.sentences.first() {
+                if s.text == norm || !seen.insert(s.text.clone()) {
+                    continue;
+                }
+                out.push((s.text.clone(), s.score - cost - 1.2, s.words.clone()));
+            }
+        }
+        out.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        out.truncate(3);
+        out
     }
 
     fn remember_context(&mut self, text: &str, words: Option<&[String]>) {
@@ -965,6 +1294,7 @@ impl Engine {
         let n = norm.len();
         let mut out: HashMap<(usize, Rc<str>), WordMatch> = HashMap::new();
         let mut visited: HashMap<(u32, usize), usize> = HashMap::new(); // (node, pos) -> 最小前缀数
+        let fuzzy = if self.options.fuzzy_enabled { Some(&self.options.fuzzy) } else { None };
         // 后缀是否还能继续切分（如 "ni" 按声母 n 只吃掉 'n'，剩下 "i" 无法构成任何音节/声母 → 这种部分匹配丢弃）
         let mut can_continue = vec![false; n + 1];
         let mut starts_with_prefix = vec![false; n + 1];
@@ -972,19 +1302,19 @@ impl Engine {
         for p in 0..n {
             let le = next_boundary(p, n, boundaries);
             if le > p {
-                let toks = tokens_at(norm, p, le);
+                let toks = tokens_at(norm, p, le, fuzzy);
                 can_continue[p] = !toks.is_empty();
                 starts_with_prefix[p] = toks.iter().any(|t| matches!(t.kind, TokenKind::Prefix(_)));
             }
         }
-        // (node, pos, all_full, prefix_n, full_n, last_is_full, breaks)
-        let mut stack: Vec<(u32, usize, bool, usize, usize, bool, Vec<usize>)> =
-            vec![(0, pos, true, 0, 0, true, Vec::new())];
+        // (node, pos, all_full, prefix_n, full_n, last_is_full, breaks, fuzzy_penalty)
+        let mut stack: Vec<(u32, usize, bool, usize, usize, bool, Vec<usize>, f64)> =
+            vec![(0, pos, true, 0, 0, true, Vec::new(), 0.0)];
         // 简拼输入（如 bjdx）在词库 Trie 上分支较多，预算过小会提前截断，
         // 导致「北京大学」这类整词路径走不到、只剩「北京+大学」之类的拼接。
         let mut budget: usize = 300_000;
 
-        while let Some((node, p, all_full, prefix_n, full_n, last_is_full, brk)) = stack.pop() {
+        while let Some((node, p, all_full, prefix_n, full_n, last_is_full, brk, fuzzy_pen)) = stack.pop() {
             if budget == 0 {
                 break;
             }
@@ -1020,6 +1350,7 @@ impl Engine {
                     let half_char = !last_is_full && text.chars().count() <= 1;
                     let score = self.base_score(e, text, false)
                         - PREFIX_PENALTY * prefix_n as f64
+                        - fuzzy_pen
                         - if half_char { HALF_CHAR_PENALTY } else { 0.0 };
                     let key = (p, Rc::<str>::from(text));
                     match out.get(&key) {
@@ -1050,11 +1381,11 @@ impl Engine {
                 if le <= p {
                     continue;
                 }
-                for tok in tokens_at(norm, p, le) {
+                for tok in tokens_at(norm, p, le, fuzzy) {
                     for child in self.matching_children(node, &tok) {
                         let mut nb = brk.clone();
                         nb.push(tok.end);
-                        let is_full = matches!(tok.kind, TokenKind::Full(_));
+                        let is_full = matches!(tok.kind, TokenKind::Full(_) | TokenKind::Fuzzy(_));
                         let nf = all_full && is_full;
                         stack.push((
                             child,
@@ -1064,6 +1395,7 @@ impl Engine {
                             full_n + if is_full { 1 } else { 0 },
                             is_full,
                             nb,
+                            fuzzy_pen + tok.penalty,
                         ));
                     }
                 }
@@ -1086,7 +1418,7 @@ impl Engine {
 
     fn matching_children(&self, node: u32, tok: &Token) -> Vec<u32> {
         match &tok.kind {
-            TokenKind::Full(id) => self.lexicon.child_exact(node, *id).into_iter().collect(),
+            TokenKind::Full(id) | TokenKind::Fuzzy(id) => self.lexicon.child_exact(node, *id).into_iter().collect(),
             TokenKind::Prefix(p) => self.lexicon.children_with_prefix(node, p).into_iter().map(|(_, n)| n).collect(),
         }
     }
@@ -1095,6 +1427,79 @@ impl Engine {
 // ---------------------------------------------------------------------------
 // 输入切分辅助
 // ---------------------------------------------------------------------------
+
+fn qwerty_neighbors(c: char) -> &'static str {
+    match c {
+        'q' => "wa", 'w' => "qeasd", 'e' => "wrsdf", 'r' => "etdfg", 't' => "ryfgh",
+        'y' => "tughj", 'u' => "yihjk", 'i' => "uojkl", 'o' => "ipkl", 'p' => "ol",
+        'a' => "qwsxz", 's' => "awedxz", 'd' => "serfcx", 'f' => "drtgvc", 'g' => "ftyhbv",
+        'h' => "gyujnb", 'j' => "huikmn", 'k' => "jiolm", 'l' => "kop",
+        'z' => "asx", 'x' => "zsdc", 'c' => "xdfv", 'v' => "cfgb", 'b' => "vghn",
+        'n' => "bhjm", 'm' => "njk",
+        _ => "",
+    }
+}
+
+/// 生成一编辑距离内的合法拼音修正候选（附带代价），按代价升序去重。
+fn typo_corrections(norm: &str) -> Vec<(String, f64)> {
+    let chars: Vec<char> = norm.chars().collect();
+    if chars.is_empty() || !chars.iter().all(|c| c.is_ascii_lowercase()) {
+        return Vec::new();
+    }
+    let n = chars.len();
+    let mut cands: Vec<(String, f64)> = Vec::new();
+    // 1) 相邻字母颠倒（如 nihoa -> nihao）
+    for i in 0..n.saturating_sub(1) {
+        if chars[i] == chars[i + 1] {
+            continue;
+        }
+        let mut v = chars.clone();
+        v.swap(i, i + 1);
+        let s: String = v.into_iter().collect();
+        if full_pinyin_syllables(&s).is_some() {
+            cands.push((s, 1.0));
+        }
+    }
+    // 2) 相邻键替换（如 nihso -> nihao：s 的邻键包含 a）
+    for i in 0..n {
+        for nb in qwerty_neighbors(chars[i]).chars() {
+            if nb == chars[i] {
+                continue;
+            }
+            let mut v = chars.clone();
+            v[i] = nb;
+            let s: String = v.into_iter().collect();
+            if full_pinyin_syllables(&s).is_some() {
+                cands.push((s, 1.0));
+            }
+        }
+    }
+    // 3) 多按/误按一个字母：删除
+    for i in 0..n {
+        let mut v = chars.clone();
+        v.remove(i);
+        let s: String = v.into_iter().collect();
+        if full_pinyin_syllables(&s).is_some() {
+            cands.push((s, 1.3));
+        }
+    }
+    // 4) 漏按一个字母：插入元音或相邻键（控制数量）
+    let vowels = ['a', 'e', 'i', 'o', 'u', 'n', 'g', 'h'];
+    for i in 0..=n {
+        for &c in &vowels {
+            let mut v = chars.clone();
+            v.insert(i, c);
+            let s: String = v.into_iter().collect();
+            if s != norm && full_pinyin_syllables(&s).is_some() {
+                cands.push((s, 1.3));
+            }
+        }
+    }
+    cands.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.0.cmp(&b.0)));
+    let mut seen = HashSet::new();
+    cands.retain(|(s, _)| s != norm && seen.insert(s.clone()));
+    cands
+}
 
 fn normalize(input: &str) -> String {
     input.chars().filter(|c| c.is_ascii_alphabetic()).map(|c| c.to_ascii_lowercase()).collect()
@@ -1127,8 +1532,180 @@ fn next_boundary(pos: usize, n: usize, boundaries: &[usize]) -> usize {
     n
 }
 
-/// 生成从 `pos` 开始、不超过 `limit_end` 的所有 token（全拼、声母简拼、半成品前缀）。
-fn tokens_at(norm: &str, pos: usize, limit_end: usize) -> Vec<Token> {
+/// 输入能否按「完整音节 + 末尾简拼/半成品」的方式完整匹配（如 zhongg、kaishicaid、bjdx）。
+/// 这类输入是正常半成品拼音，不应触发错键还原。
+fn has_partial_tail(norm: &str) -> bool {
+    fn rec(norm: &str, pos: usize, memo: &mut [Option<bool>]) -> bool {
+        if pos == norm.len() {
+            return false; // 末尾必须至少有一个 Prefix token
+        }
+        if let Some(v) = memo[pos] {
+            return v;
+        }
+        let mut res = false;
+        for t in tokens_at(norm, pos, norm.len(), None) {
+            let is_prefix = matches!(t.kind, TokenKind::Prefix(_));
+            if t.end == norm.len() {
+                res |= is_prefix;
+            } else if !is_prefix {
+                // 末尾半成品之前的每个 token 都必须是完整音节
+                res |= rec(norm, t.end, memo);
+            }
+            if res {
+                break;
+            }
+        }
+        memo[pos] = Some(res);
+        res
+    }
+    let mut memo = vec![None; norm.len() + 1];
+    rec(norm, 0, &mut memo)
+}
+
+/// 应用一组模糊音规则，返回音节的所有变体（不含自身）及累计代价。
+fn fuzzy_variants(syl: &str, f: &FuzzyOptions) -> Vec<(u16, f64)> {
+    let mut dist: HashMap<String, f64> = HashMap::new();
+    dist.insert(syl.to_string(), 0.0);
+    let mut frontier: Vec<String> = vec![syl.to_string()];
+    for _ in 0..2 {
+        let mut next: Vec<String> = Vec::new();
+        for s in frontier {
+            let base = dist[&s];
+            let mut candidates: Vec<String> = Vec::new();
+            if f.zh_z {
+                if let Some(r) = s.strip_prefix("zh") {
+                    candidates.push(format!("z{r}"));
+                } else if let Some(r) = s.strip_prefix('z') {
+                    if !s.starts_with("zh") {
+                        candidates.push(format!("zh{r}"));
+                    }
+                }
+            }
+            if f.ch_c {
+                if let Some(r) = s.strip_prefix("ch") {
+                    candidates.push(format!("c{r}"));
+                } else if let Some(r) = s.strip_prefix('c') {
+                    if !s.starts_with("ch") {
+                        candidates.push(format!("ch{r}"));
+                    }
+                }
+            }
+            if f.sh_s {
+                if let Some(r) = s.strip_prefix("sh") {
+                    candidates.push(format!("s{r}"));
+                } else if let Some(r) = s.strip_prefix('s') {
+                    if !s.starts_with("sh") {
+                        candidates.push(format!("sh{r}"));
+                    }
+                }
+            }
+            let swap_initial = |cands: &mut Vec<String>, from: char, to: char, s: &str| {
+                if let Some(r) = s.strip_prefix(from) {
+                    if !r.is_empty() {
+                        cands.push(format!("{to}{r}"));
+                    }
+                }
+            };
+            if f.n_l {
+                swap_initial(&mut candidates, 'n', 'l', &s);
+                swap_initial(&mut candidates, 'l', 'n', &s);
+            }
+            if f.f_h {
+                swap_initial(&mut candidates, 'f', 'h', &s);
+                swap_initial(&mut candidates, 'h', 'f', &s);
+            }
+            if f.r_l {
+                swap_initial(&mut candidates, 'r', 'l', &s);
+                swap_initial(&mut candidates, 'l', 'r', &s);
+            }
+            let swap_suffix = |cands: &mut Vec<String>, from: &str, to: &str, s: &str, guard: &[&str]| {
+                if s.ends_with(from) && !guard.iter().any(|g| s.ends_with(g)) {
+                    cands.push(format!("{}{}", &s[..s.len() - from.len()], to));
+                }
+            };
+            if f.an_ang {
+                swap_suffix(&mut candidates, "an", "ang", &s, &["ian", "uan"]);
+                swap_suffix(&mut candidates, "ang", "an", &s, &["iang", "uang"]);
+            }
+            if f.en_eng {
+                swap_suffix(&mut candidates, "en", "eng", &s, &[]);
+                swap_suffix(&mut candidates, "eng", "en", &s, &[]);
+            }
+            if f.in_ing {
+                swap_suffix(&mut candidates, "in", "ing", &s, &[]);
+                swap_suffix(&mut candidates, "ing", "in", &s, &[]);
+            }
+            if f.ian_iang {
+                swap_suffix(&mut candidates, "ian", "iang", &s, &[]);
+                swap_suffix(&mut candidates, "iang", "ian", &s, &[]);
+            }
+            if f.uan_uang {
+                swap_suffix(&mut candidates, "uan", "uang", &s, &[]);
+                swap_suffix(&mut candidates, "uang", "uan", &s, &[]);
+            }
+            if f.un_ong {
+                swap_suffix(&mut candidates, "un", "ong", &s, &[]);
+                swap_suffix(&mut candidates, "ong", "un", &s, &[]);
+            }
+            if f.an_ai {
+                swap_suffix(&mut candidates, "an", "ai", &s, &["ian", "uan"]);
+                swap_suffix(&mut candidates, "ai", "an", &s, &[]);
+            }
+            if f.huang_wang {
+                if s == "huang" {
+                    candidates.push("wang".into());
+                } else if s == "wang" {
+                    candidates.push("huang".into());
+                }
+            }
+            if f.un_iong {
+                if s == "yun" {
+                    candidates.push("yong".into());
+                } else if s == "yong" {
+                    candidates.push("yun".into());
+                } else if let Some(first) = s.chars().next() {
+                    if matches!(first, 'j' | 'q' | 'x') {
+                        let rest = &s[1..];
+                        if rest == "un" {
+                            candidates.push(format!("{first}iong"));
+                        } else if rest == "iong" {
+                            candidates.push(format!("{first}un"));
+                        }
+                    }
+                }
+            }
+            if f.eng_ong {
+                swap_suffix(&mut candidates, "eng", "ong", &s, &[]);
+                swap_suffix(&mut candidates, "ong", "eng", &s, &[]);
+            }
+            for c in candidates {
+                if c == syl || syllable::id_of(&c).is_none() {
+                    continue;
+                }
+                let nd = base + 0.8;
+                if dist.get(&c).map_or(true, |&d| nd < d) {
+                    dist.insert(c.clone(), nd);
+                    next.push(c);
+                }
+            }
+        }
+        frontier = next;
+        if frontier.is_empty() {
+            break;
+        }
+    }
+    let mut out: Vec<(u16, f64)> = dist
+        .into_iter()
+        .filter(|(w, _)| w != syl)
+        .filter_map(|(w, d)| syllable::id_of(&w).map(|id| (id, d)))
+        .collect();
+    out.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
+    out.dedup_by_key(|x| x.0);
+    out
+}
+
+/// 生成从 `pos` 开始、不超过 `limit_end` 的所有 token（全拼、声母简拼、半成品前缀，可选模糊音）。
+fn tokens_at(norm: &str, pos: usize, limit_end: usize, fuzzy: Option<&FuzzyOptions>) -> Vec<Token> {
     let rest = &norm[pos..limit_end];
     if rest.is_empty() {
         return Vec::new();
@@ -1139,7 +1716,16 @@ fn tokens_at(norm: &str, pos: usize, limit_end: usize) -> Vec<Token> {
     // 全拼音节
     for (i, s) in syllable::SYLLABLES.iter().enumerate() {
         if rest.starts_with(s) {
-            out.push(Token { end: pos + s.len(), kind: TokenKind::Full(i as u16) });
+            out.push(Token { end: pos + s.len(), kind: TokenKind::Full(i as u16), penalty: 0.0 });
+            if let Some(f) = fuzzy {
+                for (alt_id, pen) in fuzzy_variants(s, f) {
+                    out.push(Token {
+                        end: pos + s.len(),
+                        kind: TokenKind::Fuzzy(alt_id),
+                        penalty: pen,
+                    });
+                }
+            }
         }
     }
     if out.is_empty() {
@@ -1148,12 +1734,16 @@ fn tokens_at(norm: &str, pos: usize, limit_end: usize) -> Vec<Token> {
         // 双字母声母 zh / ch / sh
         for d in syllable::DIGRAPH_INITIALS {
             if rest.starts_with(d) {
-                out.push(Token { end: pos + 2, kind: TokenKind::Prefix((*d).to_string()) });
+                out.push(Token { end: pos + 2, kind: TokenKind::Prefix((*d).to_string()), penalty: 0.0 });
             }
         }
         // 单字母声母
         if syllable::is_single_initial(bytes[0]) {
-            out.push(Token { end: pos + 1, kind: TokenKind::Prefix((bytes[0] as char).to_string()) });
+            out.push(Token {
+                end: pos + 1,
+                kind: TokenKind::Prefix((bytes[0] as char).to_string()),
+                penalty: 0.0,
+            });
         }
     }
     // 半成品：结尾剩下的整段是某个音节的真前缀（如 zhongg 的 g 已由单字母声母覆盖；
@@ -1162,7 +1752,7 @@ fn tokens_at(norm: &str, pos: usize, limit_end: usize) -> Vec<Token> {
     if pos > 0 && limit_end == norm.len() && rest.len() >= 1 {
         for s in syllable::SYLLABLES {
             if s.len() > rest.len() && s.starts_with(rest) {
-                out.push(Token { end: limit_end, kind: TokenKind::Prefix(rest.to_string()) });
+                out.push(Token { end: limit_end, kind: TokenKind::Prefix(rest.to_string()), penalty: 0.0 });
                 break;
             }
         }
@@ -1176,6 +1766,7 @@ fn tokens_at(norm: &str, pos: usize, limit_end: usize) -> Vec<Token> {
 fn token_key(k: &TokenKind) -> String {
     match k {
         TokenKind::Full(id) => format!("F{id}"),
+        TokenKind::Fuzzy(id) => format!("X{id}"),
         TokenKind::Prefix(p) => format!("P{p}"),
     }
 }
@@ -1526,6 +2117,130 @@ mod tests {
         assert_eq!(e.commit_current(), Action::Commit("我".into()));
         type_str(&mut e, "yao");
         assert_eq!(e.candidates()[0].text, "要", "上文「我」的 bigram 让「要」优先");
+    }
+
+    #[test]
+    fn fuzzy_pinyin_matches_zh_z() {
+        let mut b = crate::lexicon::Builder::new();
+        b.insert("中国", &s("zhong guo"), 900_000);
+        b.insert("中", &s("zhong"), 700_000);
+        b.insert("国", &s("guo"), 500_000);
+        let lex = std::sync::Arc::new(b.finish());
+        let mut e = Engine::new(lex.clone(), Options::default());
+        type_str(&mut e, "zongguo");
+        assert_ne!(e.candidates().first().map(|c| c.text.as_str()), Some("中国"));
+        let opts = Options {
+            fuzzy_enabled: true,
+            fuzzy: FuzzyOptions { zh_z: true, ..FuzzyOptions::default() },
+            ..Options::default()
+        };
+        let mut e = Engine::new(lex, opts);
+        type_str(&mut e, "zongguo");
+        assert_eq!(e.candidates()[0].text, "中国");
+    }
+
+    #[test]
+    fn typo_correction_handles_adjacent_key_and_swap() {
+        let mut b = crate::lexicon::Builder::new();
+        b.insert("你", &s("ni"), 500_000);
+        b.insert("好", &s("hao"), 400_000);
+        b.insert("你好", &s("ni hao"), 900_000);
+        let lex = std::sync::Arc::new(b.finish());
+        let mut e = Engine::new(lex.clone(), Options { typo_correction: true, ..Options::default() });
+        type_str(&mut e, "nihso");
+        assert_eq!(e.candidates()[0].text, "你好");
+        let mut e = Engine::new(lex, Options { typo_correction: true, ..Options::default() });
+        type_str(&mut e, "nihoa");
+        assert_eq!(e.candidates()[0].text, "你好");
+    }
+
+    #[test]
+    fn word_char_takes_first_or_last_char() {
+        let mut e = test_engine();
+        type_str(&mut e, "nihao");
+        assert_eq!(e.candidates()[0].text, "你好");
+        assert_eq!(e.word_char(false), Action::Commit("你".into()));
+        let mut e = test_engine();
+        type_str(&mut e, "nihao");
+        assert_eq!(e.word_char(true), Action::Commit("好".into()));
+        assert!(!e.is_composing());
+    }
+
+    #[test]
+    fn forget_current_removes_user_boost() {
+        let mut e = test_engine();
+        type_str(&mut e, "ni");
+        // 学习「你」
+        let _ = e.select(0);
+        assert!(e.user().boost("你", 7.0) > 0.0);
+        type_str(&mut e, "ni");
+        let idx = e.candidates().iter().position(|c| c.text == "你").unwrap();
+        let _ = e.goto_page(idx / e.page_size());
+        let _ = e.move_cursor((idx % e.page_size()) as isize);
+        let _ = e.forget_current();
+        assert_eq!(e.user().boost("你", 7.0), 0.0);
+    }
+
+    #[test]
+    fn datetime_and_calculator_candidates() {
+        let mut e = test_engine();
+        type_str(&mut e, "riqi");
+        let top = &e.candidates()[0].text;
+        assert!(top.ends_with('日') && top.contains('年'), "{top}");
+        let mut e = test_engine();
+        type_str(&mut e, "v1+2*3");
+        assert_eq!(e.candidates()[0].text, "7");
+        assert_eq!(e.preedit(), "v1+2*3");
+        assert!(e.is_calc_mode());
+    }
+
+    #[test]
+    fn v_toolbar_panels_and_selection() {
+        let mut e = test_engine();
+        type_str(&mut e, "v");
+        let names: Vec<String> = e.candidates().iter().map(|c| c.text.clone()).collect();
+        assert_eq!(names, vec!["符号", "表情", "常用语"]);
+        assert_eq!(e.select(0), Action::Update);
+        assert_eq!(e.candidates()[0].text, crate::emoji::SYMBOLS[0]);
+        assert_eq!(e.select(0), Action::Commit(crate::emoji::SYMBOLS[0].to_string()));
+        let mut e = test_engine();
+        type_str(&mut e, "v");
+        assert_eq!(e.select(1), Action::Update);
+        assert_eq!(e.candidates()[0].text, crate::emoji::EMOJIS[0]);
+    }
+
+    #[test]
+    fn emoji_suggestion_inserted_third() {
+        let mut b = crate::lexicon::Builder::new();
+        b.insert("开心", &s("kai xin"), 900_000);
+        b.insert("开", &s("kai"), 500_000);
+        b.insert("心", &s("xin"), 500_000);
+        let lex = std::sync::Arc::new(b.finish());
+        let mut e = Engine::new(lex, Options::default());
+        type_str(&mut e, "kaixin");
+        assert_eq!(e.candidates()[0].text, "开心");
+        assert!(e.candidates().iter().any(|c| c.text == "😊"));
+    }
+
+    #[test]
+    fn associations_after_commit() {
+        let mut b = crate::lexicon::Builder::new();
+        b.insert("我", &s("wo"), 600_000);
+        b.insert("爱", &s("ai"), 500_000);
+        b.insert("你", &s("ni"), 500_000);
+        b.insert("饿", &s("e"), 400_000);
+        b.set_bigrams(vec![
+            (crate::lexicon::bigram_hash("我", "爱"), 1.5),
+            (crate::lexicon::bigram_hash("我", "饿"), 0.5),
+        ]);
+        let lex = std::sync::Arc::new(b.finish());
+        let mut e = Engine::new(lex, Options { associate: true, ..Options::default() });
+        type_str(&mut e, "wo");
+        let _ = e.select(0);
+        assert!(e.has_associations());
+        assert_eq!(e.start_associations(), Action::Update);
+        assert_eq!(e.candidates()[0].text, "爱");
+        assert_eq!(e.commit_current(), Action::Commit("爱".into()));
     }
 
     #[test]

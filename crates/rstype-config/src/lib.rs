@@ -97,6 +97,7 @@ pub struct Config {
     pub shift_toggle: ShiftToggle,
     pub toggle_key: String,
     pub emoji_suggest: bool,
+    pub associate: bool,
     pub theme_mode: ThemeMode,
     pub accent_color: AccentColor,
     pub candidate_font_size: u8,
@@ -131,6 +132,7 @@ impl Default for Config {
             shift_toggle: ShiftToggle::Both,
             toggle_key: String::new(),
             emoji_suggest: true,
+            associate: false,
             theme_mode: ThemeMode::System,
             accent_color: AccentColor::Green,
             candidate_font_size: 16,
@@ -318,6 +320,7 @@ impl Config {
             }
             "ToggleKey" => self.toggle_key = val.to_string(),
             "EmojiSuggest" => b!(emoji_suggest),
+            "Associate" => b!(associate),
             "ThemeMode" => {
                 self.theme_mode = match val {
                     "System" => ThemeMode::System,
@@ -442,6 +445,7 @@ impl Config {
         ));
         s.push_str(&format!("ToggleKey={}\n", self.toggle_key));
         s.push_str(&format!("EmojiSuggest={}\n", b(self.emoji_suggest)));
+        s.push_str(&format!("Associate={}\n", b(self.associate)));
         s.push_str(&format!(
             "ThemeMode={}\n",
             match self.theme_mode {
@@ -495,6 +499,12 @@ impl Config {
             candidate_layout: self.candidate_layout,
             fuzzy_enabled: self.fuzzy,
             fuzzy: self.fuzzy_groups,
+            typo_correction: self.typo_correction,
+            date_time: self.date_time,
+            calculator: self.calculator,
+            toolbar: self.toolbar,
+            associate: self.associate,
+            emoji_suggest: self.emoji_suggest,
             ..Options::default()
         }
     }
