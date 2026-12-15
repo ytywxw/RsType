@@ -15,6 +15,7 @@ use rstype_config::Config;
 use rstype_core::lexicon::Lexicon;
 use rstype_core::paths;
 use rstype_core::syllable;
+use rstype_core::engine::ClipEntry;
 use rstype_core::{Action, CandidateKind, Engine, Phrases, UserModel};
 
 const ACTION_NOT_HANDLED: u32 = 0;
@@ -33,6 +34,8 @@ pub struct RsEngine {
     /// 自定义切中英快捷键（rstype.conf 的 ToggleKey，如 "Ctrl+Shift+Space"；空=只用 Shift）。
     toggle_key: CString,
     user_path: PathBuf,
+    clipboard_path: PathBuf,
+    clipboard_retention_days: u64,
     data_dir: Option<PathBuf>,
     lexicon: Arc<Lexicon>,
     preedit_cache: CString,
@@ -146,6 +149,106 @@ fn load_lexicon(data_dir: Option<&Path>) -> Arc<Lexicon> {
     Arc::new(demo_lexicon())
 }
 
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn encode_clip_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn decode_clip_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('\\') => out.push('\\'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+fn load_clipboard_history(path: &Path, retention_days: u64) -> Vec<ClipEntry> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let now = now_unix();
+    let max_age = retention_days.saturating_mul(86400);
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if line.trim().is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.splitn(3, '\t');
+        let flag = parts.next().unwrap_or("u");
+        let ts = parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(now);
+        let body = parts.next().unwrap_or("");
+        if body.is_empty() {
+            continue;
+        }
+        let pinned = flag == "p";
+        if !pinned && max_age > 0 && now > ts && now - ts > max_age {
+            continue;
+        }
+        let text = decode_clip_text(body);
+        if text.is_empty() || text.chars().count() > 2000 {
+            continue;
+        }
+        out.push(ClipEntry { text, pinned, ts });
+    }
+    out
+}
+
+fn save_clipboard_history(rs: &RsEngine) -> std::io::Result<()> {
+    let path = &rs.clipboard_path;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut out = String::from("# RsType clipboard history (local only; p=pinned)\n");
+    for e in rs.engine.clipboard_entries() {
+        out.push_str(if e.pinned { "p" } else { "u" });
+        out.push('\t');
+        out.push_str(&e.ts.to_string());
+        out.push('\t');
+        out.push_str(&encode_clip_text(&e.text));
+        out.push('\n');
+    }
+    let tmp = path.with_extension("tmp");
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(out.as_bytes())?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
 impl RsEngine {
     fn refresh(&mut self) {
         self.preedit_cache = cstring(&self.engine.preedit());
@@ -192,6 +295,13 @@ impl RsEngine {
         self.engine.set_phrases(phrases);
         let user = UserModel::load(&self.user_path);
         *self.engine.user_mut() = user;
+        self.clipboard_retention_days = cfg.clipboard_retention_days as u64;
+        if cfg.clipboard_history {
+            let entries = load_clipboard_history(&self.clipboard_path, self.clipboard_retention_days);
+            self.engine.set_clipboard_entries(entries);
+        } else {
+            self.engine.clear_clipboard();
+        }
         // 词库文件若已更新（mtime/大小变化），这里会重新加载并热替换
         let lexicon = load_lexicon(self.data_dir.as_deref());
         self.lexicon = lexicon.clone();
@@ -235,9 +345,17 @@ pub unsafe extern "C" fn rstype_engine_new(
             .clone()
             .map(|d| d.join("phrases.tsv"))
             .unwrap_or_else(paths::phrases_path);
-        let engine = Engine::new(lexicon.clone(), cfg.to_options())
+        let clipboard_path = data_dir
+            .clone()
+            .map(|d| d.join("clipboard.tsv"))
+            .unwrap_or_else(paths::clipboard_history_path);
+        let clipboard_retention_days = cfg.clipboard_retention_days as u64;
+        let mut engine = Engine::new(lexicon.clone(), cfg.to_options())
             .with_user(UserModel::load(&user_path))
             .with_phrases(Phrases::load(&phrases_path));
+        if cfg.clipboard_history {
+            engine.set_clipboard_entries(load_clipboard_history(&clipboard_path, clipboard_retention_days));
+        }
         let shift_toggle = shift_toggle_mode(&cfg);
         let punctuation_style = punctuation_style_mode(&cfg);
         let toggle_key = cstring(&cfg.toggle_key);
@@ -250,6 +368,8 @@ pub unsafe extern "C" fn rstype_engine_new(
             show_status_bar,
             toggle_key,
             user_path,
+            clipboard_path,
+            clipboard_retention_days,
             data_dir,
             lexicon,
             preedit_cache: CString::new("").unwrap(),
@@ -752,8 +872,76 @@ pub unsafe extern "C" fn rstype_add_clipboard_item(e: *mut RsEngine, text: *cons
         let rs = unsafe { &mut *e };
         let t = unsafe { CStr::from_ptr(text) }.to_string_lossy();
         rs.engine.add_clipboard_item(&t);
+        let _ = save_clipboard_history(rs);
         rs.refresh();
     }));
+}
+
+/// 清空剪贴板历史并落盘。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_clear_clipboard_history(e: *mut RsEngine) -> u32 {
+    let rs = engine_mut!(e);
+    ffi_guard!(ACTION_NOT_HANDLED, {
+        rs.engine.clear_clipboard();
+        let _ = save_clipboard_history(rs);
+        rs.refresh();
+        ACTION_UPDATE
+    })
+}
+
+/// 在剪贴板面板中切换当前候选置顶状态（Ctrl+P）。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_toggle_pin_current(e: *mut RsEngine) -> u32 {
+    let rs = engine_mut!(e);
+    ffi_guard!(ACTION_NOT_HANDLED, {
+        let a = rs.engine.toggle_pin_current();
+        if a != Action::NotHandled {
+            let _ = save_clipboard_history(rs);
+        }
+        rs.apply_action(a)
+    })
+}
+
+/// 第 index 个候选是否为置顶剪贴板条目。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_candidate_pinned(e: *mut RsEngine, index: u32) -> u32 {
+    if e.is_null() {
+        return 0;
+    }
+    let rs = unsafe { &*e };
+    let Some(c) = rs.engine.candidates().get(index as usize) else {
+        return 0;
+    };
+    rs.engine.clipboard_item_pinned(&c.text) as u32
+}
+
+/// 切换候选展开面板（18 条网格）。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_set_expanded(e: *mut RsEngine, expanded: u32) -> u32 {
+    let rs = engine_mut!(e);
+    ffi_guard!(ACTION_NOT_HANDLED, {
+        let a = rs.engine.set_expanded(expanded != 0);
+        rs.apply_action(a)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rstype_is_expanded(e: *mut RsEngine) -> u32 {
+    if e.is_null() {
+        return 0;
+    }
+    unsafe { &*e }.engine.is_expanded() as u32
+}
+
+/// 运行时切换标点全角/半角（0 全角，1 半角），供状态栏动作使用。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_set_punctuation_style(e: *mut RsEngine, style: u32) -> u32 {
+    if e.is_null() {
+        return 0;
+    }
+    let rs = unsafe { &mut *e };
+    rs.punctuation_style = style % 2;
+    rs.punctuation_style
 }
 
 /// 保存用户词库。
@@ -801,6 +989,29 @@ mod tests {
             assert_eq!(rstype_is_composing(e), 0);
             rstype_engine_free(e);
         }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn clipboard_history_roundtrip_and_retention() {
+        assert_eq!(decode_clip_text(&encode_clip_text("a\nb\t\\c")), "a\nb\t\\c");
+        let tmp = std::env::temp_dir().join(format!("rstype-clip-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let path = tmp.join("clipboard.tsv");
+        let now = now_unix();
+        let old = now.saturating_sub(10 * 86400);
+        std::fs::write(
+            &path,
+            format!(
+                "u\t{now}\t第一行\\n第二行\nu\t{old}\t过期条目\np\t{old}\t置顶旧条目\n"
+            ),
+        )
+        .unwrap();
+        let entries = load_clipboard_history(&path, 7);
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        assert_eq!(entries[0].text, "第一行\n第二行");
+        assert!(entries.iter().any(|e| e.pinned && e.text == "置顶旧条目"));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

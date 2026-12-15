@@ -1,0 +1,106 @@
+--- a/src/lib/fcitx/candidatelist.h
++++ b/src/lib/fcitx/candidatelist.h
+@@ -26,7 +26,7 @@
+ 
+ class CandidateListPrivate;
+ 
+-enum class CandidateLayoutHint { NotSet, Vertical, Horizontal };
++enum class CandidateLayoutHint { NotSet, Vertical, Horizontal, Grid };
+ 
+ class CandidateWordPrivate;
+ 
+--- a/src/ui/classic/inputwindow.cpp	2026-12-15 17:29:16.263496507 +0800
++++ b/src/ui/classic/inputwindow.cpp	2026-12-15 17:24:01.892284207 +0800
+@@ -447,9 +447,12 @@
+     } else if (layoutHint_ == CandidateLayoutHint::Horizontal) {
+         vertical = false;
+     }
++    const bool grid = layoutHint_ == CandidateLayoutHint::Grid;
+ 
+     size_t wholeH = 0;
+     size_t wholeW = 0;
++    size_t maxCellW = 0;
++    size_t maxCellH = 0;
+     for (size_t i = 0; i < nCandidates_; i++) {
+         size_t candidateW = 0;
+         size_t candidateH = 0;
+@@ -467,7 +470,10 @@
+         }
+         candidateW += extraW;
+ 
+-        if (vertical) {
++        if (grid) {
++            updateIfLarger(maxCellW, candidateW);
++            updateIfLarger(maxCellH, candidateH);
++        } else if (vertical) {
+             wholeH += candidateH;
+             updateIfLarger(wholeW, candidateW);
+         } else {
+@@ -475,6 +481,13 @@
+             updateIfLarger(wholeH, candidateH);
+         }
+     }
++    if (grid) {
++        // 6 列网格：每页最多 18 条（6×3）
++        const size_t cols = std::min<size_t>(6, std::max<size_t>(1, nCandidates_));
++        const size_t rows = (nCandidates_ + cols - 1) / cols;
++        wholeW = maxCellW * cols;
++        wholeH = maxCellH * rows;
++    }
+     updateIfLarger(width, wholeW);
+     candidatesHeight_ = wholeH;
+     height += wholeH;
+@@ -561,6 +574,27 @@
+     candidateRegions_.reserve(nCandidates_);
+     size_t wholeW = 0;
+     size_t wholeH = 0;
++    const bool grid = layoutHint_ == CandidateLayoutHint::Grid;
++    int gridCellW = 0;
++    int gridCellH = 0;
++    if (grid) {
++        int maxW = 0;
++        int maxH = 0;
++        for (size_t i = 0; i < nCandidates_; i++) {
++            int lw = labelLayouts_[i].characterCount() ? labelLayouts_[i].width() : 0;
++            int lh = labelLayouts_[i].characterCount() ? fontHeight * labelLayouts_[i].size() : 0;
++            int cw = candidateLayouts_[i].characterCount() ? candidateLayouts_[i].width() : 0;
++            int ch = candidateLayouts_[i].characterCount() ? fontHeight * candidateLayouts_[i].size() : 0;
++            maxW = std::max(maxW, lw + cw);
++            maxH = std::max(maxH, std::max({fontHeight, lh, ch}));
++        }
++        gridCellW = maxW + extraW;
++        gridCellH = maxH + extraH;
++        const size_t cols = 6;
++        const size_t rows = (nCandidates_ + cols - 1) / cols;
++        wholeW = static_cast<size_t>(gridCellW) * cols;
++        wholeH = static_cast<size_t>(gridCellH) * rows;
++    }
+ 
+     // size of text = textMargin + actual text size.
+     // HighLight = HighLight margin + TEXT.
+@@ -569,7 +603,13 @@
+     for (size_t i = 0; i < nCandidates_; i++) {
+         int x;
+         int y;
+-        if (vertical) {
++        if (grid) {
++            const size_t cols = 6;
++            const size_t col = i % cols;
++            const size_t row = i / cols;
++            x = static_cast<int>(col) * gridCellW;
++            y = currentHeight + static_cast<int>(row) * gridCellH;
++        } else if (vertical) {
+             x = 0;
+             y = currentHeight + wholeH;
+         } else {
+@@ -591,7 +631,9 @@
+             candidateH = fontHeight * candidateLayouts_[i].size();
+         }
+         int vheight;
+-        if (vertical) {
++        if (grid) {
++            vheight = std::max({fontHeight, labelH, candidateH});
++        } else if (vertical) {
+             vheight = std::max({fontHeight, labelH, candidateH});
+             wholeH += vheight + extraH;
+         } else {

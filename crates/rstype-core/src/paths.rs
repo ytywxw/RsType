@@ -65,6 +65,14 @@ pub fn phrases_path() -> PathBuf {
     }
 }
 
+/// 剪贴板历史文件路径。
+pub fn clipboard_history_path() -> PathBuf {
+    match env_dir("RSTYPE_CLIPBOARD_HISTORY") {
+        Some(p) => p,
+        None => data_dir().join("clipboard.tsv"),
+    }
+}
+
 /// 用户词频文件路径。
 pub fn user_model_path() -> PathBuf {
     match env_dir("RSTYPE_USER_MODEL") {

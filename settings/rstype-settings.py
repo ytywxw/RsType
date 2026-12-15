@@ -85,6 +85,7 @@ DEFAULT_RSTYPE = {
     "EmojiSuggest": "True",
     "ShowStatusBar": "True",
     "ClipboardHistory": "True",
+    "ClipboardRetentionDays": "7",
     "Fuzzy": "True",
     "FuzzyZh": "True",
     "FuzzyCh": "True",
@@ -788,6 +789,25 @@ class SettingsWindow(QtWidgets.QWidget):
             self.feature_checks[key] = cb
             grid.addWidget(cb, i // 2, i % 2)
         cl.addLayout(grid)
+        self._add_separator(cl)
+        self.stepper_clip_days = Stepper(1, 90, 7)
+        self.stepper_clip_days.changed.connect(self._on_clipboard_retention)
+        self._add_row(cl, "剪贴板保留天数", "", self.stepper_clip_days)
+        self._add_separator(cl)
+        clip_box = QtWidgets.QWidget()
+        cbl = QtWidgets.QHBoxLayout(clip_box)
+        cbl.setContentsMargins(0, 0, 0, 0)
+        cbl.setSpacing(10)
+        clip_tip = QtWidgets.QLabel("剪贴板历史仅保存在本机，最多 50 条，Ctrl+P 可在 v 剪贴板面板置顶；不联网、不上传。")
+        clip_tip.setObjectName("hint")
+        clip_tip.setWordWrap(True)
+        cbl.addWidget(clip_tip, 1)
+        btn_clear_clip = QtWidgets.QPushButton("清空剪贴板历史")
+        btn_clear_clip.setObjectName("danger")
+        btn_clear_clip.setCursor(QtCore.Qt.PointingHandCursor)
+        btn_clear_clip.clicked.connect(self._on_clear_clipboard)
+        cbl.addWidget(btn_clear_clip)
+        cl.addWidget(clip_box)
 
         cl = self._new_card(lay, "模糊音")
         self.chk_fuzzy = QtWidgets.QCheckBox("启用模糊音")
@@ -1051,6 +1071,15 @@ class SettingsWindow(QtWidgets.QWidget):
                 cb.blockSignals(True)
                 cb.setChecked(self.cfg.get(key, DEFAULT_RSTYPE.get(key, "False")) != "False")
                 cb.blockSignals(False)
+        if hasattr(self, "stepper_clip_days"):
+            try:
+                days = int(self.cfg.get("ClipboardRetentionDays", "7"))
+            except ValueError:
+                days = 7
+            days = max(1, min(90, days))
+            self.stepper_clip_days._value = days
+            self.stepper_clip_days.lbl.setText(str(days))
+            self.stepper_clip_days._update_buttons()
         if hasattr(self, "chk_fuzzy"):
             self.chk_fuzzy.blockSignals(True)
             self.chk_fuzzy.setChecked(self.cfg.get("Fuzzy", "True") != "False")
@@ -1165,6 +1194,22 @@ class SettingsWindow(QtWidgets.QWidget):
         write_ini_keys(rstype_conf_path(), {key: val})
         reload_addon("rstype")
         self._toast("已保存并生效")
+
+    def _on_clipboard_retention(self, value):
+        self.cfg["ClipboardRetentionDays"] = str(value)
+        write_ini_keys(rstype_conf_path(), {"ClipboardRetentionDays": str(value)})
+        reload_addon("rstype")
+        self._toast(f"剪贴板保留 {value} 天")
+
+    def _on_clear_clipboard(self):
+        path = data_dir() / "clipboard.tsv"
+        try:
+            if path.exists():
+                path.unlink()
+        except OSError:
+            pass
+        reload_addon("rstype")
+        self._toast("已清空剪贴板历史")
 
     def _on_fuzzy_enabled(self, state):
         val = "True" if state == QtCore.Qt.Checked else "False"

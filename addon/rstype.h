@@ -60,6 +60,12 @@ uint32_t rstype_start_associations(RsEngine *e);
 uint32_t rstype_open_v_panel(RsEngine *e, uint32_t which);
 uint32_t rstype_clipboard_history(RsEngine *e);
 void rstype_add_clipboard_item(RsEngine *e, const char *text);
+uint32_t rstype_clear_clipboard_history(RsEngine *e);
+uint32_t rstype_toggle_pin_current(RsEngine *e);
+uint32_t rstype_candidate_pinned(RsEngine *e, uint32_t index);
+uint32_t rstype_set_expanded(RsEngine *e, uint32_t expanded);
+uint32_t rstype_is_expanded(RsEngine *e);
+uint32_t rstype_set_punctuation_style(RsEngine *e, uint32_t style);
 
 #ifdef __cplusplus
 }

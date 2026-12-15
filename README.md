@@ -65,14 +65,17 @@ M0 技术验证完成，v0.1 MVP 的"能日用"主干已跑通：**在银河麒�
 - **以词定字**：组合中按 `[` 上屏当前选中候选的首字，按 `]` 上屏尾字（`nihao[` → 你，`nihao]` → 好）。
 - **忘词**：组合中 `Ctrl+Delete` 删除当前候选（及整句分词）的用户学习记录并立即落盘，之后恢复词库默认排序。
 - **日期时间 / 计算器**：`riqi` 首候选 `2026年12月15日`（另有 `2026-12-15`、`2026/12/15`），`shijian` 给出当前时间，`xingqi` 给出星期；`v` 面板中数字键用于选分类，按 `=` 或运算符 / `(` / `.` 进入计算器表达式（如 `v=1+2*3` → `7`，`v(1+2)*3` → `9`，支持 `+ - * / % ( )` 与小数，空格上屏）；`DateTime`/`Calculator` 可分别关闭。
-- **emoji 推荐**：`EmojiSuggest=True`（默认开），多字词候选第三位按关键词推荐一个 emoji（如 `kaixin → 开心 / 😊`），单字不推荐；`Super+.` 直接打开表情面板。
-- **`v` 工具栏**：输入 `v` 显示「符号 / 表情 / 常用语 / 剪贴板」分类面板，**数字键直接选择分类**（`1 符号`、`2 表情`、`3 常用语`、`4 剪贴板`），空格/方向键/鼠标同样可用；进入「符号/表情」后继续输入字母即可按中文/拼音/英文关键词搜索（如 `vdunhao → 、`、`vxiao → 😄`）；选「常用语」插入自定义短语；选「剪贴板」可翻页选择上屏；`ClipboardHistory=True` 默认开启，按 `v` 时读取当前系统剪贴板，保留最近 20 条仅内存的文本历史（不落盘）；候选条对超长剪贴板文本只显示前 28 字 + `…`，上屏仍输出完整内容。
+- **emoji 推荐 / 符号库**：`EmojiSuggest=True`（默认开），多字词候选第三位按关键词推荐一个 emoji（如 `kaixin → 开心 / 😊`），单字不推荐；`Super+.` 直接打开表情面板。内置符号/表情库已大幅扩充（约 270 个符号、980 个 emoji：常用标点、数学、希腊字母、箭头、序号、货币、制表符、分数等），支持中文/拼音/英文关键词搜索。
+- **`v` 工具栏**：输入 `v` 显示分类面板，顺序对齐微信输入法：`1 计算`、`2 剪贴板`、`3 常用语`、`4 表情`、`5 符号`（关闭对应功能会自动隐藏该项；数字键/空格/方向键/鼠标均可选择）。选 `1 计算` 后进入计算器模式，后续数字/运算符直接入算式（如 `v1` 后输入 `55+15` → `70`）；也兼容直接输入 `v=1+2*3` 或 `v(1+2)*3`。进入「符号/表情」后继续输入字母即可按中文/拼音/英文关键词搜索（如 `vdunhao → 、`、`vxiao → 😄`、`valpha → α`）。
 - **联想**：`Associate=True`（默认开启，设置页可关）。上屏一个词后按 `Tab` 显示基于词库词二元语法的后续词（如 `wo` 选「我」后按 `Tab` 给出「爱 / 是 / 觉得」等），数字/空格选择继续上屏，Esc 关闭。
-- **状态栏**：`ShowStatusBar=True`（默认开）。在 fcitx5 classicui 托盘状态区/菜单提供「中 / 英」切换动作并随全局中英文状态更新，托盘右键菜单可见；可在设置页关闭。（切换后不再主动刷新状态区，避免 classicui 托盘菜单下次右键立即收起。）
+- **剪贴板历史**：`ClipboardHistory=True` 默认开启。按 `v` 时读取当前系统剪贴板，最多保存 50 条、按 `ClipboardRetentionDays`（默认 7 天，1–90 天）自动清理过期记录；本地落盘到 `~/.local/share/rstype/clipboard.tsv`（仅本机、不联网、不上传，设置页可一键清空）。在「剪贴板」面板中 `Ctrl+P` 切换置顶（显示 `★`，置顶条目不随数量/天数淘汰）；候选条对超长或多行文本只显示前 28 字 + `…`（换行转空格），上屏仍输出完整内容。
+- **状态栏**：`ShowStatusBar=True`（默认开）。在 fcitx5 状态区/托盘菜单提供「中 / 英」切换和「全角标点 / 半角标点」切换两个动作，随全局状态更新；可在设置页关闭。（点击后只更新动作文本，不触发状态区重建，避免托盘菜单下次右键立即收起。）
+- **候选展开面板**：组合中按 `↓` 把当前一页候选展开为 6 列网格（每页 18 条，classicui 补丁支持 `CandidateLayoutHint::Grid`）；展开状态下 `↑/↓` 或翻页键翻页，`Esc` 先收起面板（不清空输入），再次 `Esc` 才取消组合。
+- **分段上屏与半成品**：选中前缀候选（`consumed < 输入长度`）时上屏该词并把剩余拼音留在组合中继续出候选（如 `beijingdaxue` 选「北京」后继续显示「大学」）；半成品输入（`zhongg`、`beijingd`、`kaishicaid`）继续按整词补全与首词候选排序，且展开面板状态在分段上屏后自动收起。
 
 ## 设置窗口
 
-命令行运行 `rstype-settings`（或应用菜单里的「RsType 设置」，或托盘右键「配置」），卡片式简约风格，打开时居中于当前屏幕；无边框窗口 + 自绘透明标题栏（与侧栏/内容背景融为一体，可拖动，右上角最小化/关闭）；滚动区完全隐藏滚动条（滚轮/触控板滚动）；输入页新增「功能」开关（错键还原/表情推荐/日期时间/v 工具栏/计算器/联想/状态栏/剪贴板历史）与「模糊音」总开关 + 16 组独立开关；四个页面：
+命令行运行 `rstype-settings`（或应用菜单里的「RsType 设置」，或托盘右键「配置」），卡片式简约风格，打开时居中于当前屏幕；无边框窗口 + 自绘透明标题栏（与侧栏/内容背景融为一体，可拖动，右上角最小化/关闭）；滚动区完全隐藏滚动条（滚轮/触控板滚动）；输入页新增「功能」开关（错键还原/表情推荐/日期时间/v 工具栏/计算器/联想/状态栏/剪贴板历史）、剪贴板保留天数与「清空剪贴板历史」按钮（含本地隐私提示）及「模糊音」总开关 + 16 组独立开关；四个页面：
 
 - **输入**：每页候选个数（3–9）、候选排列（横排 / 竖排）、单按 Shift 切中英（左右 Shift / 仅左 / 仅右 / 关闭）、中文标点样式（全角 / 半角）、自定义切中英快捷键、用户词频学习与「清空学习记录」；
 - **外观**：候选窗浅色 / 暗色主题切换（实时预览，写入 classicui 主题并立即下发）；
@@ -241,7 +244,7 @@ tools/e2e/       sd-bus 端到端测试客户端
 tools/eval/      排序回归评测集（cases.tsv）
 settings/        PyQt5 设置窗口（rstype-settings）
 scripts/         e2e-dbus-test.sh、eval-cases.sh、install-dev.sh、switch-desktop.sh、fetch-lexicon.sh、fetch-corpus.sh、annotate-tencent.py
-patches/         fcitx5 5.1.12 补丁（classicui 菜单指针抓取泄漏、候选窗位置冻结、ukui-menu 不冻结位置、fcitx4/dbus 前端 commitString 立即 flush、notificationitem 托盘菜单打开期间不发 LayoutUpdated）
+patches/         fcitx5 5.1.12 补丁（classicui 菜单指针抓取泄漏、候选窗位置冻结、ukui-menu 不冻结位置、classicui 6 列网格候选展开、fcitx4/dbus 前端 commitString 立即 flush、notificationitem 托盘菜单打开期间不发 LayoutUpdated）
 data/            词库快照输出目录（*.bin 不入库）
 docs/            产品规划、M0 验证报告
 ```
@@ -252,7 +255,7 @@ docs/            产品规划、M0 验证报告
 常用语：`~/.local/share/rstype/phrases.tsv`（`编码<TAB>词[<TAB>权重]`，支持 `\n` 换行、简拼匹配）。
 用户词库：`~/.local/share/rstype/user.tsv`（自动生成，30 天衰减）。
 
-当前生效的配置项：`PageSize`（3–9）、`CandidateLayout`（横排/竖排）、`ShiftToggle`（Both/Left/Right/Off）、`PunctuationStyle`（Fullwidth/Halfwidth）、`ToggleKey`（自定义切中英快捷键，空=仅 Shift）、`ThemeMode`（外观页）、`OfflineMode`（单机模式，默认 `True`）、`TypoCorrection`（错键还原，默认 `True`）、`Fuzzy` + 16 组 `Fuzzy*`（模糊音默认开启，默认组与微信一致：平翘舌 3 组 + 前后鼻音 5 组开，其余关）、`DateTime`/`Calculator`/`Toolbar`/`EmojiSuggest`/`Associate`（联想）/`ShowStatusBar`（状态栏动作）/`ClipboardHistory`（剪贴板历史）均默认 `True`。
+当前生效的配置项：`PageSize`（3–9）、`CandidateLayout`（横排/竖排）、`ShiftToggle`（Both/Left/Right/Off）、`PunctuationStyle`（Fullwidth/Halfwidth）、`ToggleKey`（自定义切中英快捷键，空=仅 Shift）、`ThemeMode`（外观页）、`OfflineMode`（单机模式，默认 `True`）、`TypoCorrection`（错键还原，默认 `True`）、`Fuzzy` + 16 组 `Fuzzy*`（模糊音默认开启，默认组与微信一致：平翘舌 3 组 + 前后鼻音 5 组开，其余关）、`DateTime`/`Calculator`/`Toolbar`/`EmojiSuggest`/`Associate`（联想）/`ShowStatusBar`（状态栏动作）/`ClipboardHistory`（剪贴板历史，默认 `True`）、`ClipboardRetentionDays`（剪贴板保留天数，默认 7，1–90）。
 其余规划中的键已能读写并被保留，随着功能实现逐步生效。用户词库/配置文件均采用「写临时文件 → fsync → 原子 rename」保存，避免异常退出/断电损坏。
 
 ## 许可

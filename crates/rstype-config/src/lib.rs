@@ -91,6 +91,7 @@ pub struct Config {
     pub calculator: bool,
     pub toolbar: bool,
     pub clipboard_history: bool,
+    pub clipboard_retention_days: u32,
     pub select_keys: SelectKeys,
     pub input_scheme: InputScheme,
     pub shuangpin_scheme: ShuangpinScheme,
@@ -126,6 +127,7 @@ impl Default for Config {
             calculator: true,
             toolbar: true,
             clipboard_history: true,
+            clipboard_retention_days: 7,
             select_keys: SelectKeys::Off,
             input_scheme: InputScheme::Quanpin,
             shuangpin_scheme: ShuangpinScheme::Ziranma,
@@ -281,6 +283,12 @@ impl Config {
             "Calculator" => b!(calculator),
             "Toolbar" => b!(toolbar),
             "ClipboardHistory" => b!(clipboard_history),
+            "ClipboardRetentionDays" => {
+                self.clipboard_retention_days = val
+                    .parse::<u32>()
+                    .map(|v| v.clamp(1, 90))
+                    .unwrap_or(d.clipboard_retention_days);
+            }
             "SelectKeys" => {
                 self.select_keys = match val {
                     "Off" => SelectKeys::Off,
@@ -406,6 +414,7 @@ impl Config {
         s.push_str(&format!("Calculator={}\n", b(self.calculator)));
         s.push_str(&format!("Toolbar={}\n", b(self.toolbar)));
         s.push_str(&format!("ClipboardHistory={}\n", b(self.clipboard_history)));
+        s.push_str(&format!("ClipboardRetentionDays={}\n", self.clipboard_retention_days));
         s.push_str(&format!(
             "SelectKeys={}\n",
             match self.select_keys {
@@ -549,6 +558,7 @@ mod tests {
         assert!(d.fuzzy, "模糊音默认开启");
         assert!(d.associate, "联想默认开启");
         assert!(d.clipboard_history, "剪贴板历史默认开启");
+        assert_eq!(d.clipboard_retention_days, 7);
         assert_eq!(d.candidate_layout, CandidateLayout::Horizontal);
         let ini = d.to_ini();
         let parsed = Config::parse(&ini);

@@ -255,10 +255,19 @@ fn mixed_split<'a>(norm: &'a str, lex: &Lexicon) -> Option<(&'a str, &'a str)> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum VPanel {
     Menu,
+    Calc,
     Symbols,
     Emoji,
     Phrases,
     Clipboard,
+}
+
+/// 剪贴板历史条目（v 工具栏「剪贴板」面板）。
+#[derive(Clone, Debug)]
+pub struct ClipEntry {
+    pub text: String,
+    pub pinned: bool,
+    pub ts: u64,
 }
 
 pub struct Engine {
@@ -282,8 +291,17 @@ pub struct Engine {
     assoc_active: bool,
     /// v 工具栏当前面板。
     v_panel: VPanel,
-    /// v 工具栏剪贴板历史（仅内存，最新在前，最多 20 条）。
-    clipboard_items: Vec<String>,
+    /// v 工具栏剪贴板历史（按时间倒序保存，置顶优先展示；持久化由 FFI 负责）。
+    clipboard_items: Vec<ClipEntry>,
+    /// 候选展开面板（6 列网格）：临时放大每页候选数。
+    expanded: bool,
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 impl Engine {
@@ -304,6 +322,7 @@ impl Engine {
             assoc_active: false,
             v_panel: VPanel::Menu,
             clipboard_items: Vec::new(),
+            expanded: false,
         }
     }
 
@@ -391,7 +410,28 @@ impl Engine {
     }
 
     pub fn page_size(&self) -> usize {
-        self.options.clamped_page_size()
+        if self.expanded {
+            // 候选展开面板：6 列 × 3 行
+            18
+        } else {
+            self.options.clamped_page_size()
+        }
+    }
+
+    pub fn is_expanded(&self) -> bool {
+        self.expanded
+    }
+
+    /// 展开/收起候选面板；保持当前光标候选所在页。
+    pub fn set_expanded(&mut self, expanded: bool) -> Action {
+        if self.expanded == expanded {
+            return Action::Update;
+        }
+        self.expanded = expanded;
+        if !self.candidates.is_empty() {
+            self.page = self.cursor / self.page_size();
+        }
+        Action::Update
     }
 
     pub fn page_count(&self) -> usize {
@@ -423,10 +463,13 @@ impl Engine {
         if self.input.is_empty() {
             return String::new();
         }
-        // v 工具栏面板不显示预编辑；v 计算器显示原始表达式
+        // v 工具栏面板不显示预编辑；v 计算器只显示表达式本身
         if self.input.starts_with('v') {
             if self.input == "v" && self.options.toolbar {
                 return String::new();
+            }
+            if self.input.starts_with("v=") {
+                return self.input[2..].to_string();
             }
             if self.input.len() > 1 {
                 return self.input.clone();
@@ -517,6 +560,9 @@ impl Engine {
         while self.input.ends_with('\'') {
             self.input.pop();
         }
+        if self.input == "v" && self.options.toolbar {
+            self.v_panel = VPanel::Menu;
+        }
         if self.input.is_empty() {
             self.clear_state();
             self.candidates.clear();
@@ -548,14 +594,21 @@ impl Engine {
         let global = self.page * self.page_size() + index;
         // v 工具栏主菜单：选择分类而不是直接上屏
         if self.input == "v" && self.options.toolbar && self.v_panel == VPanel::Menu {
-            if let Some(c) = self.candidates.get(global) {
-                self.v_panel = match c.text.as_str() {
-                    "符号" => VPanel::Symbols,
-                    "表情" => VPanel::Emoji,
-                    "常用语" => VPanel::Phrases,
-                    "剪贴板" => VPanel::Clipboard,
-                    _ => VPanel::Menu,
-                };
+            if let Some(c) = self.candidates.get(global).cloned() {
+                match c.text.as_str() {
+                    "计算" => {
+                        // 对齐微信输入法：v1 进入计算模式，之后数字/运算符直接进算式
+                        self.v_panel = VPanel::Calc;
+                        self.input = "v=".to_string();
+                        self.recompute();
+                        return Action::Update;
+                    }
+                    "符号" => self.v_panel = VPanel::Symbols,
+                    "表情" => self.v_panel = VPanel::Emoji,
+                    "常用语" => self.v_panel = VPanel::Phrases,
+                    "剪贴板" => self.v_panel = VPanel::Clipboard,
+                    _ => self.v_panel = VPanel::Menu,
+                }
                 self.recompute();
                 return Action::Update;
             }
@@ -586,6 +639,7 @@ impl Engine {
             self.cursor = 0;
             self.page = 0;
             self.sentence_words.clear();
+            self.expanded = false;
             self.input = rest;
             self.recompute();
         } else {
@@ -711,6 +765,10 @@ impl Engine {
             1 => VPanel::Emoji,
             2 => VPanel::Phrases,
             3 => VPanel::Clipboard,
+            4 => {
+                self.input = "v=".to_string();
+                VPanel::Calc
+            }
             _ => VPanel::Menu,
         };
         self.recompute();
@@ -719,16 +777,84 @@ impl Engine {
 
     /// 向剪贴板历史加入一条文本（插件在打开 v 工具栏前读取系统剪贴板调用）。
     pub fn add_clipboard_item(&mut self, text: &str) {
+        self.add_clipboard_item_at(text, now_unix());
+    }
+
+    pub fn add_clipboard_item_at(&mut self, text: &str, ts: u64) {
         let t = text.trim_end_matches(['\n', '\r']);
         if t.is_empty() || t.chars().count() > 2000 {
             return;
         }
-        self.clipboard_items.retain(|x| x != t);
-        self.clipboard_items.insert(0, t.to_string());
-        self.clipboard_items.truncate(20);
+        let old_pinned = self.clipboard_items.iter().find(|e| e.text == t).map(|e| e.pinned).unwrap_or(false);
+        self.clipboard_items.retain(|x| x.text != t);
+        self.clipboard_items.insert(0, ClipEntry { text: t.to_string(), pinned: old_pinned, ts });
+        // 最多 50 条，且尽量保留置顶条目
+        while self.clipboard_items.len() > 50 {
+            if let Some(pos) = self.clipboard_items.iter().rposition(|e| !e.pinned) {
+                self.clipboard_items.remove(pos);
+            } else {
+                self.clipboard_items.pop();
+            }
+        }
         if self.input == "v" && self.options.toolbar && self.v_panel == VPanel::Clipboard {
             self.recompute();
         }
+    }
+
+    pub fn clipboard_entries(&self) -> &[ClipEntry] {
+        &self.clipboard_items
+    }
+
+    pub fn set_clipboard_entries(&mut self, entries: Vec<ClipEntry>) {
+        self.clipboard_items = entries;
+        // 去重并按时间倒序；限制 50
+        let mut seen = HashSet::new();
+        self.clipboard_items.retain(|e| !e.text.is_empty() && seen.insert(e.text.clone()));
+        self.clipboard_items.sort_by(|a, b| b.pinned.cmp(&a.pinned).then_with(|| b.ts.cmp(&a.ts)));
+        self.clipboard_items.truncate(50);
+        if self.input == "v" && self.options.toolbar && self.v_panel == VPanel::Clipboard {
+            self.recompute();
+        }
+    }
+
+    pub fn clear_clipboard(&mut self) {
+        self.clipboard_items.clear();
+        if self.input == "v" && self.options.toolbar && self.v_panel == VPanel::Clipboard {
+            self.recompute();
+        }
+    }
+
+    pub fn clipboard_item_pinned(&self, text: &str) -> bool {
+        self.clipboard_items.iter().any(|e| e.text == text && e.pinned)
+    }
+
+    /// 在剪贴板面板中切换当前候选的置顶状态（Ctrl+P）。
+    pub fn toggle_pin_current(&mut self) -> Action {
+        if !(self.input == "v" && self.options.toolbar && self.v_panel == VPanel::Clipboard) {
+            return Action::NotHandled;
+        }
+        let Some(c) = self.candidates.get(self.cursor).cloned() else {
+            return Action::NotHandled;
+        };
+        let mut changed = false;
+        for e in &mut self.clipboard_items {
+            if e.text == c.text {
+                e.pinned = !e.pinned;
+                changed = true;
+                break;
+            }
+        }
+        if !changed {
+            return Action::NotHandled;
+        }
+        // 保持光标位置：按当前面板顺序找回来
+        let current_text = c.text;
+        self.recompute();
+        if let Some(idx) = self.candidates.iter().position(|x| x.text == current_text) {
+            self.cursor = idx;
+            self.page = self.cursor / self.page_size();
+        }
+        Action::Update
     }
 
     pub fn has_associations(&self) -> bool {
@@ -802,6 +928,7 @@ impl Engine {
         self.sentence_words.clear();
         self.assoc_active = false;
         self.v_panel = VPanel::Menu;
+        self.expanded = false;
     }
 
     // -----------------------------------------------------------------------
@@ -1091,12 +1218,20 @@ impl Engine {
     fn recompute_v_panel(&mut self) {
         let mut items: Vec<String> = match self.v_panel {
             VPanel::Menu => {
-                let mut items = vec!["符号".into(), "表情".into(), "常用语".into()];
+                // 对齐微信输入法：1 计算、2 剪贴板、3 常用语、4 表情、5 符号
+                let mut items = Vec::new();
+                if self.options.calculator {
+                    items.push("计算".into());
+                }
                 if self.options.clipboard_history {
                     items.push("剪贴板".into());
                 }
+                items.push("常用语".into());
+                items.push("表情".into());
+                items.push("符号".into());
                 items
             }
+            VPanel::Calc => Vec::new(),
             VPanel::Symbols => crate::emoji::SYMBOLS.iter().map(|s| (*s).to_string()).collect(),
             VPanel::Emoji => crate::emoji::EMOJIS.iter().map(|s| (*s).to_string()).collect(),
             VPanel::Phrases => {
@@ -1108,7 +1243,11 @@ impl Engine {
                     .map(|p| p.text.clone())
                     .collect()
             }
-            VPanel::Clipboard => self.clipboard_items.clone(),
+            VPanel::Clipboard => {
+                let mut items = self.clipboard_items.clone();
+                items.sort_by(|a, b| b.pinned.cmp(&a.pinned).then_with(|| b.ts.cmp(&a.ts)));
+                items.into_iter().map(|e| e.text).collect()
+            }
         };
         if items.is_empty() && self.v_panel == VPanel::Phrases {
             items = vec!["暂无常用语".into()];
@@ -1154,12 +1293,15 @@ impl Engine {
                 }
             }
             VPanel::Clipboard => {
-                for c in &self.clipboard_items {
-                    if c.to_lowercase().contains(&q) {
-                        push(c, &mut items);
+                let mut entries = self.clipboard_items.clone();
+                entries.sort_by(|a, b| b.pinned.cmp(&a.pinned).then_with(|| b.ts.cmp(&a.ts)));
+                for e in &entries {
+                    if e.text.to_lowercase().contains(&q) {
+                        push(&e.text, &mut items);
                     }
                 }
             }
+            VPanel::Calc => {}
             VPanel::Menu => {
                 for e in crate::emoji::search_emoji(&q) {
                     push(e, &mut items);
@@ -2314,7 +2456,7 @@ mod tests {
         let mut e = test_engine();
         type_str(&mut e, "v=1+2*3");
         assert_eq!(e.candidates()[0].text, "7");
-        assert_eq!(e.preedit(), "v=1+2*3");
+        assert_eq!(e.preedit(), "1+2*3");
         assert!(e.is_calc_mode());
     }
 
@@ -2326,8 +2468,9 @@ mod tests {
         );
         type_str(&mut e, "v");
         let names: Vec<String> = e.candidates().iter().map(|c| c.text.clone()).collect();
-        assert_eq!(names, vec!["符号", "表情", "常用语"]);
-        assert_eq!(e.select(0), Action::Update);
+        assert_eq!(names, vec!["计算", "常用语", "表情", "符号"]);
+        let sym_idx = names.iter().position(|x| x == "符号").unwrap();
+        assert_eq!(e.select(sym_idx), Action::Update);
         assert_eq!(e.candidates()[0].text, crate::emoji::SYMBOLS[0]);
         assert_eq!(e.select(0), Action::Commit(crate::emoji::SYMBOLS[0].to_string()));
         let mut e = Engine::new(
@@ -2335,7 +2478,7 @@ mod tests {
             Options { clipboard_history: false, ..Options::default() },
         );
         type_str(&mut e, "v");
-        assert_eq!(e.select(1), Action::Update);
+        assert_eq!(e.select(2), Action::Update); // 表情（计算/常用语/表情/符号）
         assert_eq!(e.candidates()[0].text, crate::emoji::EMOJIS[0]);
     }
 
@@ -2379,9 +2522,20 @@ mod tests {
         type_str(&mut e, "v");
         assert!(e.is_v_toolbar_menu());
         assert!(!e.is_calc_mode());
-        // 数字选择分类，不是输入到预编辑
-        assert_eq!(e.select(1), Action::Update);
+        // v1 选择「计算」分类 -> 进入计算器模式，后续数字/运算符直接进算式（对齐微信输入法）
+        assert_eq!(e.select(0), Action::Update);
+        assert!(e.is_calc_mode());
+        for ch in "55+15".chars() {
+            assert_eq!(e.process_char(ch), Action::Update);
+        }
+        assert_eq!(e.candidates()[0].text, "70");
+        assert_eq!(e.preedit(), "55+15");
+        // 数字也可选择其他分类（v4 表情）
+        let mut e = test_engine();
+        type_str(&mut e, "v");
+        assert_eq!(e.select(3), Action::Update); // 计算/剪贴板/常用语/表情/符号
         assert_eq!(e.candidates()[0].text, crate::emoji::EMOJIS[0]);
+        // 兼容旧写法 v=1+2*3
         let mut e = test_engine();
         type_str(&mut e, "v=1+2*3");
         assert!(e.is_calc_mode());
@@ -2417,7 +2571,9 @@ mod tests {
     fn v_search_and_clipboard_panel() {
         let mut e = test_engine();
         type_str(&mut e, "v");
-        assert_eq!(e.select(0), Action::Update); // 符号面板
+        let names: Vec<String> = e.candidates().iter().map(|c| c.text.clone()).collect();
+        let sym_idx = names.iter().position(|x| x == "符号").unwrap();
+        assert_eq!(e.select(sym_idx), Action::Update);
         type_str(&mut e, "dunhao");
         assert!(e.candidates().iter().any(|c| c.text == "、"), "{:?}", e.candidates().iter().map(|c| &c.text).collect::<Vec<_>>());
         let mut e = Engine::new(
@@ -2431,6 +2587,9 @@ mod tests {
         assert_eq!(e.select(idx), Action::Update);
         e.add_clipboard_item("剪贴板内容 A");
         assert_eq!(e.candidates()[0].text, "剪贴板内容 A");
+        // Ctrl+P 置顶
+        assert_eq!(e.toggle_pin_current(), Action::Update);
+        assert!(e.clipboard_item_pinned("剪贴板内容 A"));
         type_str(&mut e, "neirong");
         // 不应因输入字母破坏剪贴板搜索（v 搜索使用 input=vneirong）
         assert!(e.candidates().is_empty() || e.candidates().iter().any(|c| c.text.contains("A")));
@@ -2455,6 +2614,31 @@ mod tests {
             base_count
         );
         assert!(texts.contains(&"泥".to_string()), "{texts:?}");
+    }
+
+    #[test]
+    fn partial_prefix_selection_keeps_remaining_pinyin() {
+        let mut e = test_engine();
+        type_str(&mut e, "beijingdaxue");
+        // 选「北京」这一前缀候选，剩余 daxue 继续组合
+        let idx = e.candidates().iter().position(|c| c.text == "北京").unwrap();
+        let _ = e.goto_page(idx / e.page_size());
+        let _ = e.move_cursor((idx % e.page_size()) as isize);
+        assert_eq!(e.select(idx % e.page_size()), Action::Commit("北京".into()));
+        assert!(e.is_composing());
+        assert_eq!(e.candidates()[0].text, "大学");
+    }
+
+    #[test]
+    fn expand_panel_increases_page_size() {
+        let mut e = test_engine();
+        type_str(&mut e, "shi");
+        let normal = e.page_size();
+        assert_eq!(e.set_expanded(true), Action::Update);
+        assert_eq!(e.page_size(), 18);
+        assert!(e.is_expanded());
+        let _ = e.set_expanded(false);
+        assert_eq!(e.page_size(), normal);
     }
 
     #[test]

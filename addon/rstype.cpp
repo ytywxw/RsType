@@ -671,7 +671,22 @@ public:
             }
             syncStatusAction(ic);
         });
+        punctAction_.setShortText("全角标点");
+        punctAction_.setLongText("切换全角/半角标点");
+        punctAction_.setCheckable(true);
+        punctAction_.connect<SimpleAction::Activated>([this](InputContext *ic) {
+            punctOverrideSet_ = true;
+            punctHalf_ = !punctHalf_;
+            if (ic) {
+                auto it = states_.find(ic);
+                if (it != states_.end() && it->second && it->second->engine) {
+                    rstype_set_punctuation_style(it->second->engine, punctHalf_ ? 1 : 0);
+                }
+            }
+            syncStatusAction(ic);
+        });
         instance_->userInterfaceManager().registerAction("rstype-toggle-language", &langAction_);
+        instance_->userInterfaceManager().registerAction("rstype-toggle-punct", &punctAction_);
         instance_->watchEvent(
             EventType::InputContextDestroyed, EventWatcherPhase::Default,
             [this](Event &event) {
@@ -694,6 +709,7 @@ public:
     ~RsTypeEngine() override {
         states_.clear();
         instance_->userInterfaceManager().unregisterAction(&langAction_);
+        instance_->userInterfaceManager().unregisterAction(&punctAction_);
     }
 
     // fcitx5 的 ReloadAddonConfig("rstype") 会调用这里：设置窗口保存后立即重载配置/常用语/用户词库
@@ -707,7 +723,8 @@ public:
         // 注意：不要在这里遍历 states_ 去操作 statusArea。部分输入上下文可能已被销毁/切换，
         // 对其调用 statusArea()/addAction 会在设置窗口保存配置（ReloadAddonConfig）时触发段错误，
         // 导致 fcitx5 崩溃、已打开的 WorkBuddy 等 Electron 应用输入法连接失效。
-        langAction_.setShortText(english_ ? "英" : "中");
+        punctOverrideSet_ = false;
+        syncStatusAction(nullptr);
     }
 
     void syncStatusAction(InputContext *ic) {
@@ -715,6 +732,8 @@ public:
         // 只更新动作文本；不要在菜单点击回调里触发 StatusArea 刷新/重建，
         // 否则 classicui 托盘菜单在下次右键时会立即被收起。
         langAction_.setShortText(english_ ? "英" : "中");
+        punctAction_.setShortText(punctHalf_ ? "半角标点" : "全角标点");
+        punctAction_.setChecked(punctHalf_);
     }
 
     void keyEvent(const InputMethodEntry &entry, KeyEvent &keyEvent) override {
@@ -794,6 +813,15 @@ public:
             }
         }
 
+        // 剪贴板面板：Ctrl+P 切换当前条目的置顶状态
+        if (ctrl && !alt && !super && sym == FcitxKey_p && composing) {
+            uint32_t a = rstype_toggle_pin_current(st->engine);
+            if (a != RSTYPE_ACTION_NOT_HANDLED) {
+                applyAction(ic, st, a);
+                keyEvent.accept();
+                return;
+            }
+        }
         // 忘词：组合中 Ctrl+Delete 删除当前候选的学习记录
         if (ctrl && !alt && !super && sym == FcitxKey_Delete && composing) {
             uint32_t a = rstype_forget_current(st->engine);
@@ -892,6 +920,19 @@ public:
                     keyEvent.accept();
                     return;
                 }
+            }
+            // 候选展开面板：↓ 第一次展开为 6 列网格；展开状态下 Esc 收起而不清空输入
+            if (sym == FcitxKey_Down && !shift && !ctrl && !alt && !super &&
+                !rstype_is_expanded(st->engine)) {
+                applyAction(ic, st, rstype_set_expanded(st->engine, 1));
+                keyEvent.accept();
+                return;
+            }
+            if (sym == FcitxKey_Escape && !shift && !ctrl && !alt && !super &&
+                rstype_is_expanded(st->engine)) {
+                applyAction(ic, st, rstype_set_expanded(st->engine, 0));
+                keyEvent.accept();
+                return;
             }
             uint32_t action = RSTYPE_ACTION_NOT_HANDLED;
             bool handled = true;
@@ -1038,10 +1079,12 @@ public:
                 rstype_engine_reload(st->engine, nullptr);
                 if (rstype_show_status_bar(st->engine)) {
                     ic->statusArea().addAction(StatusGroup::InputMethod, &langAction_);
+                    ic->statusArea().addAction(StatusGroup::InputMethod, &punctAction_);
                 } else {
                     ic->statusArea().removeAction(&langAction_);
+                    ic->statusArea().removeAction(&punctAction_);
                 }
-                langAction_.setShortText(english_ ? "英" : "中");
+                syncStatusAction(ic);
             }
         }
     }
@@ -1167,7 +1210,8 @@ private:
 
     // 当前是否按 ASCII 半角形式输出配对符号（英文模式或设置半角标点）
     bool asciiPunct(const RsTypeState *st) const {
-        return english_ || rstype_punctuation_style(st->engine) != 0;
+        const bool half = punctOverrideSet_ ? punctHalf_ : (rstype_punctuation_style(st->engine) != 0);
+        return english_ || half;
     }
 
     void commitQuote(InputContext *ic, RsTypeState *st, bool doubleQ) {
@@ -1224,7 +1268,7 @@ private:
     }
 
     void commitPunct(InputContext *ic, RsTypeState *st, KeySym sym, bool numericContext) {
-        const bool half = rstype_punctuation_style(st->engine) != 0;
+        const bool half = punctOverrideSet_ ? punctHalf_ : (rstype_punctuation_style(st->engine) != 0);
         // 数字内的 . , : ; _ 始终半角（如 3.14 / 12:30 / 1,000）
         if (numericContext && isNumericPunct(sym)) {
             if (const char *p = mapPunctHalf(sym)) {
@@ -1309,8 +1353,11 @@ private:
     std::unordered_map<std::string, std::string> lastContextByProgram_;
     // 全局中英文状态：所有应用/输入框共享（任一应用单按 Shift 或 ToggleKey 切换后全局生效）
     bool english_ = false;
-    // 状态栏（托盘菜单）中的中/英切换动作
+    // 状态栏（托盘菜单）中的中/英切换与标点全半角动作
     SimpleAction langAction_;
+    SimpleAction punctAction_;
+    bool punctOverrideSet_ = false;
+    bool punctHalf_ = false;
     // 全角字符模式（Shift+Space 切换；默认半角：数字/字母等直接输出半角，中文标点仍按 PunctuationStyle）
     bool fullwidth_ = false;
 };
@@ -1346,9 +1393,13 @@ void RsTypeEngine::updateUI(InputContext *ic) {
     // 把全部候选放进列表，由 CommonCandidateList 分页：classicui 才能显示翻页箭头并响应鼠标翻页
     auto candidateList = std::make_unique<RsTypeCandidateList>(this, ic);
     candidateList->setPageSize(static_cast<int>(pageSize));
-    candidateList->setLayoutHint(rstype_candidate_layout(st->engine) == 1
-                                     ? CandidateLayoutHint::Vertical
-                                     : CandidateLayoutHint::Horizontal);
+    if (rstype_is_expanded(st->engine)) {
+        candidateList->setLayoutHint(CandidateLayoutHint::Grid);
+    } else {
+        candidateList->setLayoutHint(rstype_candidate_layout(st->engine) == 1
+                                         ? CandidateLayoutHint::Vertical
+                                         : CandidateLayoutHint::Horizontal);
+    }
     // 与微信输入法一致的纯数字序号（不显示「1.」点号），末尾留空格隔开候选词
     static const std::vector<std::string> kLabels = {"1 ", "2 ", "3 ", "4 ", "5 ",
                                                      "6 ", "7 ", "8 ", "9 "};
@@ -1359,7 +1410,11 @@ void RsTypeEngine::updateUI(InputContext *ic) {
         if (!text) {
             continue;
         }
-        candidateList->append<RsTypeCandidateWord>(this, i, displayCandidateText(text));
+        std::string shown = displayCandidateText(text);
+        if (rstype_candidate_pinned(st->engine, i)) {
+            shown = "★ " + shown;
+        }
+        candidateList->append<RsTypeCandidateWord>(this, i, shown);
     }
     if (!candidateList->empty()) {
         candidateList->setPage(static_cast<int>(page));
