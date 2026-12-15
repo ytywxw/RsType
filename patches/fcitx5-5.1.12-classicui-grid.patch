@@ -9,9 +9,99 @@
  
  class CandidateWordPrivate;
  
+--- a/src/ui/classic/inputwindow.h
++++ b/src/ui/classic/inputwindow.h
+@@ -80,14 +80,16 @@
+     void setFontDPI(int dpi);
+     void resizeCandidates(size_t n);
+     void appendText(std::string &s, PangoAttrList *attrList,
+-                    PangoAttrList *highlightAttrList, const Text &text);
++                    PangoAttrList *highlightAttrList, const Text &text,
++                    bool dim = false);
+     void insertAttr(PangoAttrList *attrList, TextFormatFlags format, int start,
+-                    int end, bool highlight) const;
++                    int end, bool highlight, bool dim = false) const;
+     void setTextToLayout(
+         InputContext *inputContext, PangoLayout *layout,
+         PangoAttrListUniquePtr *attrList,
+         PangoAttrListUniquePtr *highlightAttrList,
+-        std::initializer_list<std::reference_wrapper<const Text>> texts);
++        std::initializer_list<std::reference_wrapper<const Text>> texts,
++        bool dim = false);
+     void setTextToMultilineLayout(InputContext *inputContext,
+                                   MultilineLayout &layout, const Text &text);
+     int highlight() const;
 --- a/src/ui/classic/inputwindow.cpp
 +++ b/src/ui/classic/inputwindow.cpp
-@@ -437,7 +437,8 @@
+@@ -134,7 +134,7 @@
+ }
+ 
+ void InputWindow::insertAttr(PangoAttrList *attrList, TextFormatFlags format,
+-                             int start, int end, bool highlight) const {
++                             int start, int end, bool highlight, bool dim) const {
+     if (format & TextFormatFlag::Underline) {
+         auto *attr = pango_attr_underline_new(PANGO_UNDERLINE_SINGLE);
+         attr->start_index = start;
+@@ -164,6 +164,10 @@
+             ? parent_->theme().inputPanelHighlightText()
+             : (highlight ? parent_->theme().inputPanelHighlightCandidateText()
+                          : parent_->theme().inputPanelText());
++    if (dim) {
++        // auxDown 提示框（如 v1 计算器提示）弱化显示：降低不透明度，避免与输入文字抢视觉
++        color.setAlphaF(color.alphaF() * 0.55);
++    }
+     const auto scale = std::numeric_limits<uint16_t>::max();
+     auto *attr = pango_attr_foreground_new(
+         color.redF() * scale, color.greenF() * scale, color.blueF() * scale);
+@@ -200,7 +204,7 @@
+ 
+ void InputWindow::appendText(std::string &s, PangoAttrList *attrList,
+                              PangoAttrList *highlightAttrList,
+-                             const Text &text) {
++                             const Text &text, bool dim) {
+     for (size_t i = 0, e = text.size(); i < e; i++) {
+         auto start = s.size();
+         s.append(text.stringAt(i));
+@@ -209,9 +213,9 @@
+             continue;
+         }
+         const auto format = text.formatAt(i);
+-        insertAttr(attrList, format, start, end, false);
++        insertAttr(attrList, format, start, end, false, dim);
+         if (highlightAttrList) {
+-            insertAttr(highlightAttrList, format, start, end, true);
++            insertAttr(highlightAttrList, format, start, end, true, dim);
+         }
+     }
+ }
+@@ -248,7 +252,7 @@
+ void InputWindow::setTextToLayout(
+     InputContext *inputContext, PangoLayout *layout,
+     PangoAttrListUniquePtr *attrList, PangoAttrListUniquePtr *highlightAttrList,
+-    std::initializer_list<std::reference_wrapper<const Text>> texts) {
++    std::initializer_list<std::reference_wrapper<const Text>> texts, bool dim) {
+     auto *newAttrList = pango_attr_list_new();
+     if (attrList) {
+         // PangoAttrList does not have "clear()". So when we set new text,
+@@ -263,7 +267,7 @@
+     }
+     std::string line;
+     for (const auto &text : texts) {
+-        appendText(line, newAttrList, newHighlightAttrList, text);
++        appendText(line, newAttrList, newHighlightAttrList, text, dim);
+     }
+ 
+     const auto *entry = parent_->instance()->inputMethodEntry(inputContext);
+@@ -325,7 +329,7 @@
+ 
+     auto auxDown = instance->outputFilter(inputContext, inputPanel.auxDown());
+     setTextToLayout(inputContext, lowerLayout_.get(), nullptr, nullptr,
+-                    {auxDown});
++                    {auxDown}, true);
+ 
+     if (auto candidateList = inputPanel.candidateList()) {
+         // Count non-placeholder candidates.
+@@ -437,7 +441,8 @@
      }
      if (pango_layout_get_character_count(lowerLayout_.get())) {
          pango_layout_get_pixel_size(lowerLayout_.get(), &w, &h);
@@ -21,7 +111,7 @@
          updateIfLarger(width, w + extraW);
      }
  
-@@ -447,9 +448,20 @@
+@@ -447,9 +452,20 @@
      } else if (layoutHint_ == CandidateLayoutHint::Horizontal) {
          vertical = false;
      }
@@ -42,7 +132,7 @@
      for (size_t i = 0; i < nCandidates_; i++) {
          size_t candidateW = 0;
          size_t candidateH = 0;
-@@ -467,7 +479,12 @@
+@@ -467,7 +483,12 @@
          }
          candidateW += extraW;
  
@@ -56,7 +146,7 @@
              wholeH += candidateH;
              updateIfLarger(wholeW, candidateW);
          } else {
-@@ -475,6 +492,13 @@
+@@ -475,6 +496,13 @@
              updateIfLarger(wholeH, candidateH);
          }
      }
@@ -70,7 +160,7 @@
      updateIfLarger(width, wholeW);
      candidatesHeight_ = wholeH;
      height += wholeH;
-@@ -546,8 +570,8 @@
+@@ -546,8 +574,8 @@
      if (pango_layout_get_character_count(lowerLayout_.get())) {
          renderLayout(cr, lowerLayout_.get(), *textMargin.marginLeft,
                       *textMargin.marginTop + currentHeight);
@@ -81,7 +171,7 @@
      }
  
      bool vertical = parent_->config().verticalCandidateList.value();
-@@ -561,6 +585,29 @@
+@@ -561,6 +589,29 @@
      candidateRegions_.reserve(nCandidates_);
      size_t wholeW = 0;
      size_t wholeH = 0;
@@ -111,7 +201,7 @@
  
      // size of text = textMargin + actual text size.
      // HighLight = HighLight margin + TEXT.
-@@ -569,7 +616,13 @@
+@@ -569,7 +620,13 @@
      for (size_t i = 0; i < nCandidates_; i++) {
          int x;
          int y;
@@ -126,7 +216,7 @@
              x = 0;
              y = currentHeight + wholeH;
          } else {
-@@ -590,8 +643,13 @@
+@@ -590,8 +647,13 @@
              candidateW = candidateLayouts_[i].width();
              candidateH = fontHeight * candidateLayouts_[i].size();
          }
@@ -141,3 +231,113 @@
              vheight = std::max({fontHeight, labelH, candidateH});
              wholeH += vheight + extraH;
          } else {
+--- a/src/ui/classic/xcbinputwindow.h
++++ b/src/ui/classic/xcbinputwindow.h
+@@ -35,10 +35,15 @@
+     int calculatePositionX(const Rect &cursorRect,
+                            const Rect *closestScreen) const;
+     int calculatePositionY(const Rect &cursorRect,
+-                           const Rect *closestScreen) const;
++                           const Rect *closestScreen, int gap = 0) const;
+ 
+     xcb_atom_t atomBlur_;
+     int dpi_ = -1;
++    // 同一轮组合输入期间冻结候选窗位置，避免内联预编辑随字母增长使窗口逐键抖动
++    bool positionFrozen_ = false;
++    int frozenX_ = 0;
++    int frozenY_ = 0;
++    InputContext *frozenIc_ = nullptr;
+ };
+ 
+ } // namespace fcitx::classicui
+--- a/src/ui/classic/xcbinputwindow.cpp
++++ b/src/ui/classic/xcbinputwindow.cpp
+@@ -100,7 +100,7 @@
+ }
+ 
+ int XCBInputWindow::calculatePositionY(const Rect &cursorRect,
+-                                       const Rect *closestScreen) const {
++                                       const Rect *closestScreen, int gap) const {
+     // TODO: RTL support.
+     int y = cursorRect.top();
+ 
+@@ -117,7 +117,7 @@
+         if (y < closestScreen->top()) {
+             newY = closestScreen->top();
+         } else {
+-            newY = y + (h ? h : (10 * ((dpi_ < 0 ? 96.0 : dpi_) / 96.0)));
++            newY = y + (h ? h : (10 * ((dpi_ < 0 ? 96.0 : dpi_) / 96.0))) + gap;
+         }
+ 
+         // Try flip y.
+@@ -125,7 +125,7 @@
+             if (newY > closestScreen->bottom()) {
+                 newY = closestScreen->bottom() - actualHeight - 40;
+             } else { /* better position the window */
+-                newY = newY - actualHeight - ((h == 0) ? 40 : h);
++                newY = y - actualHeight - gap;
+             }
+ 
+             // If after flip, top is out of the screen, we still prefer the top
+@@ -149,11 +149,48 @@
+         return;
+     }
+ 
+-    const Rect &cursorRect = inputContext->cursorRect();
+-    const Rect *closestScreen = getClosestScreen(cursorRect);
++    const auto &panel = inputContext->inputPanel();
++    const bool composing =
++        panel.candidateList() != nullptr || !panel.clientPreedit().empty() ||
++        !panel.preedit().empty();
++    int x = 0;
++    int y = 0;
++    // ukui-menu 的搜索框在首次获得焦点前会上报过期的 cursorRect；若冻结在首次位置，
++    // 候选窗会停留在错误位置。对它始终跟随 cursorRect 更新位置。
++    const bool allowFreeze = inputContext->program() != "ukui-menu";
++    if (composing && allowFreeze && positionFrozen_ && frozenIc_ == inputContext) {
++        // 同一次组合输入期间保持候选窗位置不变：客户端内联预编辑会随每个字母变长，
++        // 上报的 cursorRect 水平右移；若每次都跟随，候选窗会逐键向右抖动。
++        x = frozenX_;
++        y = frozenY_;
++    } else {
++        const Rect &cursorRect = inputContext->cursorRect();
++        const Rect *closestScreen = getClosestScreen(cursorRect);
++        x = calculatePositionX(cursorRect, closestScreen);
++        // v1 等纯 auxDown 提示框与光标留出间距，避免紧贴输入位置
++        const bool hintOnly = !panel.candidateList() &&
++                              !panel.auxDown().toString().empty() &&
++                              panel.preedit().empty() &&
++                              panel.clientPreedit().empty();
++        int gap = 0;
++        if (hintOnly) {
++            const double scale = (dpi_ < 0 ? 96.0 : dpi_) / 96.0;
++            gap = std::max(12, static_cast<int>(24 * scale + 0.5));
++        }
++        y = calculatePositionY(cursorRect, closestScreen, gap);
++        if (composing && allowFreeze) {
++            positionFrozen_ = true;
++            frozenIc_ = inputContext;
++            frozenX_ = x;
++            frozenY_ = y;
++        } else {
++            positionFrozen_ = false;
++            frozenIc_ = nullptr;
++        }
++    }
+     xcb_params_configure_window_t wc;
+-    wc.x = calculatePositionX(cursorRect, closestScreen);
+-    wc.y = calculatePositionY(cursorRect, closestScreen);
++    wc.x = x;
++    wc.y = y;
+     wc.stack_mode = XCB_STACK_MODE_ABOVE;
+     xcb_aux_configure_window(ui_->connection(), wid_,
+                              XCB_CONFIG_WINDOW_STACK_MODE |
+@@ -182,6 +219,8 @@
+             xcb_unmap_window(ui_->connection(), wid_);
+             hoverIndex_ = -1;
+         }
++        positionFrozen_ = false;
++        frozenIc_ = nullptr;
+         return;
+     }
+ 

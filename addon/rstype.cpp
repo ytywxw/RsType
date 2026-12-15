@@ -10,10 +10,8 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
-#include <ctime>
 #include <filesystem>
 #include <fstream>
-#include <sys/stat.h>
 #include <sys/select.h>
 #include <cstdio>
 #include <cstdlib>
@@ -567,49 +565,19 @@ std::string displayCandidateText(const std::string &text, size_t maxChars = 28) 
     return out;
 }
 
-// 从图片历史路径（img-1920x1080-hash.png）生成可区分的候选显示文本：
-// 尺寸 + 保存时间(HH:MM) + 短哈希，例如「图片 1920×1080 19:35 #3fa9」。
+// 从图片历史路径（img-1920x1080-hash.png）生成候选显示文本：「图片 1920×1080」。
 std::string clipboardImageLabel(const std::string &path) {
     const size_t slash = path.find_last_of('/');
     const std::string name = slash == std::string::npos ? path : path.substr(slash + 1);
-    std::string dims;
-    std::string shortId;
     if (name.rfind("img-", 0) == 0) {
         const size_t dash = name.find('-', 4);
         if (dash != std::string::npos) {
             const std::string wh = name.substr(4, dash - 4);
             const size_t xpos = wh.find('x');
             if (xpos != std::string::npos) {
-                dims = wh.substr(0, xpos) + "×" + wh.substr(xpos + 1);
-            }
-            const size_t dot = name.rfind('.');
-            if (dot != std::string::npos && dot > dash + 1) {
-                const std::string hex = name.substr(dash + 1, dot - dash - 1);
-                const size_t take = std::min<size_t>(4, hex.size());
-                shortId = hex.substr(hex.size() - take);
+                return "图片 " + wh.substr(0, xpos) + "×" + wh.substr(xpos + 1);
             }
         }
-    }
-    std::string clock;
-    struct stat st {};
-    if (stat(path.c_str(), &st) == 0) {
-        struct tm lt {};
-        if (localtime_r(&st.st_mtime, &lt)) {
-            char buf[16];
-            if (std::strftime(buf, sizeof(buf), "%H:%M", &lt) > 0) {
-                clock = buf;
-            }
-        }
-    }
-    if (!dims.empty()) {
-        std::string out = "图片 " + dims;
-        if (!clock.empty()) {
-            out += " " + clock;
-        }
-        if (!shortId.empty()) {
-            out += " #" + shortId;
-        }
-        return out;
     }
     return "图片";
 }
@@ -1334,7 +1302,22 @@ public:
             } else if (sym == FcitxKey_Escape) {
                 action = rstype_escape(st->engine);
             } else if (sym >= FcitxKey_1 && sym <= FcitxKey_9) {
-                action = rstype_select(st->engine, static_cast<uint32_t>(sym - FcitxKey_1));
+                if (rstype_is_expanded(st->engine)) {
+                    // 展开网格：数字键选择当前选中行的第 N 列（每行序号 1–6）
+                    const uint32_t keyIdx = static_cast<uint32_t>(sym - FcitxKey_1);
+                    const uint32_t psi = rstype_page_size(st->engine);
+                    const uint32_t cur = rstype_cursor(st->engine);
+                    const uint32_t pg = rstype_page(st->engine);
+                    const uint32_t inPage = cur >= pg * psi ? cur - pg * psi : 0;
+                    const uint32_t rowStart = (inPage / 6) * 6;
+                    if (keyIdx < 6 && rowStart + keyIdx < psi) {
+                        action = rstype_select(st->engine, rowStart + keyIdx);
+                    } else {
+                        action = RSTYPE_ACTION_NOT_HANDLED;
+                    }
+                } else {
+                    action = rstype_select(st->engine, static_cast<uint32_t>(sym - FcitxKey_1));
+                }
             } else if (sym == FcitxKey_Left) {
                 action = rstype_is_expanded(st->engine)
                              ? rstype_grid_move(st->engine, -1, 0)
@@ -1821,16 +1804,23 @@ void RsTypeEngine::updateUI(InputContext *ic) {
                                          ? CandidateLayoutHint::Vertical
                                          : CandidateLayoutHint::Horizontal);
     }
-    // 与微信输入法一致：普通候选条所有候选都显示纯数字序号；
-    // 网格展开面板只有当前选中候选显示序号，其他格留空（选中格另有高亮背景）。
+    // 与微信输入法一致：普通候选条所有候选都显示 1–9 序号；
+    // 网格展开面板只有当前选中「行」显示序号，且每一行都从 1 开始编号（1–6），
+    // 这样数字键盘 1–6 永远可选当前行的对应列，也避免两位数序号导致窗口变宽。
     // 标签数量必须覆盖 pageSize（否则 CommonCandidateList 会抛异常闪退）。
     const uint32_t cursorInPage =
         cursor >= page * pageSize ? cursor - page * pageSize : 0;
+    const uint32_t gridRow = cursorInPage / 6;
+    const uint32_t rowStart = gridRow * 6;
     std::vector<std::string> labels;
     labels.reserve(pageSize);
     for (uint32_t i = 0; i < pageSize; ++i) {
         if (expanded) {
-            labels.push_back(i == cursorInPage ? std::to_string(i + 1) + " " : std::string());
+            if (i >= rowStart && i < rowStart + 6) {
+                labels.push_back(std::to_string(i - rowStart + 1) + " ");
+            } else {
+                labels.push_back(std::string());
+            }
         } else {
             labels.push_back(std::to_string(i + 1) + " ");
         }
