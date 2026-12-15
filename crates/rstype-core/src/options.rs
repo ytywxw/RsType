@@ -82,7 +82,7 @@ pub struct Options {
     pub associate: bool,
     /// 候选中的 emoji 推荐。
     pub emoji_suggest: bool,
-    /// v 工具栏中的剪贴板历史（默认关，仅内存 20 条）。
+    /// v 工具栏中的剪贴板历史（仅内存 20 条）。
     pub clipboard_history: bool,
 }
 
@@ -96,15 +96,15 @@ impl Default for Options {
             beam_width: 12,
             user_learning: true,
             user_boost: 7.0,
-            fuzzy_enabled: false,
+            fuzzy_enabled: true,
             fuzzy: FuzzyOptions::default(),
             typo_correction: true,
             date_time: true,
             calculator: true,
             toolbar: true,
-            associate: false,
+            associate: true,
             emoji_suggest: true,
-            clipboard_history: false,
+            clipboard_history: true,
         }
     }
 }

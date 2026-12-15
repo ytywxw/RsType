@@ -81,11 +81,11 @@ DEFAULT_RSTYPE = {
     "DateTime": "True",
     "Calculator": "True",
     "Toolbar": "True",
-    "Associate": "False",
+    "Associate": "True",
     "EmojiSuggest": "True",
     "ShowStatusBar": "True",
-    "ClipboardHistory": "False",
-    "Fuzzy": "False",
+    "ClipboardHistory": "True",
+    "Fuzzy": "True",
     "FuzzyZh": "True",
     "FuzzyCh": "True",
     "FuzzySh": "True",
@@ -761,7 +761,7 @@ class SettingsWindow(QtWidgets.QWidget):
         self._add_separator(cl)
         hint = QtWidgets.QLabel("· 切换中英文：单按 Shift、Ctrl+Space 或自定义快捷键\n"
                                 "· 选词 1–9 · 翻页 - = / ↑ ↓ / Tab · Esc 取消 · [ ] 取首尾字 · Ctrl+Delete 忘词\n"
-                                "· v 工具栏 · Super+. 表情 · 联想开启后按 Tab 显示关联词")
+                                "· v 工具栏（数字选分类）· v=1+2*3 计算器 · Super+. 表情 · 上屏后 Tab 联想")
         hint.setObjectName("hint")
         hint.setWordWrap(True)
         cl.addWidget(hint)
@@ -1053,7 +1053,7 @@ class SettingsWindow(QtWidgets.QWidget):
                 cb.blockSignals(False)
         if hasattr(self, "chk_fuzzy"):
             self.chk_fuzzy.blockSignals(True)
-            self.chk_fuzzy.setChecked(self.cfg.get("Fuzzy", "False") != "False")
+            self.chk_fuzzy.setChecked(self.cfg.get("Fuzzy", "True") != "False")
             self.chk_fuzzy.blockSignals(False)
             for cb in self.fuzzy_checks.values():
                 cb.setEnabled(self.chk_fuzzy.isChecked())

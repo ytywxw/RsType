@@ -116,7 +116,7 @@ impl Default for Config {
             candidate_layout: CandidateLayout::Horizontal,
             page_size: 7,
             arrow_keys: ArrowKeys::Candidates,
-            fuzzy: false,
+            fuzzy: true,
             fuzzy_groups: FuzzyOptions::default(),
             typo_correction: true,
             traditional: false,
@@ -125,14 +125,14 @@ impl Default for Config {
             date_time: true,
             calculator: true,
             toolbar: true,
-            clipboard_history: false,
+            clipboard_history: true,
             select_keys: SelectKeys::Off,
             input_scheme: InputScheme::Quanpin,
             shuangpin_scheme: ShuangpinScheme::Ziranma,
             shift_toggle: ShiftToggle::Both,
             toggle_key: String::new(),
             emoji_suggest: true,
-            associate: false,
+            associate: true,
             theme_mode: ThemeMode::System,
             accent_color: AccentColor::Green,
             candidate_font_size: 16,
@@ -546,6 +546,9 @@ mod tests {
         let d = Config::default();
         assert_eq!(d.page_size, 7);
         assert!(d.offline_mode, "MVP 默认单机模式开启");
+        assert!(d.fuzzy, "模糊音默认开启");
+        assert!(d.associate, "联想默认开启");
+        assert!(d.clipboard_history, "剪贴板历史默认开启");
         assert_eq!(d.candidate_layout, CandidateLayout::Horizontal);
         let ini = d.to_ini();
         let parsed = Config::parse(&ini);
@@ -554,7 +557,8 @@ mod tests {
         // 越界/非法值回退
         let c = Config::parse("PageSize=99\nFuzzy=yes\nCandidateLayout=horizontal\nCandidateFontSize=1\n");
         assert_eq!(c.page_size, 9);
-        assert!(!c.fuzzy);
+        // 非法布尔值回退到默认（默认模糊音开启）
+        assert!(c.fuzzy);
         assert_eq!(c.candidate_layout, CandidateLayout::Horizontal);
         assert_eq!(c.candidate_font_size, 10);
     }

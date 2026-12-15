@@ -180,6 +180,51 @@ std::string readClipboardText() {
     return out;
 }
 
+// 候选条显示截断：剪贴板等候选可能包含整段长文本，直接显示会撑爆候选窗。
+// 只影响显示文本，选中上屏仍使用引擎里的完整文本。
+std::string displayCandidateText(const std::string &text, size_t maxChars = 28) {
+    std::string out;
+    out.reserve(std::min<size_t>(text.size(), maxChars * 4 + 4));
+    size_t chars = 0;
+    bool truncated = false;
+    for (size_t i = 0; i < text.size();) {
+        unsigned char c = static_cast<unsigned char>(text[i]);
+        size_t len = 1;
+        if ((c & 0xE0) == 0xC0) {
+            len = 2;
+        } else if ((c & 0xF0) == 0xE0) {
+            len = 3;
+        } else if ((c & 0xF8) == 0xF0) {
+            len = 4;
+        }
+        if (i + len > text.size()) {
+            break;
+        }
+        char ch = text[i];
+        if (len == 1 && (ch == '\n' || ch == '\r' || ch == '\t')) {
+            if (!out.empty() && out.back() != ' ') {
+                out.push_back(' ');
+            }
+            i += len;
+            continue;
+        }
+        if (chars >= maxChars) {
+            truncated = true;
+            break;
+        }
+        out.append(text, i, len);
+        i += len;
+        ++chars;
+    }
+    if (truncated) {
+        while (!out.empty() && out.back() == ' ') {
+            out.pop_back();
+        }
+        out += "…";
+    }
+    return out;
+}
+
 std::string lowerAscii(std::string s) {
     for (auto &c : s) {
         c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -837,6 +882,16 @@ public:
                     keyEvent.accept();
                     return;
                 }
+            } else if (rstype_is_v_toolbar_menu(st->engine)) {
+                // v 工具栏主菜单：数字键用于选择「符号/表情/常用语/剪贴板」分类；
+                // 只有运算符 / = / . / ( 等进入计算器表达式（= 可让表达式以数字开头：v=1+2*3）。
+                int ch = calcInputChar(sym);
+                const bool isDigit = sym >= FcitxKey_0 && sym <= FcitxKey_9;
+                if (ch > 0 && !isDigit && sym != FcitxKey_minus) {
+                    applyAction(ic, st, rstype_process_char(st->engine, static_cast<uint32_t>(ch)));
+                    keyEvent.accept();
+                    return;
+                }
             }
             uint32_t action = RSTYPE_ACTION_NOT_HANDLED;
             bool handled = true;
@@ -1304,7 +1359,7 @@ void RsTypeEngine::updateUI(InputContext *ic) {
         if (!text) {
             continue;
         }
-        candidateList->append<RsTypeCandidateWord>(this, i, std::string(text));
+        candidateList->append<RsTypeCandidateWord>(this, i, displayCandidateText(text));
     }
     if (!candidateList->empty()) {
         candidateList->setPage(static_cast<int>(page));

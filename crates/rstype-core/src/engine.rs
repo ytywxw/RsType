@@ -35,7 +35,7 @@ const EN_PROMOTE_CN_BELOW: f64 = -8.0;
 const JUNK_CUTOFF: f64 = 9.0;
 /// 模糊音每次音节转换的扣分：只应作为精确拼音的兜底，不能让常见词（如「直接」）
 /// 靠 zh/z 模糊压过精确命中但词频较低的目标词（如「字节」）。
-const FUZZY_STEP_PENALTY: f64 = 5.0;
+const FUZZY_STEP_PENALTY: f64 = 8.0;
 
 /// 整句解码结果：文本、分数、分词（用于用户学习）。
 struct SentenceOut {
@@ -492,12 +492,15 @@ impl Engine {
         }
     }
 
-    /// 是否处于 v 计算器模式：输入以 v 开头且长度 > 1；
-    /// 或刚输入 v 且处于工具栏主菜单时（此时输入数字/运算符直接进入计算器表达式）。
+    /// 是否处于 v 计算器模式：输入以 v 开头且长度 > 1（如 v=1+2 或 v(1+2)*3）。
+    /// 仅输入 v 时是工具栏面板，数字键用于选分类，不当作计算器。
     pub fn is_calc_mode(&self) -> bool {
-        self.options.calculator
-            && self.input.starts_with('v')
-            && (self.input.len() > 1 || (self.input == "v" && (!self.options.toolbar || self.v_panel == VPanel::Menu)))
+        self.options.calculator && self.input.starts_with('v') && self.input.len() > 1
+    }
+
+    /// 是否刚输入 v、正在显示 v 工具栏分类面板。
+    pub fn is_v_toolbar_menu(&self) -> bool {
+        self.options.toolbar && self.input == "v"
     }
 
     pub fn backspace(&mut self) -> Action {
@@ -828,15 +831,18 @@ impl Engine {
             return;
         }
         if self.input.starts_with('v') && self.input.len() > 1 && self.options.calculator {
-            let expr = &self.input[1..];
-            if let Ok(result) = crate::calc::eval(expr) {
-                self.candidates.push(Candidate {
-                    text: result,
-                    kind: CandidateKind::Sentence,
-                    comment: None,
-                    score: 1_000_000.0,
-                    consumed: self.input.len(),
-                });
+            // 支持 v=1+2（v 面板里数字用于选分类，用 = 或运算符开头进入表达式）
+            let expr = self.input[1..].trim_start_matches('=');
+            if !expr.is_empty() {
+                if let Ok(result) = crate::calc::eval(expr) {
+                    self.candidates.push(Candidate {
+                        text: result,
+                        kind: CandidateKind::Sentence,
+                        comment: None,
+                        score: 1_000_000.0,
+                        consumed: self.input.len(),
+                    });
+                }
             }
             self.breaks = vec![self.input.len()];
             return;
@@ -1456,7 +1462,13 @@ impl Engine {
                 for e in &entries[..take] {
                     let text = self.lexicon.entry_text(*e);
                     let half_char = !last_is_full && text.chars().count() <= 1;
-                    let score = self.base_score(e, text, false)
+                    let mut score = self.base_score(e, text, false);
+                    // 模糊音匹配不叠加用户学习加成：否则曾误选过的模糊候选（如 直接/zhijie）
+                    // 会靠学习加分长期压过精确拼音的候选（字节/zijie），即使增加模糊扣分也救不回来。
+                    if fuzzy_pen > 0.0 && self.options.user_learning {
+                        score -= self.user.boost(text, self.options.user_boost);
+                    }
+                    let score = score
                         - PREFIX_PENALTY * prefix_n as f64
                         - fuzzy_pen
                         - if half_char { HALF_CHAR_PENALTY } else { 0.0 };
@@ -1894,8 +1906,8 @@ mod tests {
         text.split(' ').map(|x| id_of(x).unwrap()).collect()
     }
 
-    fn test_engine() -> Engine {
-        let lex = Lexicon::build(vec![
+    fn test_lexicon() -> Arc<Lexicon> {
+        Arc::new(Lexicon::build(vec![
             ("你".to_string(), s("ni"), 500_000),
             ("好".to_string(), s("hao"), 400_000),
             ("你好".to_string(), s("ni hao"), 600_000),
@@ -1929,8 +1941,11 @@ mod tests {
             ("是".to_string(), s("shi"), 900_000),
             ("十".to_string(), s("shi"), 500_000),
             ("事".to_string(), s("shi"), 400_000),
-        ]);
-        Engine::new(Arc::new(lex), Options::default())
+        ]))
+    }
+
+    fn test_engine() -> Engine {
+        Engine::new(test_lexicon(), Options::default())
     }
 
     fn type_str(e: &mut Engine, input: &str) {
@@ -2234,7 +2249,8 @@ mod tests {
         b.insert("中", &s("zhong"), 700_000);
         b.insert("国", &s("guo"), 500_000);
         let lex = std::sync::Arc::new(b.finish());
-        let mut e = Engine::new(lex.clone(), Options::default());
+        let no_fuzzy = Options { fuzzy_enabled: false, ..Options::default() };
+        let mut e = Engine::new(lex.clone(), no_fuzzy);
         type_str(&mut e, "zongguo");
         assert_ne!(e.candidates().first().map(|c| c.text.as_str()), Some("中国"));
         let opts = Options {
@@ -2296,22 +2312,28 @@ mod tests {
         let top = &e.candidates()[0].text;
         assert!(top.ends_with('日') && top.contains('年'), "{top}");
         let mut e = test_engine();
-        type_str(&mut e, "v1+2*3");
+        type_str(&mut e, "v=1+2*3");
         assert_eq!(e.candidates()[0].text, "7");
-        assert_eq!(e.preedit(), "v1+2*3");
+        assert_eq!(e.preedit(), "v=1+2*3");
         assert!(e.is_calc_mode());
     }
 
     #[test]
     fn v_toolbar_panels_and_selection() {
-        let mut e = test_engine();
+        let mut e = Engine::new(
+            test_lexicon(),
+            Options { clipboard_history: false, ..Options::default() },
+        );
         type_str(&mut e, "v");
         let names: Vec<String> = e.candidates().iter().map(|c| c.text.clone()).collect();
         assert_eq!(names, vec!["符号", "表情", "常用语"]);
         assert_eq!(e.select(0), Action::Update);
         assert_eq!(e.candidates()[0].text, crate::emoji::SYMBOLS[0]);
         assert_eq!(e.select(0), Action::Commit(crate::emoji::SYMBOLS[0].to_string()));
-        let mut e = test_engine();
+        let mut e = Engine::new(
+            test_lexicon(),
+            Options { clipboard_history: false, ..Options::default() },
+        );
         type_str(&mut e, "v");
         assert_eq!(e.select(1), Action::Update);
         assert_eq!(e.candidates()[0].text, crate::emoji::EMOJIS[0]);
@@ -2349,6 +2371,46 @@ mod tests {
         assert_eq!(e.start_associations(), Action::Update);
         assert_eq!(e.candidates()[0].text, "爱");
         assert_eq!(e.commit_current(), Action::Commit("爱".into()));
+    }
+
+    #[test]
+    fn v_menu_digits_select_while_calculator_uses_equals_prefix() {
+        let mut e = test_engine();
+        type_str(&mut e, "v");
+        assert!(e.is_v_toolbar_menu());
+        assert!(!e.is_calc_mode());
+        // 数字选择分类，不是输入到预编辑
+        assert_eq!(e.select(1), Action::Update);
+        assert_eq!(e.candidates()[0].text, crate::emoji::EMOJIS[0]);
+        let mut e = test_engine();
+        type_str(&mut e, "v=1+2*3");
+        assert!(e.is_calc_mode());
+        assert_eq!(e.candidates()[0].text, "7");
+    }
+
+    #[test]
+    fn fuzzy_match_does_not_inherit_user_boost() {
+        let mut b = crate::lexicon::Builder::new();
+        b.insert("想去", &s("xiang qu"), 80_000);
+        b.insert("字节", &s("zi jie"), 200_000);
+        b.insert("直接", &s("zhi jie"), 900_000);
+        b.insert("上班", &s("shang ban"), 200_000);
+        b.insert("想", &s("xiang"), 400_000);
+        b.insert("去", &s("qu"), 300_000);
+        b.insert("字", &s("zi"), 100_000);
+        b.insert("节", &s("jie"), 100_000);
+        b.insert("直", &s("zhi"), 100_000);
+        b.insert("接", &s("jie"), 100_000);
+        b.insert("上", &s("shang"), 100_000);
+        b.insert("班", &s("ban"), 100_000);
+        let lex = std::sync::Arc::new(b.finish());
+        let mut e = Engine::new(lex, Options::default());
+        // 用户误选过「直接」很多次
+        for _ in 0..20 {
+            e.user_mut().record("直接");
+        }
+        type_str(&mut e, "xiangquzijieshangban");
+        assert_eq!(e.candidates()[0].text, "想去字节上班");
     }
 
     #[test]

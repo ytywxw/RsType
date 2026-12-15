@@ -1,0 +1,36 @@
+--- a/src/modules/notificationitem/dbusmenu.h
++++ b/src/modules/notificationitem/dbusmenu.h
+@@ -105,6 +105,9 @@ private:
+     // behavior. KDE/GNOME ones are ok sending Event(opened/closed) to the top
+     // level menu.
+     bool sendEventToTopLevel_ = false;
++    // 顶层菜单打开期间暂存布局更新：ukui-panel 收到 LayoutUpdated 会重建 QMenu 并立刻收起，
++    // 导致右键切换中英后再次右键菜单一闪而过。关闭后由下次打开时的 GetLayout 刷新即可。
++    bool layoutUpdatePending_ = false;
+ };
+ 
+ } // namespace fcitx
+--- a/src/modules/notificationitem/dbusmenu.cpp
++++ b/src/modules/notificationitem/dbusmenu.cpp
+@@ -55,6 +55,7 @@ void DBusMenu::event(int32_t id, const std::string &type, const dbus::Variant &,
+     if (id == 0 && type == "closed") {
+         lastRelevantIc_.unwatch();
+         requestedMenus_.clear();
++        layoutUpdatePending_ = false;
+     }
+ 
+     if (type != "clicked") {
+@@ -403,6 +404,14 @@ void DBusMenu::updateMenu(InputContext *icNeedUpdate) {
+             }
+         }
+ 
++        // 顶层菜单打开期间（已收到 Event("opened")）不要发 LayoutUpdated：
++        // ukui-panel 的托盘菜单收到后会重建 QMenu，导致菜单立刻自行关闭。
++        if (sendEventToTopLevel_ || layoutUpdatePending_) {
++            layoutUpdatePending_ = true;
++            return;
++        }
++
+         if (!icNeedUpdate || icNeedUpdate == lastRelevantIc_.get()) {
+             layoutUpdated(revision_, 0);
+         }
