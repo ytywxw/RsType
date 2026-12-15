@@ -431,7 +431,6 @@ public:
     }
 
     RsEngine *engine = nullptr;
-    bool english = false;
     bool shiftPressed = false;
     bool shiftUsed = false;
     // ukui-menu 开始菜单：第一次键入前是否需要自动点击聚焦搜索框（失焦/重新打开后复位）
@@ -529,7 +528,7 @@ public:
             }
             if (release) {
                 if (st->shiftPressed && !st->shiftUsed) {
-                    st->english = !st->english;
+                    english_ = !english_;
                     if (rstype_is_composing(st->engine)) {
                         rstype_reset(st->engine);
                         updateUI(ic);
@@ -554,7 +553,7 @@ public:
         static const bool trace = std::getenv("RSTYPE_TRACE") != nullptr;
         if (trace) {
             std::fprintf(stderr, "[rstype-trace] key sym=0x%x composing=%d english=%d fullwidth=%d input=%s\n",
-                         (unsigned)sym, composing ? 1 : 0, st->english ? 1 : 0, fullwidth_ ? 1 : 0,
+                         (unsigned)sym, composing ? 1 : 0, english_ ? 1 : 0, fullwidth_ ? 1 : 0,
                          rstype_preedit(st->engine));
         }
 
@@ -567,7 +566,7 @@ public:
                         rstype_reset(st->engine);
                         updateUI(ic);
                     }
-                    st->english = !st->english;
+                    english_ = !english_;
                     keyEvent.accept();
                     return;
                 }
@@ -610,7 +609,7 @@ public:
         // ---- 字母 ----
         if ((sym >= FcitxKey_a && sym <= FcitxKey_z) ||
             (sym >= FcitxKey_A && sym <= FcitxKey_Z)) {
-            if (!composing && (st->english || shift)) {
+            if (!composing && (english_ || shift)) {
                 // 英文模式或按住 Shift：直接上屏大小写字母
                 char buf[2] = {static_cast<char>(sym & 0xff), '\0'};
                 if (shift) {
@@ -666,7 +665,7 @@ public:
             } else if (mapPunct(sym)) {
                 // 标点：先上屏当前候选，再上屏中文标点（全角/半角按配置）
                 applyAction(ic, st, rstype_space(st->engine));
-                if (!st->english) {
+                if (!english_) {
                     commitPunct(ic, st, sym, false);
                 }
                 action = RSTYPE_ACTION_NOT_HANDLED;
@@ -682,7 +681,7 @@ public:
 
         // ---- 未组合：标点/引号/全半角/数字上下文 ----
         if (!composing) {
-            if (!st->english) {
+            if (!english_) {
                 if (sym == FcitxKey_quotedbl) {
                     commitQuote(ic, st, true);
                     st->lastWasDigit = false;
@@ -697,6 +696,25 @@ public:
                 }
                 if (mapPunct(sym)) {
                     commitPunct(ic, st, sym, st->lastWasDigit);
+                    keyEvent.accept();
+                    return;
+                }
+            } else {
+                // 英文模式：括号/引号同样自动配对（半角 ASCII，补右半并居中光标）
+                if (sym == FcitxKey_quotedbl) {
+                    commitQuote(ic, st, true);
+                    st->lastWasDigit = false;
+                    keyEvent.accept();
+                    return;
+                }
+                if (sym == FcitxKey_apostrophe) {
+                    commitQuote(ic, st, false);
+                    st->lastWasDigit = false;
+                    keyEvent.accept();
+                    return;
+                }
+                if (handlePairedBracket(ic, st, sym)) {
+                    st->lastWasDigit = false;
                     keyEvent.accept();
                     return;
                 }
@@ -836,15 +854,15 @@ private:
         return false;
     }
 
+    // 当前是否按 ASCII 半角形式输出配对符号（英文模式或设置半角标点）
+    bool asciiPunct(const RsTypeState *st) const {
+        return english_ || rstype_punctuation_style(st->engine) != 0;
+    }
+
     void commitQuote(InputContext *ic, RsTypeState *st, bool doubleQ) {
-        const bool half = rstype_punctuation_style(st->engine) != 0;
-        if (half) {
-            // 半角标点：直接输入 ASCII 引号，不做配对
-            ic->commitString(doubleQ ? "\"" : "'");
-            return;
-        }
-        const std::string open = doubleQ ? "“" : "‘";
-        const std::string close = doubleQ ? "”" : "’";
+        const bool ascii = asciiPunct(st);
+        const std::string open = ascii ? (doubleQ ? "\"" : "'") : (doubleQ ? "“" : "‘");
+        const std::string close = ascii ? (doubleQ ? "\"" : "'") : (doubleQ ? "”" : "’");
         // 处于自动补齐的引号内时，再按同一引号键 = 关闭引号（跳过已补的右引号）
         if (trySkipClose(ic, st, close)) {
             return;
@@ -852,40 +870,42 @@ private:
         commitPaired(ic, st, open, close);
     }
 
-    // 自动配对的中文括号；返回 true 表示已处理（左半补齐 / 右半跳过或输出）。
+    // 自动配对的括号（全角中文或 ASCII 半角由当前状态决定）；返回 true 表示已处理。
     bool handlePairedBracket(InputContext *ic, RsTypeState *st, KeySym sym) {
+        const bool ascii = asciiPunct(st);
+        auto left = [&](const char *zhOpen, const char *zhClose, const char *asOpen, const char *asClose) {
+            commitPaired(ic, st, ascii ? asOpen : zhOpen, ascii ? asClose : zhClose);
+        };
+        auto right = [&](const char *zhClose, const char *asClose) {
+            const std::string c = ascii ? asClose : zhClose;
+            if (!trySkipClose(ic, st, c)) {
+                ic->commitString(c);
+            }
+        };
         switch (sym) {
         case FcitxKey_parenleft:
-            commitPaired(ic, st, "（", "）");
+            left("（", "）", "(", ")");
             return true;
         case FcitxKey_bracketleft:
-            commitPaired(ic, st, "【", "】");
+            left("【", "】", "[", "]");
             return true;
         case FcitxKey_braceleft:
-            commitPaired(ic, st, "「", "」");
+            left("「", "」", "{", "}");
             return true;
         case FcitxKey_less:
-            commitPaired(ic, st, "《", "》");
+            left("《", "》", "<", ">");
             return true;
         case FcitxKey_parenright:
-            if (!trySkipClose(ic, st, "）")) {
-                ic->commitString("）");
-            }
+            right("）", ")");
             return true;
         case FcitxKey_bracketright:
-            if (!trySkipClose(ic, st, "】")) {
-                ic->commitString("】");
-            }
+            right("】", "]");
             return true;
         case FcitxKey_braceright:
-            if (!trySkipClose(ic, st, "」")) {
-                ic->commitString("」");
-            }
+            right("」", "}");
             return true;
         case FcitxKey_greater:
-            if (!trySkipClose(ic, st, "》")) {
-                ic->commitString("》");
-            }
+            right("》", ">");
             return true;
         default:
             return false;
@@ -902,14 +922,19 @@ private:
                 return;
             }
         }
-        if (half) {
+        if (half || english_) {
+            // 半角/英文模式：括号仍自动配对（半角 ASCII），其余标点输出 ASCII
+            if (handlePairedBracket(ic, st, sym)) {
+                st->lastWasDigit = false;
+                return;
+            }
             if (const char *h = mapPunctHalf(sym)) {
                 ic->commitString(h);
             }
             st->lastWasDigit = false;
             return;
         }
-        // 全角标点：括号自动配对（左半补右半、光标居中；右半跳过已补字符）
+        // 全角中文标点：括号自动配对（左半补右半、光标居中；右半跳过已补字符）
         if (handlePairedBracket(ic, st, sym)) {
             st->lastWasDigit = false;
             return;
@@ -941,6 +966,8 @@ private:
 
     Instance *instance_;
     std::unordered_map<InputContext *, std::unique_ptr<RsTypeState>> states_;
+    // 全局中英文状态：所有应用/输入框共享（任一应用单按 Shift 或 ToggleKey 切换后全局生效）
+    bool english_ = false;
     // 全角字符模式（Shift+Space 切换；默认半角：数字/字母等直接输出半角，中文标点仍按 PunctuationStyle）
     bool fullwidth_ = false;
 };

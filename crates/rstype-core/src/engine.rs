@@ -231,6 +231,9 @@ pub struct Engine {
     breaks: Vec<usize>,
     /// 本次候选里整句候选的分词，供选词时逐个词学习。
     sentence_words: HashMap<String, Vec<String>>,
+    /// 上文：同一输入框上一次上屏内容的最后一个词，用于让候选/整句排序结合前文
+    /// （如先上屏「手机」后输入 haoma，bigram(手机,号码) 让「号码」优先）。
+    prev_word: String,
 }
 
 impl Engine {
@@ -246,6 +249,7 @@ impl Engine {
             page: 0,
             breaks: Vec::new(),
             sentence_words: HashMap::new(),
+            prev_word: String::new(),
         }
     }
 
@@ -447,6 +451,9 @@ impl Engine {
         self.learn(&c);
         let text = c.text.clone();
         let norm = normalize(&self.input);
+        // 记录上文最后词（整句用分词结果最后一个词；词/单字用候选本身；长短语取末尾两字近似）
+        let words = self.sentence_words.get(&c.text).cloned();
+        self.remember_context(&text, words.as_deref());
         if c.consumed > 0 && c.consumed < norm.len() {
             let rest = norm[c.consumed..].to_string();
             self.candidates.clear();
@@ -468,6 +475,7 @@ impl Engine {
             return Action::NotHandled;
         }
         let text = normalize(&self.input);
+        self.prev_word.clear();
         self.clear_state();
         Action::Commit(text)
     }
@@ -705,6 +713,40 @@ impl Engine {
         self.candidates.truncate(self.options.max_candidates.max(self.page_size()));
     }
 
+    fn remember_context(&mut self, text: &str, words: Option<&[String]>) {
+        if text.is_empty() {
+            return;
+        }
+        if let Some(ws) = words {
+            if let Some(last) = ws.last() {
+                if !last.is_empty() {
+                    self.prev_word = last.clone();
+                    return;
+                }
+            }
+        }
+        let n = text.chars().count();
+        self.prev_word = if n > 4 {
+            text.chars().skip(n - 2).collect()
+        } else {
+            text.to_string()
+        };
+    }
+
+    /// 首词/当前候选与上文的 bigram 加成：有上文时用 prev_word→候选 的条件概率，
+    /// 未收录该词对时回退到 BOS→候选；无上文时与原逻辑一致用 BOS。
+    fn first_word_bonus(&self, text: &str) -> f64 {
+        if self.prev_word.is_empty() {
+            return self.lexicon.bigram_bonus(BOS_SENTINEL, text);
+        }
+        let b = self.lexicon.bigram_bonus(&self.prev_word, text);
+        if b > 0.0 {
+            b
+        } else {
+            self.lexicon.bigram_bonus(BOS_SENTINEL, text)
+        }
+    }
+
     fn base_score(&self, e: &Entry, text: &str, full_input: bool) -> f64 {
         let mut s = (e.weight as f64 + 1.0).ln() - LN_TOTAL;
         if self.options.user_learning {
@@ -762,7 +804,7 @@ impl Engine {
                         let target = if is_char { &mut first_chars } else { &mut first_words };
                         let uncovered = total.saturating_sub(m.breaks.len()) as f64;
                         let score = m.score
-                            + self.lexicon.bigram_bonus(BOS_SENTINEL, &m.text)
+                            + self.first_word_bonus(&m.text)
                             + if m.end == n { EXACT_WORD_BONUS } else { -PARTIAL_UNCOVERED_PENALTY * uncovered };
                         match target.get(m.text.as_ref()) {
                             Some(old) if old.score >= score => {}
@@ -792,8 +834,9 @@ impl Engine {
                             add += self.lexicon.skip_bigram_bonus(&pp.text, &m.text);
                         }
                     } else {
-                        // 句首词：用 BOS→w 的转移概率（「请」等常作句首请求前缀的词更占优）
-                        add += self.lexicon.bigram_bonus(BOS_SENTINEL, &m.text);
+                        // 句首词：有上文时用 上文→w 的条件概率，否则用 BOS→w
+                        //（「请」等常作句首请求前缀的词更占优）
+                        add += self.first_word_bonus(&m.text);
                     }
                     let path = Some(Rc::new(PathNode { prev: st.path.clone(), text: m.text.clone(), end: m.end, word_breaks: m.breaks.clone() }));
                     buckets[m.end].push(BeamState { score: st.score + add, path });
@@ -1376,6 +1419,24 @@ mod tests {
         let pos_in = texts.iter().position(|x| x == "输入").unwrap();
         let pos_shu = texts.iter().position(|x| x == "书").unwrap();
         assert!(pos_in < pos_shu, "{texts:?}");
+    }
+
+    #[test]
+    fn previous_word_reorders_candidates() {
+        use crate::lexicon::{bigram_hash, Builder};
+        let mut b = Builder::new();
+        b.insert("我", &s("wo"), 50_000);
+        b.insert("要", &s("yao"), 1_500);
+        b.insert("药", &s("yao"), 4_000);
+        b.set_bigrams(vec![(bigram_hash("我", "要"), 4.0)]);
+        let mut e = Engine::new(Arc::new(b.finish()), Options::default());
+        type_str(&mut e, "yao");
+        assert_eq!(e.candidates()[0].text, "药", "无上文时高频「药」优先");
+        e.cancel();
+        type_str(&mut e, "wo");
+        assert_eq!(e.commit_current(), Action::Commit("我".into()));
+        type_str(&mut e, "yao");
+        assert_eq!(e.candidates()[0].text, "要", "上文「我」的 bigram 让「要」优先");
     }
 
     #[test]

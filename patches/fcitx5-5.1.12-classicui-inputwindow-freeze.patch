@@ -1,0 +1,65 @@
+--- a/src/ui/classic/xcbinputwindow.h
++++ b/src/ui/classic/xcbinputwindow.h
+@@ -39,6 +39,11 @@
+ 
+     xcb_atom_t atomBlur_;
+     int dpi_ = -1;
++    // 同一轮组合输入期间冻结候选窗位置，避免内联预编辑随字母增长使窗口逐键抖动
++    bool positionFrozen_ = false;
++    int frozenX_ = 0;
++    int frozenY_ = 0;
++    InputContext *frozenIc_ = nullptr;
+ };
+ 
+ } // namespace fcitx::classicui
+--- a/src/ui/classic/xcbinputwindow.cpp
++++ b/src/ui/classic/xcbinputwindow.cpp
+@@ -149,11 +149,35 @@
+         return;
+     }
+ 
+-    const Rect &cursorRect = inputContext->cursorRect();
+-    const Rect *closestScreen = getClosestScreen(cursorRect);
++    const auto &panel = inputContext->inputPanel();
++    const bool composing =
++        panel.candidateList() != nullptr || !panel.clientPreedit().empty() ||
++        !panel.preedit().empty();
++    int x = 0;
++    int y = 0;
++    if (composing && positionFrozen_ && frozenIc_ == inputContext) {
++        // 同一次组合输入期间保持候选窗位置不变：客户端内联预编辑会随每个字母变长，
++        // 上报的 cursorRect 水平右移；若每次都跟随，候选窗会逐键向右抖动。
++        x = frozenX_;
++        y = frozenY_;
++    } else {
++        const Rect &cursorRect = inputContext->cursorRect();
++        const Rect *closestScreen = getClosestScreen(cursorRect);
++        x = calculatePositionX(cursorRect, closestScreen);
++        y = calculatePositionY(cursorRect, closestScreen);
++        if (composing) {
++            positionFrozen_ = true;
++            frozenIc_ = inputContext;
++            frozenX_ = x;
++            frozenY_ = y;
++        } else {
++            positionFrozen_ = false;
++            frozenIc_ = nullptr;
++        }
++    }
+     xcb_params_configure_window_t wc;
+-    wc.x = calculatePositionX(cursorRect, closestScreen);
+-    wc.y = calculatePositionY(cursorRect, closestScreen);
++    wc.x = x;
++    wc.y = y;
+     wc.stack_mode = XCB_STACK_MODE_ABOVE;
+     xcb_aux_configure_window(ui_->connection(), wid_,
+                              XCB_CONFIG_WINDOW_STACK_MODE |
+@@ -182,6 +206,8 @@
+             xcb_unmap_window(ui_->connection(), wid_);
+             hoverIndex_ = -1;
+         }
++        positionFrozen_ = false;
++        frozenIc_ = nullptr;
+         return;
+     }
+ 
