@@ -550,6 +550,69 @@ fn cmd_logs() -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_check_update(url_arg: Option<&str>) -> Result<(), String> {
+    let conf = paths::fcitx5_config_dir().join("conf/rstype.conf");
+    let cfg = Config::load(&conf);
+    if cfg.offline_mode {
+        println!("单机模式已开启（OfflineMode=True），未发起网络请求。");
+        println!("如需检查更新，请先在 设置 → 关于 中关闭单机模式，并配置 UpdateUrl。");
+        return Ok(());
+    }
+    let url = url_arg
+        .map(|s| s.to_string())
+        .or_else(|| std::env::var("RSTYPE_UPDATE_URL").ok().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| cfg.update_url.trim().to_string());
+    if url.is_empty() {
+        println!("未配置更新源：请在 rstype.conf 设置 UpdateUrl=<update.json 地址>，或使用 --url。");
+        return Ok(());
+    }
+    println!("检查更新：{url}");
+    let body = if let Some(path) = url.strip_prefix("file://") {
+        fs::read_to_string(path).map_err(|e| format!("读取更新清单 {path} 失败: {e}"))?
+    } else if url.starts_with("https://") || url.starts_with("http://") {
+        let out = Command::new("curl")
+            .args([
+                "--fail", "--silent", "--show-error", "--location", "--max-time", "10",
+                "--user-agent", &format!("RsType/{}", env!("CARGO_PKG_VERSION")),
+                &url,
+            ])
+            .output()
+            .map_err(|e| format!("无法执行 curl: {e}（请安装 curl）"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("获取更新清单失败: {}", err.trim()));
+        }
+        String::from_utf8(out.stdout).map_err(|_| "更新清单不是 UTF-8 文本".to_string())?
+    } else {
+        return Err("更新源仅支持 http(s):// 或 file:// 地址".into());
+    };
+    let manifest = rstype_config::update::parse_manifest(&body)
+        .ok_or_else(|| "更新清单格式无效（需要包含 version 字段的 JSON）".to_string())?;
+    let current = env!("CARGO_PKG_VERSION");
+    println!("当前版本：v{current}    最新版本：v{}", manifest.version);
+    if manifest.published_at.is_empty() {
+        println!("发布时间：（未提供）");
+    } else {
+        println!("发布时间：{}", manifest.published_at);
+    }
+    if !manifest.notes.is_empty() {
+        println!("更新说明：\n{}", manifest.notes);
+    }
+    if rstype_config::update::evaluate(current, &manifest) {
+        println!("\n发现新版本 v{}（当前 v{current}）。", manifest.version);
+        if !manifest.url.is_empty() {
+            println!("下载地址：{}", manifest.url);
+        }
+        if !manifest.sha256.is_empty() {
+            println!("SHA256：{}", manifest.sha256);
+        }
+        println!("当前仅提示更新，不会自动下载或静默安装；请确认来源与校验和后手动安装。");
+    } else {
+        println!("\n已是最新版本（v{current}）。");
+    }
+    Ok(())
+}
+
 fn cmd_open() -> Result<(), String> {
     let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from));
     if let Some(dir) = exe_dir {
@@ -575,6 +638,10 @@ fn main() -> ExitCode {
         "setup" => cmd_setup(args.iter().any(|a| a == "--no-restart")),
         "reload" => cmd_reload(),
         "theme" => cmd_theme(args.get(1).map(|s| s.as_str())),
+        "check-update" => {
+            let url = args.iter().position(|a| a == "--url").and_then(|i| args.get(i + 1));
+            cmd_check_update(url.map(|s| s.as_str()))
+        }
         "logs" => cmd_logs(),
         "open" => cmd_open(),
         "version" | "--version" => {
@@ -582,7 +649,7 @@ fn main() -> ExitCode {
             Ok(())
         }
         _ => {
-            eprintln!("用法:\n  rstype-config doctor\n  rstype-config setup [--no-restart]\n  rstype-config reload\n  rstype-config theme [auto|light|dark]\n  rstype-config logs\n  rstype-config open");
+            eprintln!("用法:\n  rstype-config doctor\n  rstype-config setup [--no-restart]\n  rstype-config reload\n  rstype-config theme [auto|light|dark]\n  rstype-config check-update [--url URL]\n  rstype-config logs\n  rstype-config open");
             return ExitCode::FAILURE;
         }
     };

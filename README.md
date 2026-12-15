@@ -18,11 +18,11 @@ M0 技术验证完成，v0.1 MVP 的"能日用"主干已跑通：**在银河麒�
 | `crates/rstype-config`：`rstype.conf` INI 读写（默认值 / 越界夹取 / 未知键保留） | ✅ 完成，3 个单测 |
 | `crates/rstype-ffi`：C ABI（按键 / 候选 / 预编辑 / 上屏 / 重载 / 用户词库落盘） | ✅ 完成 |
 | `crates/rstype-cli`：`type` / `demo` / `bench` / `doctor` | ✅ 完成 |
-| `rstype-config`：`doctor` 环境自检、`setup` 一键加入 fcitx5 输入法列表并重启、`reload` 重载配置、`logs` 导出诊断日志（不含输入内容）、`open` 打开设置 | ✅ 完成，已实测（临时 XDG 目录） |
+| `rstype-config`：`doctor` 环境自检、`setup` 一键加入 fcitx5 输入法列表并重启、`reload` 重载配置、`theme` 主题模式、`check-update` 更新检查（仅提示）、`logs` 导出诊断日志（不含输入内容）、`open` 打开设置 | ✅ 完成，已实测（临时 XDG 目录） |
 | `addon/`：fcitx5 插件（按键映射、中文标点/括号引号自动配对/数字内半角/全半角切换、自定义切中英快捷键、单按 Shift 切中英、候选条 UI、鼠标选词） | ✅ 完成，已加载运行 |
 | `themes/rstype` 与 `themes/rstype-dark`：简约浅色 / 暗色候选窗主题 | ✅ 第一版 |
 | `scripts/e2e-dbus-test.sh`：独立临时 D-Bus 总线上、经 fcitx5 portal 前端的真实端到端测试（隔离用户词库） | ✅ 16/16 通过（`cargo test --workspace` 27+3+2+1 全过、`rstype-cli demo` 16/16） |
-| `rstype-settings` 设置窗口（PyQt5 卡片式：输入 / 外观 / 常用语 / 关于，保存即时生效） | ✅ 完成，已实测 |
+| `rstype-settings` 设置窗口（PyQt5 卡片式：输入 / 外观 / 常用语 / 高级 / 关于，配置 JSON 导入导出、首次运行向导，保存即时生效） | ✅ 完成，已实测 |
 | 错键还原、模糊音（16 组）、以词定字 `[ ]`、忘词 `Ctrl+Delete`、日期时间/计算器、emoji 推荐、`v` 工具栏/表情面板、联想（Tab）、状态栏动作 | ✅ 已纳入 v0.1 并实现基础版 |
 | 安装包（deb）、Shift 双击互译、翻译/语音/同步等 | ⏳ 待后续里程碑（见规划文档 §9） |
 
@@ -36,6 +36,7 @@ M0 技术验证完成，v0.1 MVP 的"能日用"主干已跑通：**在银河麒�
 - 2026-12-14 修正：字表（8105）字频与词库词频量级不一致（约 10 倍），导致 `zhongg` 时「中+个」压过「中国」；已对字表权重做 0.1 缩放。
 - 2026-12-15 排序优化：候选按真实分数混排并裁掉冷僻同音词（`jintian` 第 2 候选不再是「金田」）；整句解码加入语料校准 unigram + 词二元语法/跳词 bigram + BOS/EOS；选词一次即可让同音词下次排第一（如选过「华为」后 `huawei` 首选变为「华为」）；93 条口语评测首选命中 93/93。
 - 2026-12-15 中英混打/半成品修复：末尾残留是未打完的拼音前缀时不再切成英文后缀（`kais → 开始` 不再变「咯is」，`kaishicaid → 开始菜单` 不再变「开始才ID」）；末尾半成品匹配单字加额外惩罚，让同前缀的双字词优先（`开始菜单` 优于 `开始才打`）。
+- 2026-12-16 持续调优：支持「拼音 + 英文 + 拼音」夹心混打（`yongvscodexiedaima → 用vscode写代码`、`dakaigithubkanxiangmu → 打开GitHub看项目`），补充内置缺失常见英文词（vscode/chatgpt 等）；v 面板空剪贴板/空常用语改为 auxDown 提示框（不再生成不可提交占位），常用语按权重排序、剪贴板支持 `Delete` 删除当前条目与 `Shift+Delete` 清空、表情/符号记录最近使用并置顶、面板去重；联想改为按 Tab 时延迟计算，并新增 `lexicon.bin.topwords` 旁路缓存使首次联想由约 120ms 降至约 10ms（`rstype-cli top-words` 可预生成）；设置窗口新增高级页、JSON 配置导入导出与首次运行向导；新增更新检查 `rstype-config check-update` 与 `docs/自动更新方案.md`。
 - 2026-12-16 准确率与性能：评测集扩到 189 条（新增长句、全拼+首字母简拼、中英混打、品牌/多音词与缩写；孤立同音/缩写歧义允许可接受候选集合），首选命中 186/189；修复中英混打优先取最长已知英文后缀（`fasongemail→发送email`、`chongqinginx→重启Nginx`）、错键还原不再误伤缩写/半成品（`sj/dn/hd` 不再被还原成「死/嗯/和」，`wzaikaihui→我在开会`、`woxuyaobz→我需要帮助`）、混拼+尾部声母单字过滤（`xianzaichufb→现在出发吧`）与末尾半成品单字的上下文加权（`womashangd→我马上到`）。词库改为 `mmap` 零拷贝加载。
 - 2026-12-15 按键与标点细节：中文括号/引号自动配对（按左半自动补右半并居中光标，再按右半跳过已补字符，支持嵌套）、数字内 `.,:` 保持半角、`PunctuationStyle=Halfwidth` 半角标点、Shift+Space 全半角字符切换、翻页扩展（`- =`、`↑ ↓`、`PgUp/PgDn`、`Tab/Shift+Tab`）、自定义切中英快捷键（`ToggleKey`）、选前缀候选保留剩余拼音继续选词（分段上屏）；设置窗口居中打开并新增标点样式/快捷键配置，托盘右键「配置」通过同目录 `fcitx5-config-qt` 包装打开 RsType 设置。
 
@@ -86,7 +87,10 @@ M0 技术验证完成，v0.1 MVP 的"能日用"主干已跑通：**在银河麒�
 - **输入**：候选排列（横排 / 竖排）、单按 Shift 切中英（左右 Shift / 仅左 / 仅右 / 关闭）、中文标点样式（全角 / 半角）、自定义切中英快捷键、用户词频学习与「清空学习记录」；（每页候选数量不再手动设置：默认最多 9 个，按候选显示宽度自动减少）
 - **外观**：候选窗主题支持「跟随系统 / 浅色主题 / 暗色主题」（实时预览；跟随系统写入 `Theme=rstype`、`DarkTheme=rstype-dark`、`UseDarkTheme=True`，由 classicui 按系统深浅色自动切换）；
 - **常用语**：添加 / 删除自定义词与常用短语（编码 + 内容），保存到 `~/.local/share/rstype/phrases.tsv`，立即生效；
+- **高级**：配置备份与迁移（导出/导入 JSON：设置 + 常用语 + 可选用户词频，覆盖前保留 `.bak`；也可用 `rstype-settings --export-config <file>` / `--import-config <file>`）、重新打开首次运行向导、软件更新检查（`CheckUpdate` + `UpdateUrl`，仅提示不自动安装，方案见 `docs/自动更新方案.md`）、维护工具（环境自检/导出诊断日志/重载输入法/恢复默认设置）；
 - **关于**：版本、引擎 ABI、配置/词库/常用语/用户词频路径与统计、打开目录按钮、开源许可说明。
+
+首次启动且尚无配置时会自动弹出**首次运行向导**：环境检查（词库/fcitx5/主题）→ 基础偏好（主题、候选排列、标点、Shift 切换）→ 完成并可选加入 fcitx5 输入法列表；之后可在「高级」页重新打开。
 
 ![设置窗口 · 输入](docs/images/settings-input.png)
 ![设置窗口 · 外观](docs/images/settings-appearance.png)
@@ -219,6 +223,8 @@ rstype-config setup
 
 # 性能
 ./target/release/rstype-cli --lexicon data/lexicon.bin bench 20
+# 预生成联想 top_words 旁路缓存（lexicon.bin.topwords；install-dev.sh 会自动生成/复制）
+./target/release/rstype-cli --lexicon data/lexicon.bin top-words
 ./scripts/eval-cases.sh data/lexicon.bin
 
 # 环境自检（检查 fcitx5 版本、插件、词库内存映射、浅/暗主题与主题模式、profile、X11/Wayland 会话与 XWayland）
@@ -231,6 +237,9 @@ rstype-config setup
 ~/.local/bin/rstype-config logs        # 导出诊断日志（不含输入内容）
 ~/.local/bin/rstype-config reload      # 重载 rstype/classicui 配置
 ~/.local/bin/rstype-config theme auto  # 按 ThemeMode/跟随系统写入 classicui 主题配置并重载
+~/.local/bin/rstype-config check-update # 检查更新（需关闭单机模式并配置 UpdateUrl；仅提示不自动安装）
+~/.local/bin/rstype-settings --export-config backup.json   # 命令行导出/导入配置备份
+~/.local/bin/rstype-settings --import-config backup.json
 
 # 全部单测
 cargo test --workspace

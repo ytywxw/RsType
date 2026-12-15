@@ -10,6 +10,7 @@
 常用语里的中文无法用输入法输入；系统自带的 PyQt5 可以通过 fcitx 的 Qt 输入法模块
 正常输入中文，且无需额外编译依赖。
 """
+import json
 import os
 import shutil
 import subprocess
@@ -77,6 +78,7 @@ DEFAULT_RSTYPE = {
     "ToggleKey": "",
     "ThemeMode": "System",
     "OfflineMode": "True",
+    "UpdateUrl": "",
     "TypoCorrection": "True",
     "DateTime": "True",
     "Calculator": "True",
@@ -154,6 +156,96 @@ def load_settings():
     for k, d in DEFAULT_RSTYPE.items():
         data[k] = read_ini_value(path, k, d)
     return data
+
+
+def atomic_write_text(path, text):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def first_run_marker():
+    return data_dir() / "first-run-done"
+
+
+def is_first_run():
+    return not first_run_marker().exists() and not rstype_conf_path().exists()
+
+
+def mark_first_run_done():
+    try:
+        marker = first_run_marker()
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("done\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def read_text_or_empty(path):
+    try:
+        return Path(path).read_text(encoding="utf-8")
+    except OSError:
+        return ""
+
+
+def export_config_bundle(path, include_learning=True):
+    """导出设置 / 常用语 /（可选）用户词频为 JSON 迁移备份。"""
+    conf_text = read_text_or_empty(rstype_conf_path())
+    if not conf_text.strip():
+        conf_text = (
+            "# RsType 配置文件（由 RsType 设置窗口或手动编辑）\n"
+            "# 开关只认 True / False；改完保存后立即生效。\n\n"
+            + "\n".join(f"{k}={v}" for k, v in DEFAULT_RSTYPE.items())
+            + "\n"
+        )
+    bundle = {
+        "format": "rstype-backup",
+        "version": 1,
+        "exported_at": int(time.time()),
+        "app": "RsType",
+        "app_version": __version__,
+        "rstype_conf": conf_text,
+        "phrases": read_text_or_empty(phrases_path()),
+        "user_model": read_text_or_empty(user_model_path()) if include_learning else "",
+    }
+    atomic_write_text(path, json.dumps(bundle, ensure_ascii=False, indent=2) + "\n")
+    return bundle
+
+
+def import_config_bundle(path):
+    """导入 JSON 备份：覆盖 rstype.conf / 常用语 / 用户词频（若备份中包含），返回摘要信息。"""
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or data.get("format") != "rstype-backup":
+        raise ValueError("不是 RsType 配置备份文件")
+    if int(data.get("version", 0)) != 1:
+        raise ValueError("不支持的备份版本")
+    conf = data.get("rstype_conf")
+    if not isinstance(conf, str) or not conf.strip():
+        raise ValueError("备份中缺少 RsType 配置文件内容")
+    phrases = data.get("phrases", "")
+    user_model = data.get("user_model", "")
+    if not isinstance(phrases, str) or not isinstance(user_model, str):
+        raise ValueError("备份文件格式异常")
+    # 覆盖前留一份当前配置 .bak
+    for src in (rstype_conf_path(), phrases_path(), user_model_path()):
+        try:
+            if Path(src).exists():
+                shutil.copy2(src, Path(str(src) + ".bak"))
+        except OSError:
+            pass
+    atomic_write_text(rstype_conf_path(), conf if conf.endswith("\n") else conf + "\n")
+    if phrases:
+        atomic_write_text(phrases_path(), phrases if phrases.endswith("\n") else phrases + "\n")
+    if user_model:
+        atomic_write_text(user_model_path(), user_model if user_model.endswith("\n") else user_model + "\n")
+    cfg = load_settings()
+    apply_theme_mode(cfg.get("ThemeMode", "System"))
+    return {
+        "phrases": len([l for l in phrases.splitlines() if l.strip() and not l.startswith("#")]) if phrases else 0,
+        "has_user_model": bool(user_model.strip()),
+    }
 
 
 def detect_system_dark():
@@ -460,7 +552,7 @@ class CandidatePreview(QtWidgets.QWidget):
 # ---------------------------------------------------------------------------
 
 NAV_ITEMS = [("input", "输入"), ("appearance", "外观"),
-             ("phrases", "常用语"), ("about", "关于")]
+             ("phrases", "常用语"), ("advanced", "高级"), ("about", "关于")]
 
 STYLE_SHEET = """
 QWidget { font-family: "Noto Sans CJK SC"; font-size: 13px; color: #1F2329; }
@@ -526,6 +618,12 @@ QCheckBox { spacing: 7px; font-size: 13px; color: #1F2329; }
 QCheckBox::indicator { width: 16px; height: 16px; }
 QCheckBox:disabled { color: #A0A6AE; }
 QMessageBox { background: #FFFFFF; }
+QDialog { background: #F5F6F7; }
+#wizardTitle { font-size: 22px; font-weight: 700; }
+#wizardSub { font-size: 13px; color: #86909C; }
+#checkOk { color: #07C160; font-size: 13px; }
+#checkWarn { color: #D97706; font-size: 13px; }
+#wizardSummary { color: #4E5969; font-size: 13px; }
 """
 
 
@@ -696,6 +794,7 @@ class SettingsWindow(QtWidgets.QWidget):
         self.pages.addWidget(self._build_input_page())
         self.pages.addWidget(self._build_appearance_page())
         self.pages.addWidget(self._build_phrases_page())
+        self.pages.addWidget(self._build_advanced_page())
         self.pages.addWidget(self._build_about_page())
         rl.addWidget(self.pages, 1)
 
@@ -970,6 +1069,124 @@ class SettingsWindow(QtWidgets.QWidget):
         cl.addWidget(self.scroll, 1)
         return page
 
+    # ---------------- 高级页 ----------------
+    def _build_advanced_page(self):
+        page = QtWidgets.QWidget()
+        outer = QtWidgets.QVBoxLayout(page)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        scroll = HiddenScrollArea()
+        scroll.setWidgetResizable(True)
+        inner = QtWidgets.QWidget()
+        inner.setObjectName("scrollHost")
+        lay = QtWidgets.QVBoxLayout(inner)
+        lay.setContentsMargins(0, 0, 6, 0)
+        lay.setSpacing(14)
+        header, _hl = self._page_header("高级", "配置备份与迁移、首次运行向导、更新检查与维护工具")
+        lay.addWidget(header)
+
+        # 配置导入导出
+        cl = self._new_card(lay, "配置备份与迁移")
+        hint = QtWidgets.QLabel("导出设置、常用语和用户词频为 JSON 备份；导入会覆盖当前配置并重新加载输入法。")
+        hint.setObjectName("hint")
+        hint.setWordWrap(True)
+        cl.addWidget(hint)
+        self.chk_export_learning = QtWidgets.QCheckBox("导出时包含用户词频学习记录")
+        self.chk_export_learning.setChecked(True)
+        self.chk_export_learning.setCursor(QtCore.Qt.PointingHandCursor)
+        cl.addWidget(self.chk_export_learning)
+        btns = QtWidgets.QHBoxLayout()
+        btns.setSpacing(10)
+        self.btn_export_cfg = QtWidgets.QPushButton("导出配置…")
+        self.btn_export_cfg.setObjectName("primary")
+        self.btn_export_cfg.setCursor(QtCore.Qt.PointingHandCursor)
+        self.btn_export_cfg.clicked.connect(self._on_export_config)
+        self.btn_import_cfg = QtWidgets.QPushButton("导入配置…")
+        self.btn_import_cfg.setObjectName("ghost")
+        self.btn_import_cfg.setCursor(QtCore.Qt.PointingHandCursor)
+        self.btn_import_cfg.clicked.connect(self._on_import_config)
+        btns.addWidget(self.btn_export_cfg)
+        btns.addWidget(self.btn_import_cfg)
+        btns.addStretch(1)
+        cl.addLayout(btns)
+        self.lbl_backup_status = QtWidgets.QLabel("尚未导出或导入备份")
+        self.lbl_backup_status.setObjectName("hint")
+        self.lbl_backup_status.setWordWrap(True)
+        cl.addWidget(self.lbl_backup_status)
+
+        # 首次运行向导
+        cl = self._new_card(lay, "首次运行向导")
+        hint = QtWidgets.QLabel("重新打开首次运行向导，可快速检查环境、选择主题与基础输入选项，并加入 fcitx5 输入法列表。")
+        hint.setObjectName("hint")
+        hint.setWordWrap(True)
+        cl.addWidget(hint)
+        btn_wiz = QtWidgets.QPushButton("打开首次运行向导")
+        btn_wiz.setObjectName("ghost")
+        btn_wiz.setCursor(QtCore.Qt.PointingHandCursor)
+        btn_wiz.clicked.connect(self._on_open_wizard)
+        row_wiz = QtWidgets.QHBoxLayout()
+        row_wiz.addWidget(btn_wiz)
+        row_wiz.addStretch(1)
+        cl.addLayout(row_wiz)
+
+        # 更新检查
+        cl = self._new_card(lay, "软件更新")
+        hint = QtWidgets.QLabel("自动更新默认关闭：仅保留手动检查与提示，不会后台下载或静默安装。检查更新需要关闭单机模式并配置 UpdateUrl。")
+        hint.setObjectName("hint")
+        hint.setWordWrap(True)
+        cl.addWidget(hint)
+        self.chk_check_update = QtWidgets.QCheckBox("允许检查更新（CheckUpdate）")
+        self.chk_check_update.setCursor(QtCore.Qt.PointingHandCursor)
+        self.chk_check_update.stateChanged.connect(
+            lambda st: self._on_toggle_flag("CheckUpdate", st))
+        self._add_row(cl, "更新检查", "", self.chk_check_update)
+        self.edit_update_url = QtWidgets.QLineEdit()
+        self.edit_update_url.setPlaceholderText("更新清单地址，例如 https://example.com/rstype/update.json（留空则禁用在线检查）")
+        self.edit_update_url.setAttribute(QtCore.Qt.WA_InputMethodEnabled, False)
+        self.edit_update_url.editingFinished.connect(self._on_update_url_changed)
+        self._add_row(cl, "UpdateUrl", "", self.edit_update_url)
+        row_upd = QtWidgets.QHBoxLayout()
+        row_upd.setSpacing(10)
+        self.btn_check_update = QtWidgets.QPushButton("立即检查更新")
+        self.btn_check_update.setObjectName("ghost")
+        self.btn_check_update.setCursor(QtCore.Qt.PointingHandCursor)
+        self.btn_check_update.clicked.connect(self._on_check_update)
+        self.lbl_update_status = QtWidgets.QLabel("")
+        self.lbl_update_status.setObjectName("hint")
+        self.lbl_update_status.setWordWrap(True)
+        row_upd.addWidget(self.btn_check_update)
+        row_upd.addWidget(self.lbl_update_status, 1)
+        cl.addLayout(row_upd)
+
+        # 维护工具
+        cl = self._new_card(lay, "维护工具")
+        tools = [
+            ("运行环境自检", self._on_run_doctor),
+            ("导出诊断日志", self._on_export_logs),
+            ("重新加载输入法", self._on_reload_addons),
+            ("恢复默认设置", self._on_reset_defaults),
+        ]
+        row_tools = QtWidgets.QHBoxLayout()
+        row_tools.setSpacing(10)
+        for label, slot in tools:
+            b = QtWidgets.QPushButton(label)
+            b.setObjectName("danger" if label == "恢复默认设置" else "ghost")
+            b.setCursor(QtCore.Qt.PointingHandCursor)
+            b.clicked.connect(slot)
+            row_tools.addWidget(b)
+        row_tools.addStretch(1)
+        cl.addLayout(row_tools)
+        hint = QtWidgets.QLabel("恢复默认设置只重置本应用管理的配置键并同步主题；不会删除常用语、用户词频与剪贴板历史。")
+        hint.setObjectName("hint")
+        hint.setWordWrap(True)
+        cl.addWidget(hint)
+
+        lay.addStretch(1)
+        scroll.setWidget(inner)
+        outer.addWidget(scroll)
+        return page
+
     # ---------------- 关于页 ----------------
     def _build_about_page(self):
         page = QtWidgets.QWidget()
@@ -1083,6 +1300,8 @@ class SettingsWindow(QtWidgets.QWidget):
         elif idx == 2:
             self._refresh_phrase_list()
         elif idx == 3:
+            self._refresh_advanced()
+        elif idx == 4:
             self._refresh_about()
 
     def _toast(self, msg):
@@ -1337,6 +1556,157 @@ class SettingsWindow(QtWidgets.QWidget):
         self._refresh_about()
         self._toast(f"已删除常用语「{text}」")
 
+    def _refresh_advanced(self):
+        self.cfg = load_settings()
+        if hasattr(self, "chk_check_update"):
+            self.chk_check_update.blockSignals(True)
+            self.chk_check_update.setChecked(self.cfg.get("CheckUpdate", "False") != "False")
+            self.chk_check_update.blockSignals(False)
+        if hasattr(self, "edit_update_url"):
+            self.edit_update_url.blockSignals(True)
+            self.edit_update_url.setText(self.cfg.get("UpdateUrl", ""))
+            self.edit_update_url.blockSignals(False)
+
+    def _rstype_config_bin(self):
+        exe_dir = Path(sys.argv[0]).resolve().parent if sys.argv and sys.argv[0] else None
+        cands = []
+        if exe_dir:
+            cands.append(exe_dir / "rstype-config")
+        cands += [Path.home() / ".local" / "bin" / "rstype-config", Path("/usr/bin/rstype-config"), Path("/usr/local/bin/rstype-config")]
+        for c in cands:
+            if c.exists():
+                return c
+        return None
+
+    def _run_config_cmd(self, args, timeout=15):
+        exe = self._rstype_config_bin()
+        if exe is None:
+            return False, "", "找不到 rstype-config 命令"
+        try:
+            out = subprocess.run([str(exe)] + list(args), capture_output=True, text=True, timeout=timeout)
+            return out.returncode == 0, out.stdout.strip(), out.stderr.strip()
+        except Exception as e:
+            return False, "", str(e)
+
+    def _on_export_config(self):
+        default = str(Path.home() / f"rstype-backup-{time.strftime('%Y%m%d-%H%M')}.json")
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "导出 RsType 配置", default, "RsType 备份 (*.json)")
+        if not path:
+            return
+        try:
+            bundle = export_config_bundle(path, self.chk_export_learning.isChecked())
+        except OSError as e:
+            self.lbl_backup_status.setText(f"导出失败：{e}")
+            self._toast("导出失败")
+            return
+        n_phrases = len([l for l in bundle["phrases"].splitlines() if l.strip() and not l.startswith("#")])
+        extra = "，含用户词频" if bundle["user_model"].strip() else ""
+        self.lbl_backup_status.setText(f"已导出到 {path}（常用语 {n_phrases} 条{extra}）")
+        self._toast("配置已导出")
+
+    def _on_import_config(self):
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "导入 RsType 配置", str(Path.home()), "RsType 备份 (*.json);;所有文件 (*)")
+        if not path:
+            return
+        self._import_config_path(path)
+
+    def _import_config_path(self, path):
+        ret = QtWidgets.QMessageBox.question(
+            self, "导入配置",
+            "导入会覆盖当前设置、常用语和备份中包含的用户词频学习记录（原文件会保留 .bak 备份），确定继续？",
+            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+            QtWidgets.QMessageBox.No,
+        )
+        if ret != QtWidgets.QMessageBox.Yes:
+            return
+        try:
+            info = import_config_bundle(path)
+        except (OSError, ValueError, json.JSONDecodeError) as e:
+            self.lbl_backup_status.setText(f"导入失败：{e}")
+            self._toast("导入失败")
+            return
+        self.cfg = load_settings()
+        self._sync_from_config()
+        self._refresh_phrase_list()
+        self._refresh_about()
+        self._refresh_learn_count()
+        self._refresh_advanced()
+        reload_addon("rstype")
+        reload_addon("classicui")
+        extra = "，已恢复用户词频" if info.get("has_user_model") else ""
+        self.lbl_backup_status.setText(f"已从 {path} 导入（常用语 {info.get('phrases', 0)} 条{extra}）")
+        self._toast("配置已导入并生效")
+
+    def _on_open_wizard(self):
+        dlg = FirstRunWizard(self, reopened=True)
+        dlg.exec_()
+        self.cfg = load_settings()
+        self._sync_from_config()
+        self._refresh_about()
+        self._refresh_advanced()
+
+    def _on_update_url_changed(self):
+        val = self.edit_update_url.text().strip()
+        if val == self.cfg.get("UpdateUrl", ""):
+            return
+        self.cfg["UpdateUrl"] = val
+        try:
+            write_ini_keys(rstype_conf_path(), {"UpdateUrl": val})
+        except OSError as e:
+            self._toast(f"保存失败：{e}")
+            return
+        self._toast("更新源已保存")
+
+    def _on_check_update(self):
+        if self.cfg.get("OfflineMode", "True") != "False":
+            self.lbl_update_status.setText("单机模式已开启：请先在“关于”页关闭单机模式后再检查更新")
+            return
+        self.lbl_update_status.setText("正在检查更新…")
+        QtWidgets.QApplication.processEvents()
+        ok, out, err = self._run_config_cmd(["check-update"])
+        text = out or err or ("检查完成" if ok else "检查失败")
+        self.lbl_update_status.setText(text.replace("\n", "  "))
+        if err and not ok:
+            QtWidgets.QMessageBox.information(self, "检查更新", text)
+        elif out:
+            QtWidgets.QMessageBox.information(self, "检查更新", out)
+
+    def _on_run_doctor(self):
+        ok, out, err = self._run_config_cmd(["doctor"], timeout=20)
+        QtWidgets.QMessageBox.information(self, "环境自检", (out or err or "自检无输出")[:6000])
+
+    def _on_export_logs(self):
+        ok, out, err = self._run_config_cmd(["logs"], timeout=20)
+        msg = out or err or "导出失败"
+        self._toast("诊断日志已导出")
+        QtWidgets.QMessageBox.information(self, "导出诊断日志", msg)
+
+    def _on_reload_addons(self):
+        ok, out, err = self._run_config_cmd(["reload"], timeout=10)
+        self._toast("输入法配置已重新加载" if ok else "重新加载失败")
+
+    def _on_reset_defaults(self):
+        ret = QtWidgets.QMessageBox.question(
+            self, "恢复默认设置",
+            "将把 RsType 的配置项恢复为默认值（主题按跟随系统重新同步），不会删除常用语、学习记录和剪贴板历史。确定继续？",
+            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+            QtWidgets.QMessageBox.No,
+        )
+        if ret != QtWidgets.QMessageBox.Yes:
+            return
+        try:
+            write_ini_keys(rstype_conf_path(), dict(DEFAULT_RSTYPE))
+        except OSError as e:
+            self._toast(f"恢复失败：{e}")
+            return
+        self.cfg = load_settings()
+        apply_theme_mode(self.cfg.get("ThemeMode", "System"))
+        self._sync_from_config()
+        self._refresh_advanced()
+        reload_addon("rstype")
+        reload_addon("classicui")
+        self._toast("已恢复默认设置")
+
     def _refresh_about(self):
         def set_row(key, main, sub):
             lbl, sub_lbl = self.about_rows[key]
@@ -1365,6 +1735,251 @@ class SettingsWindow(QtWidgets.QWidget):
         path = Path(path)
         path.mkdir(parents=True, exist_ok=True)
         QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(path)))
+
+
+class FirstRunWizard(QtWidgets.QDialog):
+    """首次运行向导：环境检查 → 基础偏好 → 完成并加入 fcitx5 输入法列表。"""
+
+    def __init__(self, parent=None, reopened=False):
+        super().__init__(parent)
+        self.setWindowTitle("RsType 首次运行向导")
+        self.setObjectName("wizard")
+        self.setWindowFlags(QtCore.Qt.Dialog | QtCore.Qt.FramelessWindowHint)
+        self.setModal(True)
+        self.resize(640, 520)
+        self.setMinimumSize(620, 500)
+        self.cfg = load_settings()
+        self.reopened = reopened
+        self._build_ui()
+        self._sync_values()
+
+    def _build_ui(self):
+        root = QtWidgets.QVBoxLayout(self)
+        root.setContentsMargins(28, 24, 28, 20)
+        root.setSpacing(14)
+
+        head = QtWidgets.QHBoxLayout()
+        title_col = QtWidgets.QVBoxLayout()
+        title_col.setSpacing(4)
+        t = QtWidgets.QLabel("欢迎使用 RsType 输入法")
+        t.setObjectName("wizardTitle")
+        sub = QtWidgets.QLabel("几步完成基础设置：本地词库、无需联网、按你的习惯开始打字。")
+        sub.setObjectName("wizardSub")
+        sub.setWordWrap(True)
+        title_col.addWidget(t)
+        title_col.addWidget(sub)
+        head.addLayout(title_col, 1)
+        btn_close = QtWidgets.QPushButton("✕")
+        btn_close.setObjectName("titleClose")
+        btn_close.setFixedSize(28, 28)
+        btn_close.setCursor(QtCore.Qt.PointingHandCursor)
+        btn_close.setFocusPolicy(QtCore.Qt.NoFocus)
+        btn_close.clicked.connect(lambda: self._finish(False))
+        head.addWidget(btn_close, 0, QtCore.Qt.AlignTop)
+        root.addLayout(head)
+
+        self.stack = QtWidgets.QStackedWidget()
+        root.addWidget(self.stack, 1)
+
+        # 步骤 1：环境检查
+        p1 = QtWidgets.QWidget()
+        l1 = QtWidgets.QVBoxLayout(p1)
+        l1.setContentsMargins(0, 4, 0, 0)
+        l1.setSpacing(10)
+        self.check_box = QtWidgets.QVBoxLayout()
+        self.check_box.setSpacing(8)
+        l1.addLayout(self.check_box)
+        note = QtWidgets.QLabel("如果缺少词库或 fcitx5，请先运行安装脚本或参考设置窗口“关于”页中的路径。")
+        note.setObjectName("hint")
+        note.setWordWrap(True)
+        l1.addWidget(note)
+        l1.addStretch(1)
+        self.stack.addWidget(p1)
+
+        # 步骤 2：基础偏好
+        p2 = QtWidgets.QWidget()
+        l2 = QtWidgets.QVBoxLayout(p2)
+        l2.setContentsMargins(0, 4, 0, 0)
+        l2.setSpacing(14)
+        card = QtWidgets.QFrame()
+        card.setObjectName("card")
+        cl = QtWidgets.QVBoxLayout(card)
+        cl.setContentsMargins(20, 16, 20, 16)
+        cl.setSpacing(12)
+        self.wiz_theme = Segmented(["跟随系统", "浅色主题", "暗色主题"])
+        self._wiz_row(cl, "候选窗主题", self.wiz_theme)
+        self.wiz_layout = Segmented(["横排", "竖排"])
+        self._wiz_row(cl, "候选排列", self.wiz_layout)
+        self.wiz_punct = Segmented(["全角标点", "半角标点"])
+        self._wiz_row(cl, "中文标点", self.wiz_punct)
+        self.wiz_shift = Segmented(["左右 Shift", "仅左 Shift", "仅右 Shift", "关闭"])
+        self._wiz_row(cl, "单按 Shift 切中英", self.wiz_shift)
+        l2.addWidget(card)
+        l2.addStretch(1)
+        self.stack.addWidget(p2)
+
+        # 步骤 3：完成
+        p3 = QtWidgets.QWidget()
+        l3 = QtWidgets.QVBoxLayout(p3)
+        l3.setContentsMargins(0, 4, 0, 0)
+        l3.setSpacing(12)
+        self.wiz_summary = QtWidgets.QLabel("")
+        self.wiz_summary.setObjectName("wizardSummary")
+        self.wiz_summary.setWordWrap(True)
+        l3.addWidget(self.wiz_summary)
+        self.chk_add_profile = QtWidgets.QCheckBox("将 RsType 加入 fcitx5 输入法列表并设为默认")
+        self.chk_add_profile.setChecked(True)
+        self.chk_add_profile.setCursor(QtCore.Qt.PointingHandCursor)
+        l3.addWidget(self.chk_add_profile)
+        hint = QtWidgets.QLabel("下一步会写入设置并重载输入法；之后可随时在设置窗口中修改。")
+        hint.setObjectName("hint")
+        hint.setWordWrap(True)
+        l3.addWidget(hint)
+        l3.addStretch(1)
+        self.stack.addWidget(p3)
+
+        foot = QtWidgets.QHBoxLayout()
+        self.btn_skip = QtWidgets.QPushButton("稍后设置")
+        self.btn_skip.setObjectName("ghost")
+        self.btn_skip.setCursor(QtCore.Qt.PointingHandCursor)
+        self.btn_skip.clicked.connect(lambda: self._finish(False))
+        self.btn_prev = QtWidgets.QPushButton("上一步")
+        self.btn_prev.setObjectName("ghost")
+        self.btn_prev.setCursor(QtCore.Qt.PointingHandCursor)
+        self.btn_prev.clicked.connect(self._prev)
+        self.btn_next = QtWidgets.QPushButton("下一步")
+        self.btn_next.setObjectName("primary")
+        self.btn_next.setCursor(QtCore.Qt.PointingHandCursor)
+        self.btn_next.clicked.connect(self._next)
+        self.lbl_step = QtWidgets.QLabel("1 / 3")
+        self.lbl_step.setObjectName("hint")
+        foot.addWidget(self.btn_skip)
+        foot.addStretch(1)
+        foot.addWidget(self.lbl_step)
+        foot.addWidget(self.btn_prev)
+        foot.addWidget(self.btn_next)
+        root.addLayout(foot)
+        self._render_checks()
+        self._update_buttons()
+
+    def _wiz_row(self, lay, title, control):
+        row = QtWidgets.QHBoxLayout()
+        row.setSpacing(16)
+        lbl = QtWidgets.QLabel(title)
+        lbl.setObjectName("rowTitle")
+        row.addWidget(lbl)
+        row.addStretch(1)
+        row.addWidget(control)
+        lay.addLayout(row)
+
+    def _checks(self):
+        out = []
+        lex = next((p for p in lexicon_candidates() if p.exists()), None)
+        if lex:
+            out.append((True, f"词库已就绪：{lex}"))
+        else:
+            out.append((False, "未找到 lexicon.bin：请先安装词库到 ~/.local/share/rstype/"))
+        bins = [Path.home() / ".local/bin/fcitx5", Path("/usr/local/bin/fcitx5"), Path("/usr/bin/fcitx5")]
+        fc = next((p for p in bins if p.exists()), None) or (Path(shutil.which("fcitx5")) if shutil.which("fcitx5") else None)
+        if fc:
+            out.append((True, f"fcitx5 已找到：{fc}"))
+        else:
+            out.append((False, "未找到 fcitx5：请先安装 fcitx5 5.1.x"))
+        theme = None
+        for base in (Path.home() / ".local/share/fcitx5/themes", Path("/usr/share/fcitx5/themes")):
+            if (base / "rstype").exists() and (base / "rstype-dark").exists():
+                theme = base
+                break
+        if theme:
+            out.append((True, f"候选窗浅色/暗色主题已就绪：{theme}"))
+        else:
+            out.append((False, "未找到 rstype / rstype-dark 主题：候选窗会回退为默认皮肤"))
+        out.append((True, f"配置文件位置：{rstype_conf_path()}"))
+        return out
+
+    def _render_checks(self):
+        while self.check_box.count():
+            item = self.check_box.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        for ok, text in self._checks():
+            lbl = QtWidgets.QLabel(("✓ " if ok else "! ") + text)
+            lbl.setObjectName("checkOk" if ok else "checkWarn")
+            lbl.setWordWrap(True)
+            self.check_box.addWidget(lbl)
+
+    def _sync_values(self):
+        mode = self.cfg.get("ThemeMode", "System")
+        self.wiz_theme.set_current({"System": 0, "Light": 1, "Dark": 2}.get(mode, 0))
+        self.wiz_layout.set_current(1 if self.cfg.get("CandidateLayout", "Horizontal") == "Vertical" else 0)
+        self.wiz_punct.set_current(1 if self.cfg.get("PunctuationStyle", "Fullwidth") == "Halfwidth" else 0)
+        self.wiz_shift.set_current({"Both": 0, "Left": 1, "Right": 2, "Off": 3}.get(self.cfg.get("ShiftToggle", "Both"), 0))
+
+    def _update_buttons(self):
+        idx = self.stack.currentIndex()
+        self.lbl_step.setText(f"{idx + 1} / 3")
+        self.btn_prev.setEnabled(idx > 0)
+        self.btn_prev.setVisible(idx > 0)
+        self.btn_next.setText("完成并开始使用" if idx == 2 else "下一步")
+        if idx == 2:
+            theme = {0: "跟随系统", 1: "浅色", 2: "暗色"}.get(self.wiz_theme.current(), "跟随系统")
+            layout = "竖排" if self.wiz_layout.current() == 1 else "横排"
+            punct = "半角" if self.wiz_punct.current() == 1 else "全角"
+            shift = ["左右 Shift", "仅左 Shift", "仅右 Shift", "关闭"][max(0, min(3, self.wiz_shift.current()))]
+            self.wiz_summary.setText(
+                f"即将应用：\n\n· 主题：{theme}\n· 候选排列：{layout}\n· 中文标点：{punct}\n· 单按 Shift 切中英：{shift}"
+                + ("\n· 加入 fcitx5 输入法列表并设为默认" if self.chk_add_profile.isChecked() else "")
+            )
+
+    def _prev(self):
+        if self.stack.currentIndex() > 0:
+            self.stack.setCurrentIndex(self.stack.currentIndex() - 1)
+            self._update_buttons()
+
+    def _next(self):
+        idx = self.stack.currentIndex()
+        if idx < 2:
+            self.stack.setCurrentIndex(idx + 1)
+            self._update_buttons()
+        else:
+            self._finish(True)
+
+    def _finish(self, apply_changes):
+        if apply_changes:
+            mode = {0: "System", 1: "Light", 2: "Dark"}.get(self.wiz_theme.current(), "System")
+            layout = "Vertical" if self.wiz_layout.current() == 1 else "Horizontal"
+            punct = "Halfwidth" if self.wiz_punct.current() == 1 else "Fullwidth"
+            shift = {0: "Both", 1: "Left", 2: "Right", 3: "Off"}.get(self.wiz_shift.current(), "Both")
+            try:
+                write_ini_keys(rstype_conf_path(), {
+                    "ThemeMode": mode,
+                    "CandidateLayout": layout,
+                    "PunctuationStyle": punct,
+                    "ShiftToggle": shift,
+                })
+                apply_theme_mode(mode)
+            except OSError as e:
+                QtWidgets.QMessageBox.warning(self, "保存失败", f"写入配置失败：{e}")
+                return
+            exe = None
+            for c in (Path(sys.argv[0]).resolve().parent / "rstype-config" if sys.argv and sys.argv[0] else None,
+                      Path.home() / ".local/bin/rstype-config", Path("/usr/bin/rstype-config")):
+                if c and c.exists():
+                    exe = c
+                    break
+            if self.chk_add_profile.isChecked() and exe:
+                try:
+                    subprocess.run([str(exe), "setup", "--no-restart"], capture_output=True, text=True, timeout=20)
+                except Exception:
+                    pass
+            reload_addon("rstype")
+            reload_addon("classicui")
+        mark_first_run_done()
+        self.accept()
+
+    def closeEvent(self, event):
+        mark_first_run_done()
+        super().closeEvent(event)
 
 
 class GreenCheckStyle(QtWidgets.QProxyStyle):
@@ -1408,6 +2023,35 @@ class GreenCheckStyle(QtWidgets.QProxyStyle):
 
 
 def main():
+    argv = sys.argv[1:]
+    if "--export-config" in argv:
+        i = argv.index("--export-config")
+        if i + 1 >= len(argv):
+            print("用法: rstype-settings --export-config <文件.json> [--no-learning]", file=sys.stderr)
+            return 2
+        path = argv[i + 1]
+        try:
+            bundle = export_config_bundle(path, "--no-learning" not in argv)
+        except OSError as e:
+            print(f"导出失败: {e}", file=sys.stderr)
+            return 1
+        print(f"已导出配置: {path}（常用语 {len([l for l in bundle['phrases'].splitlines() if l.strip()])} 条"
+              f"{'，含用户词频' if bundle['user_model'].strip() else ''}）")
+        return 0
+    if "--import-config" in argv:
+        i = argv.index("--import-config")
+        if i + 1 >= len(argv):
+            print("用法: rstype-settings --import-config <文件.json>", file=sys.stderr)
+            return 2
+        path = argv[i + 1]
+        try:
+            info = import_config_bundle(path)
+        except (OSError, ValueError, json.JSONDecodeError) as e:
+            print(f"导入失败: {e}", file=sys.stderr)
+            return 1
+        print(f"已导入配置: {path}（常用语 {info.get('phrases', 0)} 条"
+              f"{'，含用户词频' if info.get('has_user_model') else ''}）")
+        return 0
     app = QtWidgets.QApplication(sys.argv)
     app.setApplicationName("RsType 设置")
     app.setStyle(GreenCheckStyle())
@@ -1420,6 +2064,18 @@ def main():
         geo = screen.availableGeometry()
         w.move(geo.center().x() - w.width() // 2, geo.center().y() - w.height() // 2)
     w.show()
+    show_wizard = ("--wizard" in argv) or (
+        os.environ.get("RSTYPE_SKIP_WIZARD") != "1" and is_first_run()
+    )
+    if show_wizard:
+        def run_wizard():
+            dlg = FirstRunWizard(w, reopened=not is_first_run())
+            dlg.exec_()
+            w.cfg = load_settings()
+            w._sync_from_config()
+            w._refresh_about()
+            w._refresh_advanced()
+        QtCore.QTimer.singleShot(0, run_wizard)
     return app.exec_()
 
 

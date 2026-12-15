@@ -310,6 +310,53 @@ fn mixed_split<'a>(norm: &'a str, lex: &Lexicon) -> Option<(&'a str, &'a str)> {
     None
 }
 
+/// 检测「拼音 + 英文单词 + 拼音」夹心混打：yongvscodexiedaima → (yong, vscode, xiedaima)。
+/// 中间段要求是已知英文词，或 3 字母以上且不是纯拼音 token 组合（如 vscode）。
+fn mixed_middle_split<'a>(
+    norm: &'a str,
+    lex: &Lexicon,
+) -> Option<(&'a str, &'a str, &'a str)> {
+    if full_pinyin_syllables(norm).is_some() {
+        return None;
+    }
+    let n = norm.len();
+    if n < 5 {
+        return None;
+    }
+    // 已知英文词优先，取最长的已知英文段；否则取最短的「像英文」的未知段
+    // （避免把后面的拼音尾巴一起吞进英文段，如把 yo+ngvscodexiedaim+a 当成混打）。
+    let mut best_known: Option<(&str, &str, &str, usize)> = None;
+    let mut best_unknown: Option<(&str, &str, &str)> = None;
+    for p in 1..n {
+        if full_pinyin_syllables(&norm[..p]).is_none() {
+            continue;
+        }
+        for q in p + 2..n {
+            if full_pinyin_syllables(&norm[q..]).is_none() {
+                continue;
+            }
+            let mid = &norm[p..q];
+            if !mid.bytes().all(|b| b.is_ascii_alphabetic()) {
+                continue;
+            }
+            let known = lex.en_exact(mid).is_some();
+            if known {
+                let len = mid.len();
+                if best_known.map_or(true, |(_, _, _, l)| len > l) {
+                    best_known = Some((&norm[..p], mid, &norm[q..], len));
+                }
+            } else if mid.len() >= 4 && (!pinyin_tokens_cover(mid) || mid.contains('v')) {
+                if best_unknown.map_or(true, |(_, m, _)| mid.len() < m.len()) {
+                    best_unknown = Some((&norm[..p], mid, &norm[q..]));
+                }
+            }
+        }
+    }
+    best_known
+        .map(|(a, b, c, _)| (a, b, c))
+        .or(best_unknown)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum VPanel {
     Menu,
@@ -330,6 +377,40 @@ pub struct ClipEntry {
     pub image: Option<String>,
 }
 
+/// 内部热路径用的轻量 FNV-1a 哈希（标准库 SipHash 对短串/小元组开销偏高）。
+#[derive(Default, Clone, Copy)]
+struct FnvHasher(u64);
+
+impl std::hash::Hasher for FnvHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = if self.0 == 0 { 0xcbf2_9ce4_8422_2325 } else { self.0 };
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        self.0 = h;
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct FnvBuildHasher;
+
+impl std::hash::BuildHasher for FnvBuildHasher {
+    type Hasher = FnvHasher;
+    #[inline]
+    fn build_hasher(&self) -> FnvHasher {
+        FnvHasher(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, FnvBuildHasher>;
+type FastSet<K> = HashSet<K, FnvBuildHasher>;
+
 pub struct Engine {
     lexicon: Arc<Lexicon>,
     options: Options,
@@ -349,6 +430,8 @@ pub struct Engine {
     next_suggestions: Vec<String>,
     /// 当前是否正在展示联想候选。
     assoc_active: bool,
+    /// 已上屏、等待按 Tab 时才真正计算联想词（避免每次上屏都扫描 bigram）。
+    assoc_pending: bool,
     /// v 工具栏当前面板。
     v_panel: VPanel,
     /// v 工具栏剪贴板历史（按时间倒序保存，置顶优先展示；持久化由 FFI 负责）。
@@ -365,6 +448,9 @@ pub struct Engine {
     grid_pages: Vec<(usize, usize)>,
     /// 最近一次上屏是否为剪贴板图片（保存图片路径，供插件设置图片剪贴板并粘贴）。
     last_commit_image: Option<String>,
+    /// 最近使用的表情/符号（v 面板顶部展示；持久化由 FFI 负责）。
+    recent_emojis: Vec<String>,
+    recent_dirty: bool,
 }
 
 fn now_unix() -> u64 {
@@ -474,6 +560,7 @@ impl Engine {
             prev_word: String::new(),
             next_suggestions: Vec::new(),
             assoc_active: false,
+            assoc_pending: false,
             v_panel: VPanel::Menu,
             clipboard_items: Vec::new(),
             expanded: false,
@@ -482,6 +569,8 @@ impl Engine {
             grid_spans: Vec::new(),
             grid_pages: Vec::new(),
             last_commit_image: None,
+            recent_emojis: Vec::new(),
+            recent_dirty: false,
         }
     }
 
@@ -838,6 +927,47 @@ impl Engine {
         )
     }
 
+    /// 当前是否处于「只显示提示框、不显示候选」的状态（计算器提示 / 空剪贴板 / 空常用语）。
+    pub fn is_hint_active(&self) -> bool {
+        if self.is_calc_hint() {
+            return true;
+        }
+        if self.options.toolbar && self.input == "v" {
+            match self.v_panel {
+                VPanel::Clipboard => self.clipboard_items.is_empty(),
+                VPanel::Phrases => self.phrases.is_empty(),
+                _ => false,
+            }
+        } else {
+            false
+        }
+    }
+
+    /// auxDown 提示框文字（计算器使用说明 / 空面板提示）；无提示返回 None。
+    pub fn hint_text(&self) -> Option<String> {
+        if self.is_calc_hint() {
+            return self.calc_hint_text();
+        }
+        if self.options.toolbar && self.input == "v" {
+            match self.v_panel {
+                VPanel::Clipboard if self.clipboard_items.is_empty() => {
+                    return Some(
+                        "暂无剪贴板内容\n复制文字或图片后，在输入框输入 v 打开剪贴板\nCtrl+P 置顶  ·  Delete 删除  ·  Shift+Delete 清空"
+                            .to_string(),
+                    );
+                }
+                VPanel::Phrases if self.phrases.is_empty() => {
+                    return Some(
+                        "暂无常用语\n在 RsType 设置 → 常用语 中添加后，输入编码即可置顶出现"
+                            .to_string(),
+                    );
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
     /// 是否刚输入 v、正在显示 v 工具栏分类面板。
     pub fn is_v_toolbar_menu(&self) -> bool {
         self.options.toolbar && self.input == "v"
@@ -872,7 +1002,7 @@ impl Engine {
 
     /// 上屏当前选中的候选（空格）。
     pub fn commit_current(&mut self) -> Action {
-        if self.is_calc_hint() {
+        if self.is_hint_active() {
             return Action::Update;
         }
         // v 工具栏主菜单：空格确认当前选中的分类（默认第一个：符号）
@@ -891,7 +1021,7 @@ impl Engine {
 
     /// 数字键 / 鼠标选择当前页第 `index` 个候选（0 起）。
     pub fn select(&mut self, index: usize) -> Action {
-        if self.is_calc_hint() {
+        if self.is_hint_active() {
             return Action::Update;
         }
         let (page_start, page_end) = self.page_bounds(self.page);
@@ -938,6 +1068,9 @@ impl Engine {
             self.learn(&c);
         }
         let text = c.text.clone();
+        if self.input.starts_with('v') {
+            self.record_recent_symbol(&text);
+        }
         let norm = normalize(&self.input);
         // 记录上文最后词（整句用分词结果最后一个词；词/单字用候选本身；长短语取末尾两字近似）
         let words = self.sentence_words.get(&c.text).cloned();
@@ -956,18 +1089,15 @@ impl Engine {
             self.clear_state();
         }
         self.last_commit_image = commit_image;
-        // 上屏后准备联想候选（默认关闭，Tab 进入联想行）
-        if self.options.associate && !self.prev_word.is_empty() {
-            self.next_suggestions = self.lexicon.associations_for(&self.prev_word);
-        } else {
-            self.next_suggestions.clear();
-        }
+        // 上屏后等待 Tab 再计算联想词（避免每次上屏都扫描 bigram / top_words）
+        self.next_suggestions.clear();
+        self.assoc_pending = self.options.associate && !self.prev_word.is_empty();
         Action::Commit(text)
     }
 
     /// 回车：原样上屏当前输入字母。
     pub fn commit_raw(&mut self) -> Action {
-        if self.is_calc_hint() {
+        if self.is_hint_active() {
             return Action::Update;
         }
         if self.input.is_empty() {
@@ -975,6 +1105,8 @@ impl Engine {
         }
         let text = normalize(&self.input);
         self.prev_word.clear();
+        self.next_suggestions.clear();
+        self.assoc_pending = false;
         self.clear_state();
         Action::Commit(text)
     }
@@ -1042,6 +1174,12 @@ impl Engine {
 
     /// 进入联想行（Tab，在已上屏后没有组合输入时调用）。
     pub fn start_associations(&mut self) -> Action {
+        if self.assoc_pending && self.input.is_empty() && !self.assoc_active {
+            self.assoc_pending = false;
+            if !self.prev_word.is_empty() {
+                self.next_suggestions = self.lexicon.associations_for(&self.prev_word);
+            }
+        }
         if !self.input.is_empty() || self.assoc_active || self.next_suggestions.is_empty() {
             return Action::NotHandled;
         }
@@ -1173,6 +1311,68 @@ impl Engine {
         }
     }
 
+    /// 删除剪贴板面板当前选中的条目（Delete）；并尽量把光标留在原位置。
+    pub fn delete_clipboard_current(&mut self) -> Action {
+        if !(self.input == "v" && self.options.toolbar && self.v_panel == VPanel::Clipboard) {
+            return Action::NotHandled;
+        }
+        let Some(c) = self.candidates.get(self.cursor).cloned() else {
+            return Action::NotHandled;
+        };
+        let before = self.clipboard_items.len();
+        self.clipboard_items.retain(|e| e.text != c.text);
+        if self.clipboard_items.len() == before {
+            return Action::NotHandled;
+        }
+        let idx = self.cursor;
+        self.recompute();
+        if self.candidates.is_empty() {
+            self.cursor = 0;
+            self.page = 0;
+        } else {
+            self.cursor = idx.min(self.candidates.len() - 1);
+            self.page = self.page_of_cursor();
+        }
+        Action::Update
+    }
+
+    pub fn is_clipboard_panel(&self) -> bool {
+        self.input == "v" && self.options.toolbar && self.v_panel == VPanel::Clipboard
+    }
+
+    /// 最近使用的表情/符号列表（供 UI 展示/持久化）。
+    pub fn recent_emojis(&self) -> &[String] {
+        &self.recent_emojis
+    }
+
+    pub fn set_recent_emojis(&mut self, mut items: Vec<String>) {
+        let mut seen = HashSet::new();
+        items.retain(|x| !x.is_empty() && crate::emoji::kind_of(x) != 0 && seen.insert(x.clone()));
+        items.truncate(24);
+        self.recent_emojis = items;
+        self.recent_dirty = false;
+        if self.input == "v" && self.options.toolbar && matches!(self.v_panel, VPanel::Emoji | VPanel::Symbols) {
+            self.recompute();
+        }
+    }
+
+    /// 自上次保存以来最近使用列表是否变化。
+    pub fn take_recent_dirty(&mut self) -> bool {
+        let dirty = self.recent_dirty;
+        self.recent_dirty = false;
+        dirty
+    }
+
+    fn record_recent_symbol(&mut self, text: &str) {
+        if crate::emoji::kind_of(text) == 0 {
+            return;
+        }
+        self.recent_emojis.retain(|x| x != text);
+        self.recent_emojis.insert(0, text.to_string());
+        self.recent_emojis.truncate(24);
+        self.recent_dirty = true;
+    }
+
     pub fn clipboard_item_pinned(&self, text: &str) -> bool {
         self.clipboard_items.iter().any(|e| e.text == text && e.pinned)
     }
@@ -1206,7 +1406,13 @@ impl Engine {
         Action::Update
     }
 
-    pub fn has_associations(&self) -> bool {
+    pub fn has_associations(&mut self) -> bool {
+        if self.assoc_pending && self.input.is_empty() && !self.assoc_active {
+            self.assoc_pending = false;
+            if !self.prev_word.is_empty() {
+                self.next_suggestions = self.lexicon.associations_for(&self.prev_word);
+            }
+        }
         !self.next_suggestions.is_empty()
     }
 
@@ -1483,7 +1689,7 @@ impl Engine {
             return;
         }
         // 1) 自定义词 / 常用语（精确编码或拼音前缀匹配，置顶）
-        let mut seen: HashSet<String> = HashSet::new();
+        let mut seen: FastSet<String> = FastSet::default();
         // 1.0) 日期 / 时间 / 星期快捷词
         if self.options.date_time && boundaries.is_empty() {
             for text in crate::datetime::special_candidates(&norm) {
@@ -1513,43 +1719,110 @@ impl Engine {
         phrase_cands.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
         self.candidates.extend(phrase_cands);
 
-        // 1.5) 中英混打：拼音前缀 + 英文后缀（woaigithub → 我爱GitHub）
+        // 1.5) 中英混打：先看「拼音 + 已知英文词后缀」是否成立（yongvscode → 用vscode）；
+        // 若整个后缀不是已知英文词，再尝试「拼音 + 英文 + 拼音」夹心混打
+        // （yongvscodexiedaima → 用vscode写代码）。
         let mut mixed = false;
-        if let Some((prefix, suffix)) = mixed_split(&norm, &self.lexicon) {
+        let suffix_split = mixed_split(&norm, &self.lexicon);
+        let prefer_suffix = suffix_split
+            .as_ref()
+            .is_some_and(|(_, suf)| self.lexicon.en_exact(suf).is_some());
+        if !prefer_suffix {
+        if let Some((prefix, mid, suffix)) = mixed_middle_split(&norm, &self.lexicon) {
             let pre = self.decode(prefix, &[]);
-            if let Some(first) = pre.sentences.first() {
-                let cn = first.text.clone();
-                let canon = self.lexicon.en_exact(suffix).map(|w| w.text.clone());
+            let post = self.decode(suffix, &[]);
+            if let (Some(first), Some(last)) = (pre.sentences.first(), post.sentences.first()) {
+                let cn_pre = first.text.clone();
+                let cn_post = last.text.clone();
+                let canon = self.lexicon.en_exact(mid).map(|w| w.text);
+                let mut made = false;
                 if let Some(en) = canon {
-                    let text = format!("{cn}{en}");
+                    let text = format!("{cn_pre}{en}{cn_post}");
                     if seen.insert(text.clone()) {
                         self.candidates.push(Candidate {
                             text,
                             kind: CandidateKind::Word,
                             comment: None,
-                            score: 8.0,
+                            score: 8.2,
                             consumed: norm.len(),
                         });
-                        mixed = true;
+                        made = true;
                     }
                 }
-                let raw = format!("{cn}{suffix}");
+                let raw = format!("{cn_pre}{mid}{cn_post}");
                 if seen.insert(raw.clone()) {
                     self.candidates.push(Candidate {
                         text: raw,
                         kind: CandidateKind::Word,
                         comment: None,
-                        score: 7.9,
+                        score: 8.1,
                         consumed: norm.len(),
                     });
-                    mixed = true;
+                    made = true;
                 }
-                if mixed {
+                if made {
+                    mixed = true;
                     let mut b = pre.best_breaks.clone();
+                    let mid_end = prefix.len() + mid.len();
+                    for pos in [prefix.len(), mid_end] {
+                        if b.last() != Some(&pos) {
+                            b.push(pos);
+                        }
+                    }
+                    for &off in &post.best_breaks {
+                        if off > 0 && off < suffix.len() {
+                            let pos = mid_end + off;
+                            if b.last() != Some(&pos) {
+                                b.push(pos);
+                            }
+                        }
+                    }
                     if b.last() != Some(&norm.len()) {
                         b.push(norm.len());
                     }
                     self.breaks = b;
+                }
+            }
+        }
+        }
+        // 1.6) 中英混打：拼音前缀 + 英文后缀（woaigithub → 我爱GitHub）
+        if !mixed {
+            if let Some((prefix, suffix)) = suffix_split {
+                let pre = self.decode(prefix, &[]);
+                if let Some(first) = pre.sentences.first() {
+                    let cn = first.text.clone();
+                    let canon = self.lexicon.en_exact(suffix).map(|w| w.text.clone());
+                    if let Some(en) = canon {
+                        let text = format!("{cn}{en}");
+                        if seen.insert(text.clone()) {
+                            self.candidates.push(Candidate {
+                                text,
+                                kind: CandidateKind::Word,
+                                comment: None,
+                                score: 8.0,
+                                consumed: norm.len(),
+                            });
+                            mixed = true;
+                        }
+                    }
+                    let raw = format!("{cn}{suffix}");
+                    if seen.insert(raw.clone()) {
+                        self.candidates.push(Candidate {
+                            text: raw,
+                            kind: CandidateKind::Word,
+                            comment: None,
+                            score: 7.9,
+                            consumed: norm.len(),
+                        });
+                        mixed = true;
+                    }
+                    if mixed {
+                        let mut b = pre.best_breaks.clone();
+                        if b.last() != Some(&norm.len()) {
+                            b.push(norm.len());
+                        }
+                        self.breaks = b;
+                    }
                 }
             }
         }
@@ -1765,10 +2038,15 @@ impl Engine {
     }
 
     fn recompute_v_panel(&mut self) {
-        let mut items: Vec<String> = match self.v_panel {
+        let mut items: Vec<String> = Vec::new();
+        let mut push = |text: &str, items: &mut Vec<String>| {
+            if !text.is_empty() && !items.iter().any(|x| x == text) {
+                items.push(text.to_string());
+            }
+        };
+        match self.v_panel {
             VPanel::Menu => {
                 // 对齐微信输入法：1 计算、2 剪贴板、3 常用语、4 表情、5 符号
-                let mut items = Vec::new();
                 if self.options.calculator {
                     items.push("计算".into());
                 }
@@ -1778,28 +2056,43 @@ impl Engine {
                 items.push("常用语".into());
                 items.push("表情".into());
                 items.push("符号".into());
-                items
             }
-            VPanel::Calc => Vec::new(),
-            VPanel::Symbols => crate::emoji::SYMBOLS.iter().map(|s| (*s).to_string()).collect(),
-            VPanel::Emoji => crate::emoji::EMOJIS.iter().map(|s| (*s).to_string()).collect(),
+            VPanel::Calc => {}
+            VPanel::Symbols => {
+                // 最近使用的符号置顶 + 去重后的完整符号面板
+                for s in &self.recent_emojis {
+                    if crate::emoji::kind_of(s) == 2 {
+                        push(s, &mut items);
+                    }
+                }
+                for s in crate::emoji::SYMBOLS {
+                    push(s, &mut items);
+                }
+            }
+            VPanel::Emoji => {
+                for s in &self.recent_emojis {
+                    if crate::emoji::kind_of(s) == 1 {
+                        push(s, &mut items);
+                    }
+                }
+                for s in crate::emoji::EMOJIS {
+                    push(s, &mut items);
+                }
+            }
             VPanel::Phrases => {
-                let mut seen = HashSet::new();
-                self.phrases
-                    .entries()
-                    .iter()
-                    .filter(|p| seen.insert(p.text.clone()))
-                    .map(|p| p.text.clone())
-                    .collect()
+                let mut entries: Vec<&crate::user::Phrase> = self.phrases.entries().iter().collect();
+                entries.sort_by(|a, b| b.weight.cmp(&a.weight));
+                for p in entries {
+                    push(&p.text, &mut items);
+                }
             }
             VPanel::Clipboard => {
-                let mut items = self.clipboard_items.clone();
-                items.sort_by(|a, b| b.pinned.cmp(&a.pinned).then_with(|| b.ts.cmp(&a.ts)));
-                items.into_iter().map(|e| e.text).collect()
+                let mut entries = self.clipboard_items.clone();
+                entries.sort_by(|a, b| b.pinned.cmp(&a.pinned).then_with(|| b.ts.cmp(&a.ts)));
+                for e in &entries {
+                    push(&e.text, &mut items);
+                }
             }
-        };
-        if items.is_empty() && self.v_panel == VPanel::Phrases {
-            items = vec!["暂无常用语".into()];
         }
         let consumed = self.input.len();
         self.candidates = items
@@ -1844,8 +2137,14 @@ impl Engine {
             VPanel::Clipboard => {
                 let mut entries = self.clipboard_items.clone();
                 entries.sort_by(|a, b| b.pinned.cmp(&a.pinned).then_with(|| b.ts.cmp(&a.ts)));
+                let image_query = "图片".contains(q.as_str()) || "image".contains(q.as_str()) || q == "pic";
                 for e in &entries {
-                    if e.text.to_lowercase().contains(&q) {
+                    let hit = if e.image.is_some() {
+                        image_query
+                    } else {
+                        e.text.to_lowercase().contains(&q)
+                    };
+                    if hit {
                         push(&e.text, &mut items);
                     }
                 }
@@ -1947,8 +2246,8 @@ impl Engine {
         buckets[0].push(BeamState { score: 0.0, path: None });
 
         let mut cache: Vec<Option<Vec<WordMatch>>> = vec![None; n + 1];
-        let mut first_words: HashMap<String, FirstWord> = HashMap::new();
-        let mut first_chars: HashMap<String, FirstWord> = HashMap::new();
+        let mut first_words: FastMap<String, FirstWord> = FastMap::default();
+        let mut first_chars: FastMap<String, FirstWord> = FastMap::default();
         let total_syllables = full_pinyin_syllables(norm).unwrap_or(0);
         let single_syllable_input = total_syllables == 1;
         let prof = std::env::var_os("RSTYPE_PROFILE").is_some();
@@ -2105,8 +2404,8 @@ impl Engine {
     /// `entry_limit`：每个词节点最多取多少个词条（句中使用 2 个即可；输入起点取 16 个以填满候选条）。
     fn words_starting_at(&self, norm: &str, boundaries: &[usize], pos: usize, entry_limit: usize) -> Vec<WordMatch> {
         let n = norm.len();
-        let mut out: HashMap<(usize, Rc<str>), WordMatch> = HashMap::new();
-        let mut visited: HashMap<(u32, usize), usize> = HashMap::new(); // (node, pos) -> 最小前缀数
+        let mut out: FastMap<(usize, Rc<str>), WordMatch> = FastMap::default();
+        let mut visited: FastMap<(u32, usize), usize> = FastMap::default(); // (node, pos) -> 最小前缀数
         let fuzzy = if self.options.fuzzy_enabled { Some(&self.options.fuzzy) } else { None };
         // 后缀是否还能继续切分（如 "ni" 按声母 n 只吃掉 'n'，剩下 "i" 无法构成任何音节/声母 → 这种部分匹配丢弃）
         let mut can_continue = vec![false; n + 1];
@@ -3207,6 +3506,102 @@ mod tests {
         }
         type_str(&mut e, "xiangquzijieshangban");
         assert_eq!(e.candidates()[0].text, "想去字节上班");
+    }
+
+    #[test]
+    fn mixed_middle_english_between_pinyin() {
+        let mut b = crate::lexicon::Builder::new();
+        b.insert("用", &s("yong"), 600_000);
+        b.insert("写", &s("xie"), 500_000);
+        b.insert("代码", &s("dai ma"), 600_000);
+        let lex = std::sync::Arc::new(b.finish());
+        let mut e = Engine::new(lex, Options::default());
+        type_str(&mut e, "yongvscodexiedaima");
+        let texts: Vec<String> = e.candidates().iter().take(2).map(|c| c.text.clone()).collect();
+        assert_eq!(texts[0], "用vscode写代码", "{texts:?}");
+        // 已知英文后缀优先：yongvscode 不应被拆成 vsco+de
+        let mut e2 = Engine::new(
+            {
+                let mut b2 = crate::lexicon::Builder::new();
+                b2.insert("用", &s("yong"), 600_000);
+                b2.insert("的", &s("de"), 500_000);
+                std::sync::Arc::new(b2.finish())
+            },
+            Options::default(),
+        );
+        type_str(&mut e2, "yongvscode");
+        assert_eq!(e2.candidates()[0].text, "用vscode");
+    }
+
+    #[test]
+    fn empty_panels_show_hint_and_do_not_commit() {
+        let mut e = Engine::new(
+            std::sync::Arc::new(crate::lexicon::Builder::new().finish()),
+            Options { clipboard_history: true, calculator: true, toolbar: true, ..Options::default() },
+        );
+        type_str(&mut e, "v");
+        assert!(e.is_v_toolbar_menu());
+        // 菜单：计算 / 剪贴板 / 常用语 / 表情 / 符号 -> 选剪贴板
+        assert_eq!(e.select(1), Action::Update);
+        assert!(e.is_clipboard_panel());
+        assert!(e.candidates().is_empty());
+        assert!(e.is_hint_active());
+        assert!(e.hint_text().unwrap().contains("暂无剪贴板内容"));
+        assert_eq!(e.commit_current(), Action::Update);
+        assert_eq!(e.commit_raw(), Action::Update);
+        assert!(e.is_composing());
+
+        // 常用语为空时同样显示提示，且不再生成「暂无常用语」可提交假候选
+        let mut e2 = Engine::new(
+            std::sync::Arc::new(crate::lexicon::Builder::new().finish()),
+            Options { toolbar: true, ..Options::default() },
+        );
+        assert_eq!(e2.open_v_panel(2), Action::Update);
+        assert!(e2.candidates().is_empty());
+        assert!(e2.hint_text().unwrap().contains("暂无常用语"));
+    }
+
+    #[test]
+    fn clipboard_delete_keeps_cursor_and_handles_empty() {
+        let mut e = Engine::new(
+            std::sync::Arc::new(crate::lexicon::Builder::new().finish()),
+            Options { clipboard_history: true, calculator: true, toolbar: true, ..Options::default() },
+        );
+        e.add_clipboard_item_at("第一条", 100);
+        e.add_clipboard_item_at("第二条", 200);
+        type_str(&mut e, "v");
+        assert_eq!(e.select(1), Action::Update); // 剪贴板
+        assert_eq!(e.candidates()[0].text, "第二条");
+        assert_eq!(e.delete_clipboard_current(), Action::Update);
+        assert_eq!(e.clipboard_entries().len(), 1);
+        assert_eq!(e.candidates()[0].text, "第一条");
+        assert_eq!(e.delete_clipboard_current(), Action::Update);
+        assert!(e.clipboard_entries().is_empty());
+        assert!(e.candidates().is_empty());
+        assert!(e.is_hint_active());
+        assert_eq!(e.delete_clipboard_current(), Action::NotHandled);
+    }
+
+    #[test]
+    fn phrases_panel_sorted_by_weight_and_uses_recent_emoji() {
+        let quotes = crate::user::Phrases::parse("a\t甲\t10\nb\t乙\t100\n");
+        let mut e = Engine::new(
+            std::sync::Arc::new(crate::lexicon::Builder::new().finish()),
+            Options { toolbar: true, ..Options::default() },
+        )
+        .with_phrases(quotes);
+        assert_eq!(e.open_v_panel(2), Action::Update);
+        let texts: Vec<String> = e.candidates().iter().take(2).map(|c| c.text.clone()).collect();
+        assert_eq!(texts, vec!["乙".to_string(), "甲".to_string()]);
+        assert!(!e.is_hint_active());
+
+        // 表情面板：提交过的表情会出现在最近使用顶部
+        assert_eq!(e.open_v_panel(1), Action::Update);
+        let first = e.candidates()[0].text.clone();
+        assert!(crate::emoji::is_emoji_text(&first));
+        assert_eq!(e.select(0), Action::Commit(first.clone()));
+        assert_eq!(e.open_v_panel(1), Action::Update);
+        assert_eq!(e.candidates()[0].text, first);
     }
 
     #[test]

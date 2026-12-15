@@ -9,3 +9,5 @@ build/
 *.deb
 
 data/*.bin
+
+data/*.topwords

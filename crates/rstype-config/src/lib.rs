@@ -14,6 +14,7 @@ use std::path::Path;
 use rstype_core::{CandidateLayout, FuzzyOptions, Options};
 
 pub mod doctor;
+pub mod update;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArrowKeys {
@@ -104,6 +105,8 @@ pub struct Config {
     pub show_status_bar: bool,
     pub offline_mode: bool,
     pub check_update: bool,
+    /// 更新清单地址（update.json；留空则禁用在线检查）。
+    pub update_url: String,
     pub typing_stats: bool,
     pub developer_mode: bool,
     /// 写回时原样保留的未知行（含未知分组与键）。
@@ -139,6 +142,7 @@ impl Default for Config {
             show_status_bar: true,
             offline_mode: true,
             check_update: false,
+            update_url: String::new(),
             typing_stats: false,
             developer_mode: false,
             extra: String::new(),
@@ -350,6 +354,7 @@ impl Config {
             "ShowStatusBar" => b!(show_status_bar),
             "OfflineMode" => b!(offline_mode),
             "CheckUpdate" => b!(check_update),
+            "UpdateUrl" => self.update_url = val.trim().to_string(),
             "TypingStats" => b!(typing_stats),
             "DeveloperMode" => b!(developer_mode),
             _ => return false,
@@ -470,6 +475,7 @@ impl Config {
         s.push_str(&format!("ShowStatusBar={}\n", b(self.show_status_bar)));
         s.push_str(&format!("OfflineMode={}\n", b(self.offline_mode)));
         s.push_str(&format!("CheckUpdate={}\n", b(self.check_update)));
+        s.push_str(&format!("UpdateUrl={}\n", self.update_url));
         s.push_str(&format!("TypingStats={}\n", b(self.typing_stats)));
         s.push_str(&format!("DeveloperMode={}\n", b(self.developer_mode)));
         if !self.extra.is_empty() {

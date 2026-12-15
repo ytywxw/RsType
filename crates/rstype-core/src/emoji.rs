@@ -129,7 +129,43 @@ const SUGGESTIONS: &[(&str, &str)] = &[
     ("通知", "🔔"), ("正确", "✅"), ("对", "✅"), ("错误", "❌"), ("错", "❌"), ("警告", "⚠️"),
     ("注意", "⚠️"), ("疑问", "❓"), ("问号", "❓"), ("感叹", "❗"), ("厉害", "💯"), ("满分", "💯"),
     ("累", "😩"), ("困", "😴"), ("喝", "🍵"), ("酒", "🍺"), ("水果", "🍉"), ("蔬菜", "🥬"),
+    ("收到", "👌"), ("明白", "👌"), ("可以", "👌"), ("早上好", "☀️"), ("早安", "☀️"),
+    ("下午好", "🌤️"), ("晚上好", "🌙"), ("期待", "🤩"), ("惊喜", "🤩"), ("无语", "😑"),
+    ("尴尬", "😅"), ("加油", "💪"), ("辛苦了", "🙏"), ("拜托", "🙏"), ("对不起", "🙇"),
+    ("抱歉", "🙇"), ("怀疑", "🤨"), ("确认", "✅"), ("完成", "✅"), ("开始", "▶️"),
+    ("停止", "⏸️"), ("失败", "❌"), ("警告", "⚠️"), ("提醒", "🔔"), ("会议", "📅"),
+    ("加班", "💼"), ("下班", "🏠"), ("出发", "🚗"), ("到达", "📍"), ("吃饭", "🍚"),
+    ("奶茶", "🧋"), ("咖啡", "☕"), ("蛋糕", "🎂"), ("火锅", "🍲"), ("烧烤", "🍢"),
+    ("加油", "⛽"), ("红包", "🧧"), ("工资", "💰"), ("中奖", "🎉"), ("好运", "🍀"),
+    ("健康", "💪"), ("生病", "🤒"), ("医院", "🏥"), ("吃药", "💊"), ("睡觉", "😴"),
 ];
+
+/// 文本是否为表情（单条表情或带变体选择符的常见组合）。
+pub fn is_emoji_text(s: &str) -> bool {
+    if s.is_empty() || s.chars().count() > 4 {
+        return false;
+    }
+    EMOJIS.contains(&s) || EMOJI_SEARCH.iter().any(|(_, e)| *e == s)
+}
+
+/// 文本是否为常用符号（面板里的符号项）。
+pub fn is_symbol_text(s: &str) -> bool {
+    if s.is_empty() || s.chars().count() > 4 {
+        return false;
+    }
+    SYMBOLS.contains(&s) || SYMBOL_SEARCH.iter().any(|(_, e)| *e == s)
+}
+
+/// 0 非表情/符号；1 表情；2 符号（用于最近使用记录与面板过滤）。
+pub fn kind_of(s: &str) -> u8 {
+    if is_emoji_text(s) {
+        1
+    } else if is_symbol_text(s) {
+        2
+    } else {
+        0
+    }
+}
 
 /// 为候选词推荐一个 emoji（精确匹配优先，其次包含关系取最长关键词）。
 pub fn suggest(text: &str) -> Option<&'static str> {
@@ -271,10 +307,15 @@ fn query_matches(aliases: &str, q: &str) -> bool {
 
 /// 按关键词（中文/拼音/英文）搜索表情。
 pub fn search_emoji(q: &str) -> Vec<&'static str> {
-    if q.is_empty() {
-        return EMOJIS.to_vec();
-    }
     let mut out: Vec<&'static str> = Vec::new();
+    if q.is_empty() {
+        for em in EMOJIS {
+            if !out.contains(em) {
+                out.push(em);
+            }
+        }
+        return out;
+    }
     for (aliases, em) in EMOJI_SEARCH {
         if query_matches(aliases, q) && !out.contains(em) {
             out.push(em);
@@ -285,10 +326,15 @@ pub fn search_emoji(q: &str) -> Vec<&'static str> {
 
 /// 按关键词（中文/拼音/英文）搜索符号。
 pub fn search_symbols(q: &str) -> Vec<&'static str> {
-    if q.is_empty() {
-        return SYMBOLS.to_vec();
-    }
     let mut out: Vec<&'static str> = Vec::new();
+    if q.is_empty() {
+        for sym in SYMBOLS {
+            if !out.contains(sym) {
+                out.push(sym);
+            }
+        }
+        return out;
+    }
     for (aliases, sym) in SYMBOL_SEARCH {
         if query_matches(aliases, q) && !out.contains(sym) {
             out.push(sym);

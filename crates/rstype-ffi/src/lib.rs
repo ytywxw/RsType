@@ -35,6 +35,7 @@ pub struct RsEngine {
     toggle_key: CString,
     user_path: PathBuf,
     clipboard_path: PathBuf,
+    recent_path: PathBuf,
     clipboard_retention_days: u64,
     data_dir: Option<PathBuf>,
     lexicon: Arc<Lexicon>,
@@ -265,10 +266,51 @@ fn save_clipboard_history(rs: &RsEngine) -> std::io::Result<()> {
     Ok(())
 }
 
+fn load_recent_emojis(path: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let s = line.trim();
+        if s.is_empty() || s.starts_with('#') {
+            continue;
+        }
+        if rstype_core::emoji::kind_of(s) != 0 && !out.iter().any(|x| x == s) {
+            out.push(s.to_string());
+        }
+        if out.len() >= 24 {
+            break;
+        }
+    }
+    out
+}
+
+fn save_recent_emojis(rs: &RsEngine) -> std::io::Result<()> {
+    let path = &rs.recent_path;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut out = String::from("# RsType recent emoji / symbols (local only)\n");
+    for item in rs.engine.recent_emojis() {
+        out.push_str(item);
+        out.push('\n');
+    }
+    let tmp = path.with_extension("tmp");
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(out.as_bytes())?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
 impl RsEngine {
     fn refresh(&mut self) {
         self.preedit_cache = cstring(&self.engine.preedit());
-        self.hint_cache = cstring(self.engine.calc_hint_text().as_deref().unwrap_or(""));
+        self.hint_cache = cstring(self.engine.hint_text().as_deref().unwrap_or(""));
         self.context_cache = cstring(self.engine.context_word());
         self.candidate_cache = self.engine.candidates().iter().map(|c| cstring(&c.text)).collect();
     }
@@ -284,6 +326,9 @@ impl RsEngine {
                 self.commit_cache = cstring(&text);
                 self.context_cache = cstring(self.engine.context_word());
                 let _ = self.engine.user_mut().save(&self.user_path);
+                if self.engine.take_recent_dirty() {
+                    let _ = save_recent_emojis(self);
+                }
                 if self.engine.is_composing() {
                     // 分段上屏：只上屏了前缀候选，剩余拼音仍在组合中，刷新预编辑与候选缓存
                     self.refresh();
@@ -320,6 +365,7 @@ impl RsEngine {
         } else {
             self.engine.clear_clipboard();
         }
+        self.engine.set_recent_emojis(load_recent_emojis(&self.recent_path));
         // 词库文件若已更新（mtime/大小变化），这里会重新加载并热替换
         let lexicon = load_lexicon(self.data_dir.as_deref());
         self.lexicon = lexicon.clone();
@@ -367,6 +413,10 @@ pub unsafe extern "C" fn rstype_engine_new(
             .clone()
             .map(|d| d.join("clipboard.tsv"))
             .unwrap_or_else(paths::clipboard_history_path);
+        let recent_path = data_dir
+            .clone()
+            .map(|d| d.join("recent.tsv"))
+            .unwrap_or_else(|| paths::data_dir().join("recent.tsv"));
         let clipboard_retention_days = cfg.clipboard_retention_days as u64;
         let mut engine = Engine::new(lexicon.clone(), cfg.to_options())
             .with_user(UserModel::load(&user_path))
@@ -374,6 +424,7 @@ pub unsafe extern "C" fn rstype_engine_new(
         if cfg.clipboard_history {
             engine.set_clipboard_entries(load_clipboard_history(&clipboard_path, clipboard_retention_days));
         }
+        engine.set_recent_emojis(load_recent_emojis(&recent_path));
         let shift_toggle = shift_toggle_mode(&cfg);
         let punctuation_style = punctuation_style_mode(&cfg);
         let toggle_key = cstring(&cfg.toggle_key);
@@ -387,6 +438,7 @@ pub unsafe extern "C" fn rstype_engine_new(
             toggle_key,
             user_path,
             clipboard_path,
+            recent_path,
             clipboard_retention_days,
             data_dir,
             lexicon,
@@ -1034,6 +1086,32 @@ pub unsafe extern "C" fn rstype_toggle_pin_current(e: *mut RsEngine) -> u32 {
         }
         rs.apply_action(a)
     })
+}
+
+/// 剪贴板面板中删除当前选中条目（Delete），并落盘。
+/// # Safety
+/// 同 `rstype_engine_free`。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_delete_clipboard_current(e: *mut RsEngine) -> u32 {
+    let rs = engine_mut!(e);
+    ffi_guard!(ACTION_NOT_HANDLED, {
+        let a = rs.engine.delete_clipboard_current();
+        if a != Action::NotHandled {
+            let _ = save_clipboard_history(rs);
+        }
+        rs.apply_action(a)
+    })
+}
+
+/// 当前是否处于 v 工具栏剪贴板面板。
+/// # Safety
+/// 同 `rstype_engine_free`。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_is_clipboard_panel(e: *mut RsEngine) -> u32 {
+    if e.is_null() {
+        return 0;
+    }
+    unsafe { &*e }.engine.is_clipboard_panel() as u32
 }
 
 /// 第 index 个候选是否为置顶剪贴板条目。

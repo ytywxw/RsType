@@ -4,6 +4,7 @@
 //! rstype-cli [--lexicon PATH] [--config PATH] type <拼音>
 //! rstype-cli [--lexicon PATH] demo
 //! rstype-cli [--lexicon PATH] bench [迭代次数]
+//! rstype-cli [--lexicon PATH] top-words  # 预生成 lexicon.bin.topwords 联想缓存
 //! rstype-cli [--lexicon PATH] check-chars [8105.dict.yaml]
 //! rstype-cli doctor
 //! ```
@@ -46,13 +47,14 @@ fn main() -> ExitCode {
         "type" => cmd_type(&lexicon_arg, &config_arg, rest.get(1).map(|s| s.as_str()).unwrap_or("")),
         "demo" => cmd_demo(&lexicon_arg, &config_arg),
         "bench" => cmd_bench(&lexicon_arg, &config_arg, rest.get(1).and_then(|s| s.parse().ok()).unwrap_or(30)),
+        "top-words" => cmd_top_words(&lexicon_arg),
         "doctor" => cmd_doctor(&lexicon_arg, &config_arg),
         "check-chars" => cmd_check_chars(
             &lexicon_arg,
             rest.get(1).map(|s| s.as_str()).unwrap_or(".cache/rime-ice/cn_dicts/8105.dict.yaml"),
         ),
         _ => {
-            eprintln!("用法:\n  rstype-cli [--lexicon PATH] [--config PATH] type <拼音>\n  rstype-cli [--lexicon PATH] demo\n  rstype-cli [--lexicon PATH] bench [迭代次数]\n  rstype-cli [--lexicon PATH] check-chars [8105.dict.yaml]\n  rstype-cli doctor");
+            eprintln!("用法:\n  rstype-cli [--lexicon PATH] [--config PATH] type <拼音>\n  rstype-cli [--lexicon PATH] demo\n  rstype-cli [--lexicon PATH] bench [迭代次数]\n  rstype-cli [--lexicon PATH] top-words\n  rstype-cli [--lexicon PATH] check-chars [8105.dict.yaml]\n  rstype-cli doctor");
             return ExitCode::FAILURE;
         }
     };
@@ -251,6 +253,16 @@ fn cmd_bench(lexicon_arg: &Option<PathBuf>, config_arg: &Option<PathBuf>, iters:
     let mut e = load_engine(lexicon_arg, config_arg)?;
     let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
     println!("词库加载: {:.1} ms", load_ms);
+    // 首次联想需要扫描词条构建 top_words 缓存，单独测一次避免混入逐键延迟
+    e.cancel();
+    let t_assoc = Instant::now();
+    for c in "nihao".chars() {
+        e.process_char(c);
+    }
+    e.commit_current();
+    let _ = e.start_associations();
+    println!("首次联想（top_words 预计算）: {:.1} ms", t_assoc.elapsed().as_secs_f64() * 1000.0);
+    e.cancel();
     let samples = [
         "xiangquzijieshangban",
         "jintiantianqizhenhaowomenyiqiqugongyuanba",
@@ -304,6 +316,28 @@ fn cmd_bench(lexicon_arg: &Option<PathBuf>, config_arg: &Option<PathBuf>, iters:
         p2(0.90),
         p2(0.99),
         *per_key.last().unwrap()
+    );
+    Ok(())
+}
+
+fn cmd_top_words(lexicon_arg: &Option<PathBuf>) -> Result<(), String> {
+    let path = find_lexicon(lexicon_arg)
+        .ok_or_else(|| "找不到 lexicon.bin，请用 --lexicon 指定".to_string())?;
+    let t0 = Instant::now();
+    let lex = Lexicon::load(&path).map_err(|e| format!("加载词库 {} 失败: {e}", path.display()))?;
+    let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let t1 = Instant::now();
+    let n = lex
+        .write_top_words_cache(&path)
+        .map_err(|e| format!("写入 topwords 缓存失败: {e}"))?;
+    let mut side = path.as_os_str().to_os_string();
+    side.push(".topwords");
+    println!(
+        "已生成 {}（{} 个常用词，扫描 {:.1} ms，加载 {:.1} ms）",
+        PathBuf::from(side).display(),
+        n,
+        t1.elapsed().as_secs_f64() * 1000.0,
+        load_ms
     );
     Ok(())
 }

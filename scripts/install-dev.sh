@@ -42,6 +42,12 @@ if [ ! -f "$ROOT/data/lexicon.bin" ]; then
 fi
 mkdir -p "$PREFIX/share/rstype"
 cp -f "$ROOT/data/lexicon.bin" "$PREFIX/share/rstype/lexicon.bin"
+# 联想 top_words 旁路缓存（避免首次上屏后按键卡 100ms+）
+if [ -f "$ROOT/data/lexicon.bin.topwords" ]; then
+    cp -f "$ROOT/data/lexicon.bin.topwords" "$PREFIX/share/rstype/lexicon.bin.topwords"
+else
+    "$ROOT/target/release/rstype-cli" --lexicon "$PREFIX/share/rstype/lexicon.bin" top-words || true
+fi
 
 echo "==> 2/3 构建并安装 fcitx5 插件与主题到 $PREFIX"
 if ! pkg-config --exists Fcitx5Core; then

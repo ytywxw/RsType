@@ -1208,6 +1208,17 @@ public:
             keyEvent.accept();
             return;
         }
+        // 剪贴板面板：Delete 删除当前条目，Shift+Delete 清空全部
+        if (composing && !ctrl && !alt && !super && sym == FcitxKey_Delete &&
+            rstype_is_clipboard_panel(st->engine)) {
+            uint32_t a = shift ? rstype_clear_clipboard_history(st->engine)
+                               : rstype_delete_clipboard_current(st->engine);
+            if (a != RSTYPE_ACTION_NOT_HANDLED) {
+                applyAction(ic, st, a);
+            }
+            keyEvent.accept();
+            return;
+        }
         // Super+. 打开表情面板
         if (super && !ctrl && !alt && sym == FcitxKey_period) {
             if (rstype_open_v_panel(st->engine, 1) != RSTYPE_ACTION_NOT_HANDLED) {

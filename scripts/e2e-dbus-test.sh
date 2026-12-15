@@ -44,10 +44,14 @@ USER_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/rstype"
 mkdir -p "$USER_DIR"
 USER_TSV="$USER_DIR/user.tsv"
 USER_BAK="$CACHE/e2e-user.tsv.bak"
+RECENT_TSV="$USER_DIR/recent.tsv"
+RECENT_BAK="$CACHE/e2e-recent.tsv.bak"
 if [ -f "$USER_TSV" ]; then mv -f "$USER_TSV" "$USER_BAK"; else rm -f "$USER_BAK"; fi
+if [ -f "$RECENT_TSV" ]; then mv -f "$RECENT_TSV" "$RECENT_BAK"; else rm -f "$RECENT_BAK"; fi
 restore_user() {
-    rm -f "$USER_TSV"
+    rm -f "$USER_TSV" "$RECENT_TSV"
     if [ -f "$USER_BAK" ]; then mv -f "$USER_BAK" "$USER_TSV"; fi
+    if [ -f "$RECENT_BAK" ]; then mv -f "$RECENT_BAK" "$RECENT_TSV"; fi
 }
 
 # 启动私有 fcitx5（禁用 xim：X11 上 XIM 名被桌面的 fcitx4 占着，测试走 D-Bus 前端）
@@ -115,5 +119,7 @@ run_case "半成品拼音 rug"   "rug "                --expect "如果"
 run_case "候选网格按行数字选词" $'shi\x01\x01'"2" --expect "师"
 run_case "网格第一行上箭头收起" $'shi\x01\x02 ' --expect "是"
 run_case "全拼加首字母简拼" "haiyousm "         --expect "还有什么"
+run_case "中英夹心混打"     "yongvscodexiedaima " --expect "用vscode写代码"
+run_case "表情最近使用置顶" $'v43v4 ' --expect "😂"
 echo "== 结果: $pass 通过, $fail 失败 =="
 exit $((fail > 0))

@@ -26,7 +26,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use crate::syllable;
@@ -161,6 +161,8 @@ struct Layout {
 pub struct Lexicon {
     data: Data,
     layout: Layout,
+    /// 词库文件路径（用于读取/写入 top_words 旁路缓存；from_bytes 构造时为 None）。
+    path: Option<std::path::PathBuf>,
     /// 常用词缓存（按权重排序，供联想按 bigram 扫描）。
     top_words: OnceLock<Vec<String>>,
 }
@@ -278,6 +280,66 @@ fn trunc() -> io::Error {
     io::Error::new(io::ErrorKind::UnexpectedEof, "truncated lexicon")
 }
 
+fn top_words_sidecar_path(lexicon_path: &Path) -> PathBuf {
+    let mut os = lexicon_path.as_os_str().to_os_string();
+    os.push(".topwords");
+    PathBuf::from(os)
+}
+
+/// 读取并校验 top_words 旁路缓存（必须与当前 lexicon 文件字节数一致，避免词库更新后用到旧缓存）。
+fn load_top_words_sidecar(lexicon_path: &Path, size: usize) -> Option<Vec<String>> {
+    let text = fs::read_to_string(top_words_sidecar_path(lexicon_path)).ok()?;
+    let mut lines = text.lines();
+    let header = lines.next()?;
+    if header.trim() != format!("# rstype-topwords v1 size={size}") {
+        return None;
+    }
+    let mut out = Vec::new();
+    for line in lines {
+        let w = line.trim();
+        if w.is_empty() || w.starts_with('#') {
+            continue;
+        }
+        out.push(w.to_string());
+        if out.len() >= 900 {
+            break;
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// 英文词库缺失但日常输入常见的科技/产品词（小写 key；文件词库已收录时以文件为准）。
+/// 让 `vscode`、`nodejs` 这类未收录词也能参与中英混打/夹心混打的已知英文判断。
+const BUILTIN_EN: &[&str] = &[
+    "vscode", "vscodium", "chatgpt", "openai", "claude", "deepseek", "copilot", "k8s",
+    "kubernetes", "gitlab", "gitee", "mysql", "redis", "mongodb", "sqlite", "postgresql",
+    "javascript", "typescript", "nodejs", "vite", "npm", "pnpm", "yarn", "kotlin", "golang",
+    "cargo", "ubuntu", "debian", "kylin", "uos", "macos", "ios", "iphone", "ipad", "wechat",
+    "weixin", "qq", "tiktok", "douyin", "bilibili", "wps", "office", "excel", "powerpoint",
+    "bluetooth", "usb", "hdmi", "pdf", "ppt", "exe", "api", "sdk", "http", "https", "json",
+    "yaml", "toml", "xml", "html", "css", "sql", "bash", "shell", "ssh", "svn", "vim",
+    "neovim", "emacs", "idea", "pycharm", "webstorm", "androidstudio", "xcode", "figma",
+    "photoshop", "notion", "slack", "discord", "telegram", "whatsapp", "youtube", "google",
+    "twitter", "facebook", "instagram", "netflix", "spotify", "steam", "openwrt", "vmware",
+    "virtualbox", "qemu", "wsl", "powershell", "nginx", "apache", "docker", "linux", "python",
+    "github", "git", "java",
+];
+
+fn builtin_en_map() -> &'static HashMap<String, u32> {
+    static MAP: OnceLock<HashMap<String, u32>> = OnceLock::new();
+    MAP.get_or_init(|| {
+        let mut m = HashMap::new();
+        for (i, w) in BUILTIN_EN.iter().enumerate() {
+            m.entry((*w).to_string()).or_insert(1000 - i as u32);
+        }
+        m
+    })
+}
+
 impl Lexicon {
     /// 用词条构造词库（先建临时 HashMap，再拍平为紧凑数组）。
     /// 同一编码下重复的词条保留最大权重。
@@ -319,22 +381,31 @@ impl Lexicon {
                                 return Err(io::Error::new(io::ErrorKind::InvalidData, "bad lexicon layout"));
                             }
                         };
+                        let top_words = OnceLock::new();
+                        if let Some(words) = load_top_words_sidecar(path, len) {
+                            let _ = top_words.set(words);
+                        }
                         return Ok(Self {
                             data: Data::Mapped { ptr: ptr as *const u8, len },
                             layout,
-                            top_words: OnceLock::new(),
+                            path: Some(path.to_path_buf()),
+                            top_words,
                         });
                     }
                 }
             }
         }
         let bytes = fs::read(path)?;
-        Self::from_owned(bytes)
+        Self::from_owned_with_path(bytes, Some(path.to_path_buf()))
     }
 
     fn from_owned(bytes: Vec<u8>) -> io::Result<Self> {
+        Self::from_owned_with_path(bytes, None)
+    }
+
+    fn from_owned_with_path(bytes: Vec<u8>, path: Option<std::path::PathBuf>) -> io::Result<Self> {
         let layout = Layout::parse(&bytes)?;
-        Ok(Self { data: Data::Owned(bytes), layout, top_words: OnceLock::new() })
+        Ok(Self { data: Data::Owned(bytes), layout, path, top_words: OnceLock::new() })
     }
 
     pub fn from_bytes(data: &[u8]) -> io::Result<Self> {
@@ -350,7 +421,25 @@ impl Lexicon {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(path, self.data.bytes())
+        fs::write(path, self.data.bytes())?;
+        // 同步生成 top_words 旁路缓存（失败不影响词库本身）
+        let _ = self.write_top_words_cache(path);
+        Ok(())
+    }
+
+    /// 预生成/刷新 `lexicon.bin.topwords` 旁路缓存，避免首次联想扫描全部词条（约 120ms）。
+    pub fn write_top_words_cache(&self, lexicon_path: &Path) -> io::Result<usize> {
+        let words = self.top_words();
+        let side = top_words_sidecar_path(lexicon_path);
+        let mut out = format!("# rstype-topwords v1 size={}\n", self.data.bytes().len());
+        for w in words {
+            out.push_str(w);
+            out.push('\n');
+        }
+        let tmp = side.with_extension("topwords.tmp");
+        fs::write(&tmp, out.as_bytes())?;
+        fs::rename(&tmp, &side)?;
+        Ok(words.len())
     }
 
     /// 是否以 mmap 只读映射方式加载。
@@ -508,7 +597,7 @@ impl Lexicon {
                 }
             }
         }
-        None
+        builtin_en_map().get(&key).map(|&weight| EnWord { text: key.clone(), key, weight })
     }
 
     /// 英文前缀匹配（按权重降序，最多 limit 个）。
@@ -577,6 +666,19 @@ impl Lexicon {
             for (_, w) in items {
                 if seen.insert(w.clone()) {
                     out.push(w);
+                }
+            }
+            // 首次扫描较慢（约 120ms）：若加载自文件，顺便落盘旁路缓存供下次快速加载
+            if let Some(p) = &self.path {
+                let side = top_words_sidecar_path(p);
+                let mut buf = format!("# rstype-topwords v1 size={}\n", self.data.bytes().len());
+                for w in &out {
+                    buf.push_str(w);
+                    buf.push('\n');
+                }
+                let tmp = side.with_extension("topwords.tmp");
+                if fs::write(&tmp, buf.as_bytes()).is_ok() {
+                    let _ = fs::rename(&tmp, &side);
                 }
             }
             out

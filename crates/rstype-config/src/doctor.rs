@@ -341,8 +341,14 @@ pub fn collect() -> (String, usize) {
         if xmod.is_empty() { "(未设置)" } else { &xmod }
     ));
 
-    // 6) 单机/隐私
+    // 6) 单机/隐私与更新检查
+    let upd_cfg = Config::load(&conf_path);
     r.line("[·] 单机模式: 本程序运行期间不发起任何网络请求（引擎/插件/设置窗口均无联网代码），CheckUpdate 默认关闭");
+    r.line(format!(
+        "[·] 更新检查: CheckUpdate={}，UpdateUrl={}（仅手动检查提示，不自动下载/安装；安全方案见 docs/自动更新方案.md）",
+        if upd_cfg.check_update { "True" } else { "False" },
+        if upd_cfg.update_url.is_empty() { "未配置".to_string() } else { upd_cfg.update_url.clone() }
+    ));
 
     let issues = r.issues;
     r.line(format!("自检完成：{} 个问题", issues));
