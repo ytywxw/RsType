@@ -250,6 +250,35 @@ fn mixed_split<'a>(norm: &'a str, lex: &Lexicon) -> Option<(&'a str, &'a str)> {
     if n < 3 {
         return None;
     }
+    // 第一轮：后缀是词库里的英文词（email/log/linux/qq/chatgpt…）。
+    // 优先于「后缀看起来也像简拼」的猜测：如 fasongemail 后缀 email 本身可拆成
+    // e'mai'l，但它是明确收录的英文词；同理 haiyousm 的 sm 不是英文词，仍走中文简拼。
+    // 前缀由短到长扫描（即取最长的英文后缀）：fasongemail 取 fasong+email 而不是 fasonge+mail，
+    // chongqininginx 取 chongqi+nginx 而不是 chongqini+ginx。
+    for s in 1..n {
+        if n - s < 2 {
+            continue;
+        }
+        let prefix = &norm[..s];
+        let suffix = &norm[s..];
+        if full_pinyin_syllables(prefix).is_none() {
+            continue;
+        }
+        if lex.en_exact(suffix).is_some() {
+            return Some((prefix, suffix));
+        }
+    }
+    // 第二轮：未知英文后缀（如 vscode、python 变体等）。
+    // 若存在更长的完整拼音前缀切分、且剩下的尾巴仍是合法拼音前缀（半成品音节），
+    // 说明这段输入更像「拼音还没打完」（如 kais=kaish…、kaishicaid=kaishicai+dan 的半成品 d），
+    // 不能把末尾的 is / id 当成英文后缀（否则会出「咯is」「开始才ID」而丢掉「开始/开始菜单」）。
+    let suffix_is_pinyin_prefix = |a: usize| -> bool {
+        if a >= n {
+            return false;
+        }
+        let tail = &norm[a..];
+        syllable::SYLLABLES.iter().any(|sy| sy.len() >= tail.len() && sy.starts_with(tail))
+    };
     for s in (1..n).rev() {
         if n - s < 2 {
             continue;
@@ -260,16 +289,6 @@ fn mixed_split<'a>(norm: &'a str, lex: &Lexicon) -> Option<(&'a str, &'a str)> {
         if full_pinyin_syllables(suffix).is_some() {
             continue;
         }
-        // 若存在更长的完整拼音前缀切分、且剩下的尾巴仍是合法拼音前缀（半成品音节），
-        // 说明这段输入更像「拼音还没打完」（如 kais=kaish…、kaishicaid=kaishicai+dan 的半成品 d），
-        // 不能把末尾的 is / id 当成英文后缀（否则会出「咯is」「开始才ID」而丢掉「开始/开始菜单」）。
-        let suffix_is_pinyin_prefix = |a: usize| -> bool {
-            if a >= n {
-                return false;
-            }
-            let tail = &norm[a..];
-            syllable::SYLLABLES.iter().any(|sy| sy.len() >= tail.len() && sy.starts_with(tail))
-        };
         if (s + 1..n).any(|s2| {
             full_pinyin_syllables(&norm[..s2]).is_some()
                 && (suffix_is_pinyin_prefix(s2) || pinyin_prefix_cover(&norm[s2..]))
@@ -277,14 +296,13 @@ fn mixed_split<'a>(norm: &'a str, lex: &Lexicon) -> Option<(&'a str, &'a str)> {
             continue;
         }
         // 后缀可以整段切成拼音 token（全拼/简拼声母/半成品前缀）时，视为简拼中文而非英文后缀：
-        // 如 gaizuosm = gai'zuo's'm → 该做什么、haiyousm = hai'you's'm → 还有什么，
-        // 不能切成「该做 + sm」「还有 + usm」（更不能退而求其次把 you 拆成 yo 让后缀变成 usm）。
-        // 已知英文词优先按英文处理（如 woxihuanqq 里的 QQ），但只要不是词库英文词就保留简拼。
-        if lex.en_exact(suffix).is_none() && pinyin_tokens_cover(suffix) {
+        // 如 gaizuosm = gai'zuo's'm → 该做什么、haiyousm = hai'you's'm → 还有什么。
+        if pinyin_tokens_cover(suffix) {
             continue;
         }
-        let known = lex.en_exact(suffix).is_some();
-        if !known && pre_syl < 2 {
+        // 已知英文词在上一轮已处理；真正的未知英文词允许「1 个完整音节 + 4 字母以上后缀」
+        // （如 yongvscode），2 个音节以上则保持原有宽松规则。
+        if pre_syl < 2 && suffix.len() < 4 {
             continue;
         }
         return Some((prefix, suffix));
@@ -1548,6 +1566,7 @@ impl Engine {
             && self.lexicon.en_exact(&norm).is_none()
             && full_pinyin_syllables(&norm).is_none()
             && !has_partial_tail(&norm)
+            && !is_abbrev_like(&norm)
             && norm.len() >= 2
         {
             self.typo_decode(&norm)
@@ -1680,12 +1699,14 @@ impl Engine {
                 if syl.len() > norm.len() && syl.starts_with(&norm) {
                     let Some(id) = crate::syllable::id_of(syl) else { continue };
                     let Some(node) = self.lexicon.child_exact(0, id) else { continue };
-                    for e in self.lexicon.node_entries(node).iter().take(64) {
-                        let text = self.lexicon.entry_text(*e).to_string();
+                    let entry_n = self.lexicon.node_entry_count(node).min(64);
+                    for ei in 0..entry_n {
+                        let e = self.lexicon.node_entry(node, ei);
+                        let text = self.lexicon.entry_text(e).to_string();
                         if seen.contains(&text) {
                             continue;
                         }
-                        let score = self.base_score(e, &text, false);
+                        let score = self.base_score(&e, &text, false);
                         extra.push((score, text));
                     }
                 }
@@ -2005,7 +2026,15 @@ impl Engine {
                         add += EXACT_WORD_BONUS;
                     }
                     if let Some(prev) = prev_text {
-                        add += self.lexicon.bigram_bonus(prev, &m.text);
+                        // 末尾未打完的声母匹配到的单字（如 womashangd 的 d → 到/的）：
+                        // 单字 unigram 被「的/在」等超高频虚词主导，这类位置更应相信上下文 bigram
+                        // （马上→到 2.8 远强于 马上→的 缺失回退），单独放大该转移的权重。
+                        let partial_tail_single = single_char && !m.all_full && m.end == n;
+                        let mut bonus = self.lexicon.bigram_bonus(prev, &m.text);
+                        if partial_tail_single {
+                            bonus *= 1.5;
+                        }
+                        add += bonus;
                         // 跳词二元语法：prev 与当前词之间隔着一个轻量词（如 充|一下|电 里的 充→电）
                         if let Some(pp) = st.path.as_ref().and_then(|p| p.prev.as_ref()) {
                             add += self.lexicon.skip_bigram_bonus(&pp.text, &m.text);
@@ -2106,7 +2135,11 @@ impl Engine {
             if node != 0 && (p == n || can_continue[p]) {
                 // 全拼+简拼混用且以简拼结尾、又没覆盖完整个输入（如 nihao 匹配出「你会」= ni + h）视为噪声丢弃；
                 // 纯简拼部分匹配（如 bjdx 的「北京」= b+j）仍保留，方便边打边选。
-                let mixed_prefix_partial = p < n && prefix_n > 0 && !last_is_full && full_n > 0;
+                let mixed_prefix_partial = p < n
+                    && prefix_n > 0
+                    && !last_is_full
+                    && full_n > 0
+                    && !pinyin_prefix_cover(&norm[p..]);
                 // 纯简拼的部分匹配（如 no 用声母 n 匹配「那」后剩下完整音节 o）只在剩余输入仍是简拼/声母时保留
                 let prefix_partial_bad_remainder =
                     p < n && prefix_n > 0 && full_n == 0 && !starts_with_prefix[p];
@@ -2127,12 +2160,12 @@ impl Engine {
                     false
                 };
                 if !mixed_prefix_partial && !mid_syllable_partial && !prefix_partial_bad_remainder {
-                let entries = self.lexicon.node_entries(node);
-                let take = entries.len().min(entry_limit);
-                for e in &entries[..take] {
-                    let text = self.lexicon.entry_text(*e);
+                let take = self.lexicon.node_entry_count(node).min(entry_limit);
+                for ei in 0..take {
+                    let e = self.lexicon.node_entry(node, ei);
+                    let text = self.lexicon.entry_text(e);
                     let half_char = !last_is_full && text.chars().count() <= 1;
-                    let mut score = self.base_score(e, text, false);
+                    let mut score = self.base_score(&e, text, false);
                     // 模糊音匹配不叠加用户学习加成：否则曾误选过的模糊候选（如 直接/zhijie）
                     // 会靠学习加分长期压过精确拼音的候选（字节/zijie），即使增加模糊扣分也救不回来。
                     if fuzzy_pen > 0.0 && self.options.user_learning {
@@ -2350,6 +2383,53 @@ fn has_partial_tail(norm: &str) -> bool {
     }
     let mut memo = vec![None; norm.len() + 1];
     rec(norm, 0, &mut memo)
+}
+
+/// 输入是否像正常拼音缩写/半成品组合：完整音节 + 末尾声母简拼（如 woxuyaobz、xianzaichufb），
+/// 或开头声母 + 完整音节（如 wzaikaihui），或纯声母（如 sj、hd、bjdx）。
+/// 这类输入不应触发错键还原，否则会删掉首/尾声母拼成另一个单音节/词（wzaikaihui→在开会）。
+fn is_abbrev_like(norm: &str) -> bool {
+    let n = norm.len();
+    // phase: 0 只见过前置声母 / 纯声母；1 完整音节阶段；2 完整音节之后的尾部声母
+    let mut seen = vec![[false; 3]; n + 1];
+    seen[0][0] = true;
+    for pos in 0..n {
+        for phase in 0..3 {
+            if !seen[pos][phase] {
+                continue;
+            }
+            for t in tokens_at(norm, pos, n, None) {
+                let is_full = !matches!(t.kind, TokenKind::Prefix(_));
+                let np = if is_full {
+                    match phase {
+                        0 | 1 => Some(1),
+                        _ => None,
+                    }
+                } else if let TokenKind::Prefix(ref p) = t.kind {
+                    // 只把真正的声母（单字母或 zh/ch/sh）当作缩略输入；
+                    // 半成品音节前缀（如 nihso 末尾的 o 其实想打 ao）不算，避免掩盖错键。
+                    let initial = p == "zh"
+                        || p == "ch"
+                        || p == "sh"
+                        || (p.len() == 1 && syllable::is_single_initial(p.as_bytes()[0]));
+                    if !initial {
+                        continue;
+                    }
+                    match phase {
+                        0 => Some(0),
+                        1 | 2 => Some(2),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(p2) = np {
+                    seen[t.end][p2] = true;
+                }
+            }
+        }
+    }
+    seen[n][0] || seen[n][1] || seen[n][2]
 }
 
 /// 应用一组模糊音规则，返回音节的所有变体（不含自身）及累计代价。
@@ -3366,6 +3446,29 @@ mod tests {
         let texts: Vec<String> = e.candidates().iter().take(3).map(|c| c.text.clone()).collect();
         assert_eq!(texts[0], "我爱GitHub", "{texts:?}");
         assert!(texts.contains(&"我爱github".to_string()), "{texts:?}");
+    }
+
+    #[test]
+    fn mixed_split_prefers_longest_known_english_suffix() {
+        let mut b = crate::lexicon::Builder::new();
+        b.insert_en("email", 100);
+        b.insert_en("mail", 100);
+        b.insert_en("Nginx", 100);
+        let lex = b.finish();
+        assert_eq!(mixed_split("fasongemail", &lex), Some(("fasong", "email")));
+        assert_eq!(mixed_split("chongqinginx", &lex), Some(("chongqi", "nginx")));
+        // 纯拼音输入（含半成品）不被拆成中英混打
+        assert_eq!(mixed_split("women", &lex), None);
+    }
+
+    #[test]
+    fn abbreviation_like_inputs_skip_typo_correction() {
+        for s in ["sj", "dn", "hd", "bjdx", "woxuyaobz", "xianzaichufb", "wzaikaihui", "haiyousm"] {
+            assert!(is_abbrev_like(s), "{s} 应识别为缩略/半成品输入");
+        }
+        for s in ["nihso", "nihoa", "nihsa"] {
+            assert!(!is_abbrev_like(s), "{s} 应允许错键还原");
+        }
     }
 
     #[test]

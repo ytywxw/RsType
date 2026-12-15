@@ -295,31 +295,16 @@ fn cmd_setup(no_restart: bool) -> Result<(), String> {
         println!("  配置: 保留现有 {}", conf_path.display());
     }
 
-    // classicui 主题：缺失时写默认配置；已有但主题为默认/未设置时切到 rstype
+    // classicui 主题：按 rstype.conf 的 ThemeMode 写入 Theme/DarkTheme/UseDarkTheme；
+    // 默认 System 时由 classicui 自动跟随系统深浅色切换 rstype / rstype-dark。
+    let theme_mode = read_ini_key(&conf_path, "ThemeMode").unwrap_or_else(|| "System".into());
     let classic_path = cfg_dir.join("conf/classicui.conf");
     if !classic_path.exists() {
-        let conf = "Vertical Candidate List=False\nPerScreenDPI=False\nFont=\"Noto Sans CJK SC 11\"\nMenuFont=\"Noto Sans CJK SC 11\"\nTooltipFont=\"Noto Sans CJK SC 10\"\nUseDarkTheme=False\nUseAccentColor=False\nTheme=rstype\n";
+        let conf = "Vertical Candidate List=False\nPerScreenDPI=False\nFont=\"Noto Sans CJK SC 11\"\nMenuFont=\"Noto Sans CJK SC 11\"\nTooltipFont=\"Noto Sans CJK SC 10\"\nUseAccentColor=False\n";
         write_atomic(&classic_path, conf).map_err(|e| format!("写入 {} 失败: {e}", classic_path.display()))?;
-        println!("  主题: 已创建 {}（Theme=rstype）", classic_path.display());
-    } else {
-        let text = fs::read_to_string(&classic_path).unwrap_or_default();
-        let cur = text
-            .lines()
-            .find_map(|l| {
-                let s = l.trim();
-                let (k, v) = s.split_once('=')?;
-                if k.trim() == "Theme" { Some(v.trim().to_string()) } else { None }
-            })
-            .unwrap_or_default();
-        if cur.is_empty() || cur == "default" {
-            let new_text = set_ini_value_preserve(&text, "Theme", "rstype");
-            write_atomic(&classic_path, &new_text)
-                .map_err(|e| format!("写入 {} 失败: {e}", classic_path.display()))?;
-            println!("  主题: 已设置 Theme=rstype");
-        } else {
-            println!("  主题: 保留现有 Theme={cur}");
-        }
     }
+    let (_, theme_desc) = apply_theme_config(&theme_mode);
+    println!("  主题: {}（{}）", theme_desc, classic_path.display());
 
     // fcitx5 profile
     let profile_path = cfg_dir.join("profile");
@@ -432,6 +417,95 @@ fn cmd_reload() -> Result<(), String> {
     Ok(())
 }
 
+
+fn read_ini_key(path: &Path, key: &str) -> Option<String> {
+    let text = fs::read_to_string(path).ok()?;
+    for line in text.lines() {
+        let s = line.trim();
+        if s.is_empty() || s.starts_with('#') || s.starts_with('[') {
+            continue;
+        }
+        if let Some((k, v)) = s.split_once('=') {
+            if k.trim() == key {
+                return Some(v.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+/// 根据主题模式更新 classicui.conf（Light/Dark 固定主题；System 交给 classicui 跟随系统色）。
+/// 返回 (是否深色, 说明)。不存在的键会补齐，其余键原样保留。
+fn apply_theme_config(mode: &str) -> (bool, String) {
+    let classic = paths::fcitx5_config_dir().join("conf/classicui.conf");
+    let base = fs::read_to_string(&classic).unwrap_or_else(|_| {
+        "Vertical Candidate List=False\nPerScreenDPI=False\nFont=\"Noto Sans CJK SC 11\"\nMenuFont=\"Noto Sans CJK SC 11\"\nTooltipFont=\"Noto Sans CJK SC 10\"\n".to_string()
+    });
+    // 已有用户自定义主题（非 rstype 系列）时不覆盖 Theme
+    let cur_theme = read_ini_key(&classic, "Theme").unwrap_or_default();
+    let custom_theme = !cur_theme.is_empty()
+        && cur_theme != "default"
+        && cur_theme != "rstype"
+        && cur_theme != "rstype-dark";
+    let (dark, desc) = match mode {
+        "Dark" => (true, "固定暗色（rstype-dark）".to_string()),
+        "Light" => (false, "固定浅色（rstype）".to_string()),
+        _ => (false, "跟随系统（UseDarkTheme=True，暗色时自动切换 rstype-dark）".to_string()),
+    };
+    let mut text = base;
+    let mut set = |k: &str, v: &str| {
+        text = set_ini_value_preserve(&text, k, v);
+    };
+    if !custom_theme {
+        set("Theme", if mode == "Dark" { "rstype-dark" } else { "rstype" });
+    }
+    set("DarkTheme", "rstype-dark");
+    set("UseDarkTheme", if mode == "System" { "True" } else { "False" });
+    if let Some(parent) = classic.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = write_atomic(&classic, &text);
+    (dark, desc)
+}
+
+fn cmd_theme(arg: Option<&str>) -> Result<(), String> {
+    let conf = paths::fcitx5_config_dir().join("conf/rstype.conf");
+    let mode = match arg {
+        Some(a) => match a.to_ascii_lowercase().as_str() {
+            "auto" | "system" => "System",
+            "light" => "Light",
+            "dark" => "Dark",
+            other => return Err(format!("未知主题模式: {other}（可用 auto / light / dark）")),
+        },
+        None => match read_ini_key(&conf, "ThemeMode").as_deref() {
+            Some("Dark") => "Dark",
+            Some("Light") => "Light",
+            _ => "System",
+        },
+    };
+    if arg.is_some() {
+        let base = fs::read_to_string(&conf).unwrap_or_else(|_| {
+            Config::default().to_ini()
+        });
+        let text = set_ini_value_preserve(&base, "ThemeMode", mode);
+        if let Some(parent) = conf.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        write_atomic(&conf, &text).map_err(|e| format!("写入 {} 失败: {e}", conf.display()))?;
+    }
+    let (_dark, desc) = apply_theme_config(mode);
+    println!("主题模式: {}（{}）", mode, desc);
+    println!("已更新 {}", paths::fcitx5_config_dir().join("conf/classicui.conf").display());
+    if fcitx_running() {
+        let ok = busctl(&[
+            "call", "org.fcitx.Fcitx5", "/controller",
+            "org.fcitx.Fcitx.Controller1", "ReloadAddonConfig", "s", "classicui",
+        ]);
+        println!("重载 classicui: {}", if ok { "成功" } else { "失败" });
+    }
+    Ok(())
+}
+
 fn cmd_logs() -> Result<(), String> {
     let (report, _issues) = doctor::collect();
     let mut text = String::new();
@@ -500,6 +574,7 @@ fn main() -> ExitCode {
         "doctor" => doctor::run(),
         "setup" => cmd_setup(args.iter().any(|a| a == "--no-restart")),
         "reload" => cmd_reload(),
+        "theme" => cmd_theme(args.get(1).map(|s| s.as_str())),
         "logs" => cmd_logs(),
         "open" => cmd_open(),
         "version" | "--version" => {
@@ -507,7 +582,7 @@ fn main() -> ExitCode {
             Ok(())
         }
         _ => {
-            eprintln!("用法:\n  rstype-config doctor\n  rstype-config setup [--no-restart]\n  rstype-config reload\n  rstype-config logs\n  rstype-config open");
+            eprintln!("用法:\n  rstype-config doctor\n  rstype-config setup [--no-restart]\n  rstype-config reload\n  rstype-config theme [auto|light|dark]\n  rstype-config logs\n  rstype-config open");
             return ExitCode::FAILURE;
         }
     };

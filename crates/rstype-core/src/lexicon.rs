@@ -1,18 +1,28 @@
 //! 词库：以音节序列为路径的前缀树（Trie）+ 紧凑扁平数组 + 单文件快照格式 `RSTL`。
 //!
-//! 文件格式（小端）：
+//! 加载优先使用 `mmap` 只读映射（不复制、按需分页），进程启动/词库加载接近零拷贝；
+//! 只有在无法映射时才回退到整文件读入内存。快照仍是自描述小端格式，可跨进程共享页缓存。
+//!
+//! 文件格式（小端，段内为紧打包，无结构体填充）：
 //! ```text
 //! magic: [u8;4] = "RSTL"
-//! version: u32 = 1
+//! version: u32 = 2
 //! syllable_count: u32, [len: u16 + utf8 bytes] * count
 //! node_count: u32
-//! nodes: [child_start:u32, child_len:u16, entry_start:u32, entry_len:u16] * node_count
-//! children: [syllable_id:u16, child_node:u32] * total
-//! entries: [text_off:u32, text_len:u16, weight:u32] * total      (24 -> 12 bytes with padding)
-//! blob_len: u32, blob bytes
+//! nodes: [child_start:u32, child_len:u16, entry_start:u32, entry_len:u16] * node_count   (12B)
+//! child_count: u32
+//! children: [syllable_id:u16, child_node:u32] * total                                    (6B)
+//! entry_count: u32
+//! entries: [text_off:u32, text_len:u16, weight:u32] * total                              (10B)
+//! blob_len: u32, blob bytes（中文词条文本 + 英文词条文本）
+//! en_count: u32
+//! en: [text_off:u32, text_len:u16, weight:u32] * en_count（按小写 key 排序，文本在 blob 内）(10B)
+//! bigram_count: u32
+//! bigrams: [key:u64, bonus:f32] * bigram_count（按 key 升序）                            (12B)
 //! ```
 //! 节点 0 为根。children 按 syllable_id 升序；同一节点的 entries 按 weight 降序。
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fs;
 use std::io;
@@ -23,6 +33,12 @@ use crate::syllable;
 
 pub const MAGIC: &[u8; 4] = b"RSTL";
 pub const VERSION: u32 = 2;
+
+const NODE_SIZE: usize = 12;
+const CHILD_SIZE: usize = 6;
+const ENTRY_SIZE: usize = 10;
+const EN_SIZE: usize = 10;
+const BIGRAM_SIZE: usize = 12;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NodeSpan {
@@ -53,16 +69,98 @@ pub struct EnWord {
     pub weight: u32,
 }
 
+/// 词库底层字节存储：`mmap` 只读映射或自有 `Vec<u8>`（测试 / 构建期）。
+enum Data {
+    Owned(Vec<u8>),
+    Mapped { ptr: *const u8, len: usize },
+}
+
+impl Data {
+    #[inline]
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Data::Owned(v) => v.as_slice(),
+            // SAFETY: ptr/len 来自成功的 mmap，生命周期由 Drop 中的 munmap 管理。
+            Data::Mapped { ptr, len } => unsafe { std::slice::from_raw_parts(*ptr, *len) },
+        }
+    }
+}
+
+impl Drop for Data {
+    fn drop(&mut self) {
+        if let Data::Mapped { ptr, len } = self {
+            // SAFETY: 与 mmap 的地址/长度一一对应，只解映射一次。
+            unsafe {
+                sys::munmap(*ptr as *mut std::ffi::c_void, *len);
+            }
+        }
+    }
+}
+
+// SAFETY: mmap 区域只读且不可变，`Lexicon` 通过 `&self` 访问，跨线程共享安全。
+unsafe impl Send for Data {}
+unsafe impl Sync for Data {}
+
+#[cfg(unix)]
+mod sys {
+    use std::ffi::c_void;
+    extern "C" {
+        pub fn mmap(
+            addr: *mut c_void,
+            length: usize,
+            prot: i32,
+            flags: i32,
+            fd: i32,
+            offset: i64,
+        ) -> *mut c_void;
+        pub fn munmap(addr: *mut c_void, length: usize) -> i32;
+    }
+    pub const PROT_READ: i32 = 1;
+    pub const MAP_PRIVATE: i32 = 2;
+    pub const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
+}
+
+#[inline]
+fn le16(b: &[u8]) -> u16 {
+    u16::from_le_bytes([b[0], b[1]])
+}
+
+#[inline]
+fn le32(b: &[u8]) -> u32 {
+    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+}
+
+#[inline]
+fn le64(b: &[u8]) -> u64 {
+    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+}
+
+#[inline]
+fn lef32(b: &[u8]) -> f32 {
+    f32::from_le_bytes([b[0], b[1], b[2], b[3]])
+}
+
+/// 解析后的段偏移（文件内绝对偏移）。
+#[derive(Clone, Copy)]
+struct Layout {
+    node_off: usize,
+    node_count: usize,
+    child_off: usize,
+    child_count: usize,
+    entry_off: usize,
+    entry_count: usize,
+    blob_off: usize,
+    blob_len: usize,
+    en_off: usize,
+    en_count: usize,
+    bigram_off: usize,
+    bigram_count: usize,
+}
+
 /// 已加载的词库（只读）。
 pub struct Lexicon {
-    nodes: Vec<NodeSpan>,
-    children: Vec<Child>,
-    entries: Vec<Entry>,
-    blob: Vec<u8>,
-    en: Vec<EnWord>,
-    /// 词二元语法加成（按 (prev,next) 的 64 位哈希升序）：值 >= 0，
-    /// 表示相对 unigram 的对数概率增量；未出现的词对按回退处理（加成为 0）。
-    bigrams: Vec<(u64, f32)>,
+    data: Data,
+    layout: Layout,
     /// 常用词缓存（按权重排序，供联想按 bigram 扫描）。
     top_words: OnceLock<Vec<String>>,
 }
@@ -105,26 +203,8 @@ pub fn skip_bigram_hash(prev: &str, next: &str) -> u64 {
     h
 }
 
-impl Lexicon {
-    /// 用词条构造词库（先建临时 HashMap，再拍平为紧凑数组）。
-    /// 同一编码下重复的词条保留最大权重。
-    pub fn build<I>(words: I) -> Self
-    where
-        I: IntoIterator<Item = (String, Vec<u16>, u32)>,
-    {
-        let mut builder = Builder::new();
-        for (text, syllables, weight) in words {
-            builder.insert(&text, &syllables, weight);
-        }
-        builder.finish()
-    }
-
-    pub fn load(path: &Path) -> io::Result<Self> {
-        let bytes = fs::read(path)?;
-        Self::from_bytes(&bytes)
-    }
-
-    pub fn from_bytes(data: &[u8]) -> io::Result<Self> {
+impl Layout {
+    fn parse(data: &[u8]) -> io::Result<Self> {
         let mut r = Reader::new(data);
         let magic = r.take(4)?;
         if magic != MAGIC {
@@ -141,7 +221,10 @@ impl Lexicon {
         if syl_count != syllable::SYLLABLES.len() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("syllable table mismatch: file {syl_count}, builtin {}", syllable::SYLLABLES.len()),
+                format!(
+                    "syllable table mismatch: file {syl_count}, builtin {}",
+                    syllable::SYLLABLES.len()
+                ),
             ));
         }
         for i in 0..syl_count {
@@ -154,104 +237,125 @@ impl Lexicon {
             }
         }
         let node_count = r.u32()? as usize;
-        let mut nodes = Vec::with_capacity(node_count);
-        for _ in 0..node_count {
-            nodes.push(NodeSpan {
-                child_start: r.u32()?,
-                child_len: r.u16()?,
-                entry_start: r.u32()?,
-                entry_len: r.u16()?,
-            });
-        }
-        let total_children = r.u32()? as usize;
-        let mut children = Vec::with_capacity(total_children);
-        for _ in 0..total_children {
-            children.push(Child { syllable: r.u16()?, node: r.u32()? });
-        }
-        let total_entries = r.u32()? as usize;
-        let mut entries = Vec::with_capacity(total_entries);
-        for _ in 0..total_entries {
-            entries.push(Entry { text_off: r.u32()?, text_len: r.u16()?, weight: r.u32()? });
-        }
+        let node_off = r.skip(node_count.checked_mul(NODE_SIZE).ok_or_else(trunc)?)?;
+        let child_count = r.u32()? as usize;
+        let child_off = r.skip(child_count.checked_mul(CHILD_SIZE).ok_or_else(trunc)?)?;
+        let entry_count = r.u32()? as usize;
+        let entry_off = r.skip(entry_count.checked_mul(ENTRY_SIZE).ok_or_else(trunc)?)?;
         let blob_len = r.u32()? as usize;
-        let blob = r.take(blob_len)?.to_vec();
+        let blob_off = r.skip(blob_len)?;
         let en_count = r.u32()? as usize;
-        let mut en = Vec::with_capacity(en_count);
-        for _ in 0..en_count {
-            let text_off = r.u32()? as usize;
-            let text_len = r.u16()? as usize;
-            let weight = r.u32()?;
-            let text = std::str::from_utf8(&blob[text_off..text_off + text_len])
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad utf8 in en word"))?
-                .to_string();
-            let key = text.to_ascii_lowercase();
-            en.push(EnWord { text, key, weight });
-        }
+        let en_off = r.skip(en_count.checked_mul(EN_SIZE).ok_or_else(trunc)?)?;
         let bigram_count = r.u32()? as usize;
-        let mut bigrams = Vec::with_capacity(bigram_count);
-        for _ in 0..bigram_count {
-            let key = u64::from_le_bytes(r.take(8)?.try_into().unwrap());
-            let bonus = f32::from_le_bytes(r.take(4)?.try_into().unwrap());
-            bigrams.push((key, bonus));
+        let bigram_off = r.skip(bigram_count.checked_mul(BIGRAM_SIZE).ok_or_else(trunc)?)?;
+        if r.pos != data.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("lexicon has {} trailing bytes", data.len() - r.pos),
+            ));
         }
-        Ok(Self { nodes, children, entries, blob, en, bigrams, top_words: OnceLock::new() })
+        if node_count == 0 || child_count > u32::MAX as usize || entry_count > u32::MAX as usize {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad counts"));
+        }
+        Ok(Self {
+            node_off,
+            node_count,
+            child_off,
+            child_count,
+            entry_off,
+            entry_count,
+            blob_off,
+            blob_len,
+            en_off,
+            en_count,
+            bigram_off,
+            bigram_count,
+        })
+    }
+}
+
+fn trunc() -> io::Error {
+    io::Error::new(io::ErrorKind::UnexpectedEof, "truncated lexicon")
+}
+
+impl Lexicon {
+    /// 用词条构造词库（先建临时 HashMap，再拍平为紧凑数组）。
+    /// 同一编码下重复的词条保留最大权重。
+    pub fn build<I>(words: I) -> Self
+    where
+        I: IntoIterator<Item = (String, Vec<u16>, u32)>,
+    {
+        let mut builder = Builder::new();
+        for (text, syllables, weight) in words {
+            builder.insert(&text, &syllables, weight);
+        }
+        builder.finish()
     }
 
-    /// 序列化为快照字节。
+    /// 加载词库：优先 `mmap` 只读映射（零拷贝、按需分页），失败时回退整文件读入。
+    pub fn load(path: &Path) -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            if let Ok(file) = fs::File::open(path) {
+                let len = file.metadata()?.len() as usize;
+                if len > 0 {
+                    // SAFETY: 只读映射私有文件；fd 在 mmap 后即可关闭，映射仍有效。
+                    let ptr = unsafe {
+                        sys::mmap(
+                            std::ptr::null_mut(),
+                            len,
+                            sys::PROT_READ,
+                            sys::MAP_PRIVATE,
+                            std::os::unix::io::AsRawFd::as_raw_fd(&file),
+                            0,
+                        )
+                    };
+                    if ptr != sys::MAP_FAILED {
+                        let slice = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
+                        let layout = match Layout::parse(slice) {
+                            Ok(l) => l,
+                            Err(_) => {
+                                unsafe { sys::munmap(ptr, len) };
+                                return Err(io::Error::new(io::ErrorKind::InvalidData, "bad lexicon layout"));
+                            }
+                        };
+                        return Ok(Self {
+                            data: Data::Mapped { ptr: ptr as *const u8, len },
+                            layout,
+                            top_words: OnceLock::new(),
+                        });
+                    }
+                }
+            }
+        }
+        let bytes = fs::read(path)?;
+        Self::from_owned(bytes)
+    }
+
+    fn from_owned(bytes: Vec<u8>) -> io::Result<Self> {
+        let layout = Layout::parse(&bytes)?;
+        Ok(Self { data: Data::Owned(bytes), layout, top_words: OnceLock::new() })
+    }
+
+    pub fn from_bytes(data: &[u8]) -> io::Result<Self> {
+        Self::from_owned(data.to_vec())
+    }
+
+    /// 序列化快照字节（已加载的词库直接返回原始字节副本）。
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(64 + self.nodes.len() * 12 + self.children.len() * 8);
-        out.extend_from_slice(MAGIC);
-        out.extend_from_slice(&VERSION.to_le_bytes());
-        out.extend_from_slice(&(syllable::SYLLABLES.len() as u32).to_le_bytes());
-        for s in syllable::SYLLABLES {
-            out.extend_from_slice(&(s.len() as u16).to_le_bytes());
-            out.extend_from_slice(s.as_bytes());
-        }
-        out.extend_from_slice(&(self.nodes.len() as u32).to_le_bytes());
-        for n in &self.nodes {
-            out.extend_from_slice(&n.child_start.to_le_bytes());
-            out.extend_from_slice(&n.child_len.to_le_bytes());
-            out.extend_from_slice(&n.entry_start.to_le_bytes());
-            out.extend_from_slice(&n.entry_len.to_le_bytes());
-        }
-        out.extend_from_slice(&(self.children.len() as u32).to_le_bytes());
-        for c in &self.children {
-            out.extend_from_slice(&c.syllable.to_le_bytes());
-            out.extend_from_slice(&c.node.to_le_bytes());
-        }
-        out.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
-        for e in &self.entries {
-            out.extend_from_slice(&e.text_off.to_le_bytes());
-            out.extend_from_slice(&e.text_len.to_le_bytes());
-            out.extend_from_slice(&e.weight.to_le_bytes());
-        }
-        // 英文词条的文本追加到 blob 副本末尾
-        let mut blob = self.blob.clone();
-        let mut en_meta: Vec<u8> = Vec::with_capacity(self.en.len() * 10);
-        for w in &self.en {
-            let off = blob.len() as u32;
-            blob.extend_from_slice(w.text.as_bytes());
-            en_meta.extend_from_slice(&off.to_le_bytes());
-            en_meta.extend_from_slice(&(w.text.len() as u16).to_le_bytes());
-            en_meta.extend_from_slice(&w.weight.to_le_bytes());
-        }
-        out.extend_from_slice(&(blob.len() as u32).to_le_bytes());
-        out.extend_from_slice(&blob);
-        out.extend_from_slice(&(self.en.len() as u32).to_le_bytes());
-        out.extend_from_slice(&en_meta);
-        out.extend_from_slice(&(self.bigrams.len() as u32).to_le_bytes());
-        for (key, bonus) in &self.bigrams {
-            out.extend_from_slice(&key.to_le_bytes());
-            out.extend_from_slice(&bonus.to_le_bytes());
-        }
-        out
+        self.data.bytes().to_vec()
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(path, self.to_bytes())
+        fs::write(path, self.data.bytes())
+    }
+
+    /// 是否以 mmap 只读映射方式加载。
+    pub fn is_mmap(&self) -> bool {
+        matches!(self.data, Data::Mapped { .. })
     }
 
     #[inline]
@@ -261,60 +365,105 @@ impl Lexicon {
 
     #[inline]
     pub fn node_count(&self) -> usize {
-        self.nodes.len()
+        self.layout.node_count
     }
 
     #[inline]
     pub fn entry_count(&self) -> usize {
-        self.entries.len()
+        self.layout.entry_count
     }
 
     #[inline]
     pub fn blob_size(&self) -> usize {
-        self.blob.len()
+        self.layout.blob_len
     }
 
-    /// 内存占用近似（字节），用于自检与性能报告。
+    /// 映射/持有字节数（字节），用于自检与性能报告。
     pub fn mem_size(&self) -> usize {
-        self.nodes.len() * std::mem::size_of::<NodeSpan>()
-            + self.children.len() * std::mem::size_of::<Child>()
-            + self.entries.len() * std::mem::size_of::<Entry>()
-            + self.blob.len()
-            + self.en.iter().map(|w| w.text.len() * 2 + std::mem::size_of::<EnWord>()).sum::<usize>()
-            + self.bigrams.len() * std::mem::size_of::<(u64, f32)>()
+        self.data.bytes().len()
     }
 
     #[inline]
-    pub fn node_children(&self, node: u32) -> &[Child] {
-        let s = self.nodes[node as usize];
-        &self.children[s.child_start as usize..s.child_start as usize + s.child_len as usize]
+    fn bytes(&self) -> &[u8] {
+        self.data.bytes()
     }
 
     #[inline]
-    pub fn node_entries(&self, node: u32) -> &[Entry] {
-        let s = self.nodes[node as usize];
-        &self.entries[s.entry_start as usize..s.entry_start as usize + s.entry_len as usize]
+    fn node_span(&self, node: u32) -> NodeSpan {
+        let base = self.layout.node_off + node as usize * NODE_SIZE;
+        let b = &self.bytes()[base..base + NODE_SIZE];
+        NodeSpan {
+            child_start: le32(&b[0..4]),
+            child_len: le16(&b[4..6]),
+            entry_start: le32(&b[6..10]),
+            entry_len: le16(&b[10..12]),
+        }
+    }
+
+    #[inline]
+    fn child_at(&self, i: usize) -> Child {
+        let base = self.layout.child_off + i * CHILD_SIZE;
+        let b = &self.bytes()[base..base + CHILD_SIZE];
+        Child { syllable: le16(&b[0..2]), node: le32(&b[2..6]) }
+    }
+
+    #[inline]
+    fn entry_at(&self, i: usize) -> Entry {
+        let base = self.layout.entry_off + i * ENTRY_SIZE;
+        let b = &self.bytes()[base..base + ENTRY_SIZE];
+        Entry {
+            text_off: le32(&b[0..4]),
+            text_len: le16(&b[4..6]),
+            weight: le32(&b[6..10]),
+        }
+    }
+
+    #[inline]
+    pub fn node_entry_count(&self, node: u32) -> usize {
+        self.node_span(node).entry_len as usize
+    }
+
+    /// 节点下第 `idx` 个词条（按权重降序）。
+    #[inline]
+    pub fn node_entry(&self, node: u32, idx: usize) -> Entry {
+        let s = self.node_span(node);
+        self.entry_at(s.entry_start as usize + idx)
     }
 
     #[inline]
     pub fn entry_text(&self, e: Entry) -> &str {
-        let off = e.text_off as usize;
-        std::str::from_utf8(&self.blob[off..off + e.text_len as usize]).unwrap_or("")
+        let off = self.layout.blob_off + e.text_off as usize;
+        let len = e.text_len as usize;
+        std::str::from_utf8(&self.bytes()[off..off + len]).unwrap_or("")
     }
 
     /// 精确音节边。
     #[inline]
     pub fn child_exact(&self, node: u32, syllable: u16) -> Option<u32> {
-        self.node_children(node)
-            .binary_search_by_key(&syllable, |c| c.syllable)
-            .ok()
-            .map(|i| self.node_children(node)[i].node)
+        let s = self.node_span(node);
+        let start = s.child_start as usize;
+        let len = s.child_len as usize;
+        let mut lo = 0usize;
+        let mut hi = len;
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let c = self.child_at(start + mid);
+            match c.syllable.cmp(&syllable) {
+                Ordering::Less => lo = mid + 1,
+                Ordering::Greater => hi = mid,
+                Ordering::Equal => return Some(c.node),
+            }
+        }
+        None
     }
 
     /// 以 prefix 开头的音节边（简拼 / 半成品输入）。
     pub fn children_with_prefix(&self, node: u32, prefix: &str) -> Vec<(u16, u32)> {
+        let s = self.node_span(node);
+        let start = s.child_start as usize;
         let mut out = Vec::new();
-        for c in self.node_children(node) {
+        for i in 0..s.child_len as usize {
+            let c = self.child_at(start + i);
             if syllable::name_of(c.syllable).starts_with(prefix) {
                 out.push((c.syllable, c.node));
             }
@@ -322,48 +471,89 @@ impl Lexicon {
         out
     }
 
+    #[inline]
+    fn en_at(&self, i: usize) -> (u32, u16, u32) {
+        let base = self.layout.en_off + i * EN_SIZE;
+        let b = &self.bytes()[base..base + EN_SIZE];
+        (le32(&b[0..4]), le16(&b[4..6]), le32(&b[6..10]))
+    }
+
+    #[inline]
+    fn en_text(&self, off: u32, len: u16) -> &str {
+        let start = self.layout.blob_off + off as usize;
+        let end = start + len as usize;
+        std::str::from_utf8(&self.bytes()[start..end]).unwrap_or("")
+    }
+
     /// 英文词条总数。
     #[inline]
     pub fn en_count(&self) -> usize {
-        self.en.len()
+        self.layout.en_count
     }
 
     /// 精确匹配英文词（大小写不敏感），返回权重最高的写法。
-    pub fn en_exact(&self, input: &str) -> Option<&EnWord> {
+    pub fn en_exact(&self, input: &str) -> Option<EnWord> {
         let key = input.to_ascii_lowercase();
-        let i = self.en.partition_point(|w| w.key.as_str() < key.as_str());
-        let w = self.en.get(i)?;
-        if w.key == key {
-            Some(w)
-        } else {
-            None
+        let mut lo = 0usize;
+        let mut hi = self.layout.en_count;
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let (off, len, weight) = self.en_at(mid);
+            let text = self.en_text(off, len);
+            match cmp_ascii_ci(text.as_bytes(), key.as_bytes()) {
+                Ordering::Less => lo = mid + 1,
+                Ordering::Greater => hi = mid,
+                Ordering::Equal => {
+                    return Some(EnWord { text: text.to_string(), key, weight });
+                }
+            }
         }
+        None
     }
 
     /// 英文前缀匹配（按权重降序，最多 limit 个）。
-    pub fn en_prefix(&self, prefix: &str, limit: usize) -> Vec<&EnWord> {
+    pub fn en_prefix(&self, prefix: &str, limit: usize) -> Vec<EnWord> {
         let key = prefix.to_ascii_lowercase();
-        let start = self.en.partition_point(|w| w.key.as_str() < key.as_str());
-        let mut out: Vec<&EnWord> = self
-            .en
-            .iter()
-            .skip(start)
-            .take_while(|w| w.key.starts_with(&key))
-            .collect();
+        let kb = key.as_bytes();
+        // 二分找到第一个 key >= prefix 的位置
+        let mut lo = 0usize;
+        let mut hi = self.layout.en_count;
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let (off, len, _) = self.en_at(mid);
+            let text = self.en_text(off, len);
+            if cmp_ascii_ci(text.as_bytes(), kb) == Ordering::Less {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let mut out: Vec<EnWord> = Vec::new();
+        let mut i = lo;
+        while i < self.layout.en_count {
+            let (off, len, weight) = self.en_at(i);
+            let text = self.en_text(off, len);
+            let tb = text.as_bytes();
+            if tb.len() < kb.len() || !eq_ascii_ci(&tb[..kb.len()], kb) {
+                break;
+            }
+            out.push(EnWord { text: text.to_string(), key: text.to_ascii_lowercase(), weight });
+            i += 1;
+        }
         out.sort_by(|a, b| b.weight.cmp(&a.weight).then_with(|| a.text.cmp(&b.text)));
         out.truncate(limit);
         out
     }
 
-    /// 词对 (prev, next) 的二元语法加成；`next == ""` 表示句末。未收录返回 0。
-    /// 常用词列表（权重最高的 900 个 2–4 字词），供联想候选按 bigram 扫描。
+    /// 常用词列表（权重最高的 900 个 1–4 字词），供联想候选按 bigram 扫描。
     fn top_words(&self) -> &[String] {
         self.top_words.get_or_init(|| {
             use std::cmp::Reverse;
             use std::collections::{BinaryHeap, HashSet};
             let mut heap: BinaryHeap<Reverse<(u32, String)>> = BinaryHeap::new();
-            for e in &self.entries {
-                let text = self.entry_text(*e);
+            for i in 0..self.layout.entry_count {
+                let e = self.entry_at(i);
+                let text = self.entry_text(e);
                 let n = text.chars().count();
                 if !(1..=4).contains(&n) {
                     continue;
@@ -422,18 +612,30 @@ impl Lexicon {
     }
 
     fn bigram_bonus_by_key(&self, key: u64) -> f64 {
-        if self.bigrams.is_empty() {
+        let count = self.layout.bigram_count;
+        if count == 0 {
             return 0.0;
         }
-        match self.bigrams.binary_search_by_key(&key, |x| x.0) {
-            Ok(i) => self.bigrams[i].1 as f64,
-            Err(_) => 0.0,
+        let base = self.layout.bigram_off;
+        let bytes = self.bytes();
+        let mut lo = 0usize;
+        let mut hi = count;
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let rec = &bytes[base + mid * BIGRAM_SIZE..base + (mid + 1) * BIGRAM_SIZE];
+            let k = le64(&rec[0..8]);
+            match k.cmp(&key) {
+                Ordering::Less => lo = mid + 1,
+                Ordering::Greater => hi = mid,
+                Ordering::Equal => return lef32(&rec[8..12]) as f64,
+            }
         }
+        0.0
     }
 
     #[inline]
     pub fn bigram_count(&self) -> usize {
-        self.bigrams.len()
+        self.layout.bigram_count
     }
 
     /// 供评测/自检用：按精确音节序列查词条（返回 (text, weight)，按权重降序）。
@@ -445,11 +647,31 @@ impl Lexicon {
                 None => return Vec::new(),
             }
         }
-        self.node_entries(node)
-            .iter()
-            .map(|e| (self.entry_text(*e), e.weight))
-            .collect()
+        let count = self.node_entry_count(node);
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let e = self.node_entry(node, i);
+            out.push((self.entry_text(e), e.weight));
+        }
+        out
     }
+}
+
+/// ASCII 大小写不敏感比较（用于英文词条的 key 二分）。
+fn cmp_ascii_ci(a: &[u8], b: &[u8]) -> Ordering {
+    let n = a.len().min(b.len());
+    for i in 0..n {
+        let ca = a[i].to_ascii_lowercase();
+        let cb = b[i].to_ascii_lowercase();
+        if ca != cb {
+            return ca.cmp(&cb);
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+fn eq_ascii_ci(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.eq_ignore_ascii_case(y))
 }
 
 // ---------------------------------------------------------------------------
@@ -584,7 +806,8 @@ impl Builder {
 
         for bn in &mut self.nodes {
             bn.children.sort_unstable_by_key(|c| c.0);
-            bn.entries.sort_unstable_by(|a, b| b.weight.cmp(&a.weight).then_with(|| a.text.cmp(&b.text)));
+            bn.entries
+                .sort_unstable_by(|a, b| b.weight.cmp(&a.weight).then_with(|| a.text.cmp(&b.text)));
         }
         self.en.sort_by(|a, b| a.key.cmp(&b.key).then_with(|| a.text.cmp(&b.text)));
         let en = std::mem::take(&mut self.en);
@@ -627,8 +850,72 @@ impl Builder {
                 entry_len: bn.entries.len() as u16,
             });
         }
-        Lexicon { nodes, children, entries, blob, en, bigrams, top_words: OnceLock::new() }
+        let bytes = encode_snapshot(&nodes, &children, &entries, &blob, &en, &bigrams);
+        Lexicon::from_owned(bytes).expect("encoded lexicon layout is valid")
     }
+}
+
+fn encode_snapshot(
+    nodes: &[NodeSpan],
+    children: &[Child],
+    entries: &[Entry],
+    blob_base: &[u8],
+    en: &[EnWord],
+    bigrams: &[(u64, f32)],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(
+        64 + nodes.len() * NODE_SIZE
+            + children.len() * CHILD_SIZE
+            + entries.len() * ENTRY_SIZE
+            + blob_base.len()
+            + en.len() * EN_SIZE
+            + bigrams.len() * BIGRAM_SIZE,
+    );
+    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(&VERSION.to_le_bytes());
+    out.extend_from_slice(&(syllable::SYLLABLES.len() as u32).to_le_bytes());
+    for s in syllable::SYLLABLES {
+        out.extend_from_slice(&(s.len() as u16).to_le_bytes());
+        out.extend_from_slice(s.as_bytes());
+    }
+    out.extend_from_slice(&(nodes.len() as u32).to_le_bytes());
+    for n in nodes {
+        out.extend_from_slice(&n.child_start.to_le_bytes());
+        out.extend_from_slice(&n.child_len.to_le_bytes());
+        out.extend_from_slice(&n.entry_start.to_le_bytes());
+        out.extend_from_slice(&n.entry_len.to_le_bytes());
+    }
+    out.extend_from_slice(&(children.len() as u32).to_le_bytes());
+    for c in children {
+        out.extend_from_slice(&c.syllable.to_le_bytes());
+        out.extend_from_slice(&c.node.to_le_bytes());
+    }
+    out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for e in entries {
+        out.extend_from_slice(&e.text_off.to_le_bytes());
+        out.extend_from_slice(&e.text_len.to_le_bytes());
+        out.extend_from_slice(&e.weight.to_le_bytes());
+    }
+    // 英文词条的文本追加到 blob 副本末尾
+    let mut blob = blob_base.to_vec();
+    let mut en_meta: Vec<u8> = Vec::with_capacity(en.len() * EN_SIZE);
+    for w in en {
+        let off = blob.len() as u32;
+        blob.extend_from_slice(w.text.as_bytes());
+        en_meta.extend_from_slice(&off.to_le_bytes());
+        en_meta.extend_from_slice(&(w.text.len() as u16).to_le_bytes());
+        en_meta.extend_from_slice(&w.weight.to_le_bytes());
+    }
+    out.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+    out.extend_from_slice(&blob);
+    out.extend_from_slice(&(en.len() as u32).to_le_bytes());
+    out.extend_from_slice(&en_meta);
+    out.extend_from_slice(&(bigrams.len() as u32).to_le_bytes());
+    for (key, bonus) in bigrams {
+        out.extend_from_slice(&key.to_le_bytes());
+        out.extend_from_slice(&bonus.to_le_bytes());
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -645,18 +932,27 @@ impl<'a> Reader<'a> {
         Self { data, pos: 0 }
     }
     fn take(&mut self, n: usize) -> io::Result<&'a [u8]> {
-        if self.pos + n > self.data.len() {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated lexicon"));
+        if self.pos.checked_add(n).map_or(true, |end| end > self.data.len()) {
+            return Err(trunc());
         }
         let s = &self.data[self.pos..self.pos + n];
         self.pos += n;
         Ok(s)
     }
+    /// 跳过 n 字节并返回跳过前的起始偏移。
+    fn skip(&mut self, n: usize) -> io::Result<usize> {
+        let start = self.pos;
+        if start.checked_add(n).map_or(true, |end| end > self.data.len()) {
+            return Err(trunc());
+        }
+        self.pos = start + n;
+        Ok(start)
+    }
     fn u16(&mut self) -> io::Result<u16> {
-        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+        Ok(le16(self.take(2)?))
     }
     fn u32(&mut self) -> io::Result<u32> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+        Ok(le32(self.take(4)?))
     }
     fn str16(&mut self) -> io::Result<&'a str> {
         let n = self.u16()? as usize;

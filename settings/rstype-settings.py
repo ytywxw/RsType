@@ -156,6 +156,58 @@ def load_settings():
     return data
 
 
+def detect_system_dark():
+    """检测桌面当前是否为深色外观：优先 UKUI/GNOME gsettings，其次 xdg-desktop-portal。"""
+    probes = [
+        (["gsettings", "get", "org.ukui.style", "style-name"], True),
+        (["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"], False),
+        (["gsettings", "get", "org.gnome.desktop.interface", "gtk-theme"], True),
+    ]
+    for cmd, light_is_definitive in probes:
+        try:
+            out = subprocess.run(cmd, capture_output=True, text=True, timeout=1.0)
+        except Exception:
+            continue
+        if out.returncode != 0:
+            continue
+        val = out.stdout.strip().lower()
+        if "prefer-dark" in val or "dark" in val or "night" in val or "暗" in val:
+            return True
+        if light_is_definitive or "prefer-light" in val or "no-preference" in val:
+            return False
+    try:
+        out = subprocess.run([
+            "gdbus", "call", "--session",
+            "--dest", "org.freedesktop.portal.Desktop",
+            "--object-path", "/org/freedesktop/portal/desktop",
+            "--method", "org.freedesktop.portal.Settings.Read",
+            "org.freedesktop.appearance", "color-scheme",
+        ], capture_output=True, text=True, timeout=1.0)
+        if out.returncode == 0:
+            return "uint32 1" in out.stdout
+    except Exception:
+        pass
+    return False
+
+
+def apply_theme_mode(mode):
+    """写入配置：跟随系统时交给 classicui 的 UseDarkTheme/DarkTheme 自动响应系统切换。"""
+    if mode == "System":
+        write_ini_keys(classicui_conf_path(), {
+            "Theme": "rstype",
+            "DarkTheme": "rstype-dark",
+            "UseDarkTheme": "True",
+        })
+        return detect_system_dark()
+    dark = mode == "Dark"
+    write_ini_keys(classicui_conf_path(), {
+        "Theme": "rstype-dark" if dark else "rstype",
+        "DarkTheme": "rstype-dark",
+        "UseDarkTheme": "False",
+    })
+    return dark
+
+
 # ---------------------------------------------------------------------------
 # 常用语文件
 # ---------------------------------------------------------------------------
@@ -857,7 +909,7 @@ class SettingsWindow(QtWidgets.QWidget):
         self.preview = CandidatePreview()
         cl.addWidget(self.preview)
         self._add_separator(cl)
-        self.seg_theme = Segmented(["浅色主题", "暗色主题"])
+        self.seg_theme = Segmented(["跟随系统", "浅色主题", "暗色主题"])
         self.seg_theme.changed.connect(self._on_theme_changed)
         self._add_row(cl, "主题模式", "", self.seg_theme)
         lay.addStretch(1)
@@ -1048,8 +1100,9 @@ class SettingsWindow(QtWidgets.QWidget):
         self.seg_punct.set_current(1 if self.cfg.get("PunctuationStyle", "Fullwidth") == "Halfwidth" else 0)
         self.edit_toggle_key.setText(self.cfg.get("ToggleKey", ""))
 
-        classic_theme = read_ini_value(classicui_conf_path(), "Theme", "rstype")
         mode = self.cfg.get("ThemeMode", "System")
+        if mode not in ("System", "Light", "Dark"):
+            mode = "System"
         if hasattr(self, "chk_offline"):
             self.chk_offline.blockSignals(True)
             self.chk_offline.setChecked(self.cfg.get("OfflineMode", "True") != "False")
@@ -1075,8 +1128,13 @@ class SettingsWindow(QtWidgets.QWidget):
             self.chk_fuzzy.blockSignals(False)
             for cb in self.fuzzy_checks.values():
                 cb.setEnabled(self.chk_fuzzy.isChecked())
-        dark = (mode == "Dark") or (classic_theme == "rstype-dark")
-        self.seg_theme.set_current(1 if dark else 0)
+        if mode == "System":
+            dark = detect_system_dark()
+            theme_idx = 0
+        else:
+            dark = mode == "Dark"
+            theme_idx = 2 if dark else 1
+        self.seg_theme.set_current(theme_idx)
         self.preview.dark = dark
         self.preview.update()
 
@@ -1207,14 +1265,12 @@ class SettingsWindow(QtWidgets.QWidget):
         self._toast("已保存并生效")
 
     def _on_theme_changed(self, idx):
-        dark = idx == 1
+        mode = {0: "System", 1: "Light", 2: "Dark"}.get(idx, "System")
+        self.cfg["ThemeMode"] = mode
+        write_ini_keys(rstype_conf_path(), {"ThemeMode": mode})
+        dark = apply_theme_mode(mode)
         self.preview.dark = dark
         self.preview.update()
-        write_ini_keys(rstype_conf_path(), {"ThemeMode": "Dark" if dark else "Light"})
-        write_ini_keys(classicui_conf_path(), {
-            "Theme": "rstype-dark" if dark else "rstype",
-            "UseDarkTheme": "False",
-        })
         reload_addon("classicui")
         self._toast("已保存并生效")
 

@@ -18,7 +18,9 @@ for zh, py in cases:
     cands = [m.group(1) for line in out.splitlines()
              if (m := re.match(r'.*?\d+\. \[[A-Z]\] (.+?)  \([-0-9.]+\)', line))]
     top = cands[0] if cands else ''
-    if top == zh:
+    # 期望文本可用 | 分隔多个可接受首选（孤立的同音词/简拼缩写存在多种合理展开时）
+    accepted = zh.split('|')
+    if top in accepted:
         ok += 1
     else:
         print(f"X {zh} [{py}] -> {' / '.join(cands[:3])}")

@@ -76,6 +76,7 @@ fn plugin_candidates() -> Vec<PathBuf> {
     }
     let home = home();
     v.push(home.join(".local/lib/x86_64-linux-gnu/fcitx5/librstype.so"));
+    v.push(home.join(".local/lib/aarch64-linux-gnu/fcitx5/librstype.so"));
     v.push(home.join(".local/lib/fcitx5/librstype.so"));
     v.push(PathBuf::from("/usr/lib/x86_64-linux-gnu/fcitx5/librstype.so"));
     v.push(PathBuf::from("/usr/lib/aarch64-linux-gnu/fcitx5/librstype.so"));
@@ -83,13 +84,33 @@ fn plugin_candidates() -> Vec<PathBuf> {
     v
 }
 
-fn theme_dirs() -> Vec<PathBuf> {
+fn theme_dirs_named(name: &str) -> Vec<PathBuf> {
     let home = home();
     vec![
-        home.join(".local/share/fcitx5/themes/rstype"),
-        PathBuf::from("/usr/share/fcitx5/themes/rstype"),
-        PathBuf::from("/usr/local/share/fcitx5/themes/rstype"),
+        home.join(".local/share/fcitx5/themes").join(name),
+        PathBuf::from("/usr/share/fcitx5/themes").join(name),
+        PathBuf::from("/usr/local/share/fcitx5/themes").join(name),
     ]
+}
+
+fn find_theme(name: &str) -> Option<PathBuf> {
+    theme_dirs_named(name).into_iter().find(|p| p.exists())
+}
+
+fn ini_value(path: &Path, key: &str) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    for line in text.lines() {
+        let s = line.trim();
+        if s.is_empty() || s.starts_with('#') || s.starts_with('[') {
+            continue;
+        }
+        if let Some((k, v)) = s.split_once('=') {
+            if k.trim() == key {
+                return Some(v.trim().to_string());
+            }
+        }
+    }
+    None
 }
 
 fn busctl_has_fcitx() -> Option<bool> {
@@ -127,7 +148,16 @@ pub fn collect() -> (String, usize) {
     let mut r = Report::new();
     r.line("RsType 环境自检");
     r.line("================");
-    r.ok("引擎版本", format!("{}（C ABI v{}）", rstype_core::VERSION, rstype_core::ABI_VERSION));
+    r.ok(
+        "引擎版本",
+        format!(
+            "{}（C ABI v{}，{}/{}）",
+            rstype_core::VERSION,
+            rstype_core::ABI_VERSION,
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ),
+    );
 
     // 1) 配置文件与数据路径
     let conf_path = paths::fcitx5_config_dir().join("conf/rstype.conf");
@@ -175,12 +205,13 @@ pub fn collect() -> (String, usize) {
             Ok(lex) => r.ok(
                 "词库",
                 format!(
-                    "{}（节点 {}，词条 {}，英文 {}，二元语法 {}，约 {:.1} MB 内存）",
+                    "{}（节点 {}，词条 {}，英文 {}，二元语法 {}，{}，约 {:.1} MB）",
                     p.display(),
                     lex.node_count(),
                     lex.entry_count(),
                     lex.en_count(),
                     lex.bigram_count(),
+                    if lex.is_mmap() { "mmap 按需分页" } else { "已读入内存" },
                     lex.mem_size() as f64 / 1_048_576.0,
                 ),
             ),
@@ -221,9 +252,39 @@ pub fn collect() -> (String, usize) {
             "未找到 librstype.so（需要先安装插件到 ~/.local/lib/x86_64-linux-gnu/fcitx5/）",
         ),
     }
-    match theme_dirs().iter().find(|p| p.exists()) {
-        Some(p) => r.ok("候选窗主题", p.display()),
-        None => r.warn("候选窗主题", "未找到 rstype 主题目录（候选窗会回退为 classicui 默认皮肤）"),
+    let light_theme = find_theme("rstype");
+    let dark_theme = find_theme("rstype-dark");
+    match (&light_theme, &dark_theme) {
+        (Some(l), Some(d)) => r.ok("候选窗主题", format!("{}（浅色），{}（暗色）", l.display(), d.display())),
+        (Some(l), None) => {
+            r.line(format!("[✓] 候选窗主题: {}（浅色）", l.display()));
+            r.warn("暗色主题", "未找到 rstype-dark 主题目录，跟随系统/暗色模式时会回退为浅色");
+        }
+        (None, Some(d)) => {
+            r.line(format!("[✓] 候选窗主题: {}（暗色）", d.display()));
+            r.warn("浅色主题", "未找到 rstype 主题目录（候选窗会回退为 classicui 默认皮肤）");
+        }
+        (None, None) => r.warn("候选窗主题", "未找到 rstype / rstype-dark 主题目录（候选窗会回退为 classicui 默认皮肤）"),
+    }
+    // 主题模式与 classicui 配置是否一致（跟随系统依赖 UseDarkTheme=True + DarkTheme=rstype-dark）
+    let theme_mode = ini_value(&conf_path, "ThemeMode").unwrap_or_else(|| "System".into());
+    let classic_conf = paths::fcitx5_config_dir().join("conf/classicui.conf");
+    let classic_theme = ini_value(&classic_conf, "Theme").unwrap_or_else(|| "rstype".into());
+    let classic_dark = ini_value(&classic_conf, "DarkTheme").unwrap_or_else(|| "default-dark".into());
+    let use_dark = ini_value(&classic_conf, "UseDarkTheme").unwrap_or_else(|| "False".into());
+    let follow = use_dark.eq_ignore_ascii_case("true");
+    let desc = format!(
+        "ThemeMode={theme_mode}，Theme={classic_theme}，DarkTheme={classic_dark}，UseDarkTheme={use_dark}"
+    );
+    if theme_mode == "System" && !follow {
+        r.warn(
+            "主题配置",
+            format!("{desc}；跟随系统需要 UseDarkTheme=True（可运行 rstype-config theme auto 修复）"),
+        );
+    } else if follow && classic_dark != "rstype-dark" {
+        r.warn("主题配置", format!("{desc}；跟随系统时暗色主题应为 rstype-dark"));
+    } else {
+        r.ok("主题配置", desc);
     }
 
     // 4) fcitx5 配置与运行状态
@@ -259,9 +320,13 @@ pub fn collect() -> (String, usize) {
         session_desc.push_str(&format!("，WAYLAND_DISPLAY={wayland}"));
     }
     if session.eq_ignore_ascii_case("wayland") || !wayland.is_empty() {
+        let xwayland = !display.is_empty();
         r.warn(
             "桌面会话",
-            format!("{session_desc}；当前插件的配对光标/开始菜单聚焦依赖 X11，Wayland 下可能不生效"),
+            format!(
+                "{session_desc}；候选窗与按键由 fcitx5 Wayland 前端处理{}；图像剪贴板写回/开始菜单定位依赖 X11/XWayland，失效时请确认 XWayland 正常",
+                if xwayland { "（已发现 XWayland DISPLAY）" } else { "（未发现 XWayland DISPLAY）" }
+            ),
         );
     } else {
         r.ok("桌面会话", session_desc);

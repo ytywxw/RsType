@@ -30,12 +30,13 @@ M0 技术验证完成，v0.1 MVP 的"能日用"主干已跑通：**在银河麒�
 
 ### 实测指标（本机 Kylin V10 SP1，词库 134 MB / 187 万中文词条 / 400 万词对）
 
-- 词库加载：约 140–200 ms（进程内缓存，整个 fcitx5 只加载一次）
-- 单键延迟（`bench` 逐键）：P50 1.1–1.3 ms、P90 3.4–3.8 ms、P99 5.3–7.4 ms
+- 词库加载：约 2–16 ms（`mmap` 只读映射按需分页，不再整文件读入并复制数组；峰值常驻内存由约 300 MB 降到约 60 MB）
+- 单键延迟（`bench` 逐键）：P50 ≈4 ms、P90 ≈10 ms、P99 ≈13–18 ms，整串长句（含逐键重算）P50 ≈87 ms
 - 首候选示例：`xiangquzijieshangban` → 想去字节上班；`zhongg` → 中国；`bjdx` → 北京大学；`github` → GitHub；`woaigithub` → 我爱GitHub；`shiyongpython` → 使用python；`xi'an` → 西安；`jintiantianqizhenhaowomenyiqiqugongyuanba` → 今天天气真好我们一起去公园吧
 - 2026-12-14 修正：字表（8105）字频与词库词频量级不一致（约 10 倍），导致 `zhongg` 时「中+个」压过「中国」；已对字表权重做 0.1 缩放。
 - 2026-12-15 排序优化：候选按真实分数混排并裁掉冷僻同音词（`jintian` 第 2 候选不再是「金田」）；整句解码加入语料校准 unigram + 词二元语法/跳词 bigram + BOS/EOS；选词一次即可让同音词下次排第一（如选过「华为」后 `huawei` 首选变为「华为」）；93 条口语评测首选命中 93/93。
 - 2026-12-15 中英混打/半成品修复：末尾残留是未打完的拼音前缀时不再切成英文后缀（`kais → 开始` 不再变「咯is」，`kaishicaid → 开始菜单` 不再变「开始才ID」）；末尾半成品匹配单字加额外惩罚，让同前缀的双字词优先（`开始菜单` 优于 `开始才打`）。
+- 2026-12-16 准确率与性能：评测集扩到 189 条（新增长句、全拼+首字母简拼、中英混打、品牌/多音词与缩写；孤立同音/缩写歧义允许可接受候选集合），首选命中 186/189；修复中英混打优先取最长已知英文后缀（`fasongemail→发送email`、`chongqinginx→重启Nginx`）、错键还原不再误伤缩写/半成品（`sj/dn/hd` 不再被还原成「死/嗯/和」，`wzaikaihui→我在开会`、`woxuyaobz→我需要帮助`）、混拼+尾部声母单字过滤（`xianzaichufb→现在出发吧`）与末尾半成品单字的上下文加权（`womashangd→我马上到`）。词库改为 `mmap` 零拷贝加载。
 - 2026-12-15 按键与标点细节：中文括号/引号自动配对（按左半自动补右半并居中光标，再按右半跳过已补字符，支持嵌套）、数字内 `.,:` 保持半角、`PunctuationStyle=Halfwidth` 半角标点、Shift+Space 全半角字符切换、翻页扩展（`- =`、`↑ ↓`、`PgUp/PgDn`、`Tab/Shift+Tab`）、自定义切中英快捷键（`ToggleKey`）、选前缀候选保留剩余拼音继续选词（分段上屏）；设置窗口居中打开并新增标点样式/快捷键配置，托盘右键「配置」通过同目录 `fcitx5-config-qt` 包装打开 RsType 设置。
 
 ## 候选排序与语言模型
@@ -45,7 +46,7 @@ M0 技术验证完成，v0.1 MVP 的"能日用"主干已跑通：**在银河麒�
   - 长尾词：启用 rime-ice 的 `tencent.dict.yaml`（腾讯词向量，约 98 万条 3 字以上词，原文件只有词+权重两列，由 `scripts/annotate-tencent.py` 调用 pypinyin 补全拼音列后经 `--tencent-dict` 传入）。抽样 80 个长尾词首选命中从 55（旧词库）提升到 78；豆瓣留出集 87→88/150；`tools/eval` 93 条仍 93/93；词库体积 88→134 MB、加载约 +60 ms、单键延迟仍 P50 ≈1.3 ms / P99 ≈7 ms。
   - 语料由 `scripts/fetch-corpus.sh` 获取（维基百科摘要 CC-BY-SA 样本 + SFT 中文语料 CC-BY-SA + LCCC 微博口语对话 base_train 前 128MB/约 8500 万字 + DuConv/NaturalConv/KDConv 多轮对话 + 豆瓣对话第 6–116MB/约 3100 万字 + 本地可选现代小说文本，当前约 1.44 亿汉字），**语料本身不进仓库**，只有统计结果进入 `lexicon.bin`。
   - 口语长句/短语示例（当前词库）：`qingchuli → 请处理`、`qingchuliyixia → 请处理一下`、`mingtiangaishangbanle → 明天该上班了`、`bangwochongyixiadian → 帮我充一下电`、`haimanguiyi → 还蛮诡异`、`qingshuruzhengquedeshoujihaoma → 请输入正确的手机号码`。
-  - 回归评测：`scripts/eval-cases.sh` 跑 `tools/eval/cases.tsv`（93 条口语/常用短句，当前首选命中 **93/93**）。
+  - 回归评测：`scripts/eval-cases.sh` 跑 `tools/eval/cases.tsv`（189 条：口语/长句/简拼/中英混打/多音词/品牌；当前首选命中 **186/189**，剩余 3 条为孤立同音/词频与长句上下文个例：`登录/登陆`、`会议/回忆`、`在/再`）。
 - **候选组织**：中英混打（拼音前缀 + 英文后缀，`woaigithub` → 我爱GitHub / 我爱github；末尾残留若是合法拼音前缀如 `kais` 的 `s`、`kaishicaid` 的 `d`，则按半成品拼音处理，不切英文）→ 整句候选（最多 3 个，分差 > 3.0 丢弃）→ 首词候选（词/单字按分数混排，冷僻**词**低于最佳词候选 9 分裁剪；裁剪基准排除用户学习加成，避免常选词把其他候选整批挤掉；**单字候选不按该阈值裁剪**，输入起点词条上限 48（单音节 512），`nihao` 可翻页看到 30 个候选；**每页默认最多显示 9 个候选**，按候选显示宽度（中文=1、ASCII≈0.55）自动减少每页数量（如长句/长剪贴板 1–4 个），候选框最大宽度约 30 个汉字宽，不再提供候选数量设置项；`hui` 列出「绘」等 49 个同音字；末尾半成品匹配单字额外 -2 分，让同前缀多字词优先）→ 英文整词精确匹配（中文整句明显不成立时置顶并隐藏噪声整句；但输入能完整解释为拼音或末尾是半成品拼音时禁止英文置顶，如 `rug = ru + g → 如果` 不会让英文词 `rug` 排第一）。
 - **用户学习**：选词/选句写入 `~/.local/share/rstype/user.tsv`（带时间衰减）；整句会同时学习其构成的词，加成强度足以让选过一次的同音词下次排第一。
 - **上文感知（上下文重排）**：同一输入框上一次上屏内容的最后一个词会作为上文（`Engine::prev_word`），下一次输入时首词/候选/整句用 `bigram(上文, 首词) + 0.15×BOS→首词` 打分（未收录不再整额回退 BOS，否则上下文形同虚设）；整句路径中不再叠加单字用户学习加成（避免「的/好/吗」等单字被选过几次后靠 5–12 分加成压过上下文 bigram），单字候选单独输入时仍保留学习加成；无上文时与原排序完全一致。插件还按应用（`program`）跨输入上下文保留上文最后词，防止 Electron/Chromium 重建 IC 丢上下文。例：先上屏「手机」再输入 `haoma` → 首选「号码」（无上文时 `haoma` 首选「好吗」、「号码」第 3）。
@@ -83,7 +84,7 @@ M0 技术验证完成，v0.1 MVP 的"能日用"主干已跑通：**在银河麒�
 命令行运行 `rstype-settings`（或应用菜单里的「RsType 设置」，或托盘右键「配置」），卡片式简约风格，打开时居中于当前屏幕；无边框窗口 + 自绘透明标题栏（与侧栏/内容背景融为一体，可拖动，右上角最小化/关闭）；滚动区完全隐藏滚动条（滚轮/触控板滚动）；输入页新增「功能」开关（错键还原/表情推荐/日期时间/v 工具栏/计算器/联想/状态栏/剪贴板历史）、剪贴板保留天数与「清空剪贴板历史」按钮（含本地隐私提示）及「模糊音」总开关 + 16 组独立开关；四个页面：
 
 - **输入**：候选排列（横排 / 竖排）、单按 Shift 切中英（左右 Shift / 仅左 / 仅右 / 关闭）、中文标点样式（全角 / 半角）、自定义切中英快捷键、用户词频学习与「清空学习记录」；（每页候选数量不再手动设置：默认最多 9 个，按候选显示宽度自动减少）
-- **外观**：候选窗浅色 / 暗色主题切换（实时预览，写入 classicui 主题并立即下发）；
+- **外观**：候选窗主题支持「跟随系统 / 浅色主题 / 暗色主题」（实时预览；跟随系统写入 `Theme=rstype`、`DarkTheme=rstype-dark`、`UseDarkTheme=True`，由 classicui 按系统深浅色自动切换）；
 - **常用语**：添加 / 删除自定义词与常用短语（编码 + 内容），保存到 `~/.local/share/rstype/phrases.tsv`，立即生效；
 - **关于**：版本、引擎 ABI、配置/词库/常用语/用户词频路径与统计、打开目录按钮、开源许可说明。
 
@@ -220,7 +221,7 @@ rstype-config setup
 ./target/release/rstype-cli --lexicon data/lexicon.bin bench 20
 ./scripts/eval-cases.sh data/lexicon.bin
 
-# 环境自检（检查 fcitx5 版本、插件、词库、主题、profile、会话类型）
+# 环境自检（检查 fcitx5 版本、插件、词库内存映射、浅/暗主题与主题模式、profile、X11/Wayland 会话与 XWayland）
 ./target/release/rstype-cli doctor
 # 单字候选完整性检查（414 音节 / 8105 字表全部单字是否都能在对应音节候选中找到）
 ./target/release/rstype-cli check-chars
@@ -229,6 +230,7 @@ rstype-config setup
 ~/.local/bin/rstype-config setup       # 加入 fcitx5 输入法列表为默认并重启
 ~/.local/bin/rstype-config logs        # 导出诊断日志（不含输入内容）
 ~/.local/bin/rstype-config reload      # 重载 rstype/classicui 配置
+~/.local/bin/rstype-config theme auto  # 按 ThemeMode/跟随系统写入 classicui 主题配置并重载
 
 # 全部单测
 cargo test --workspace

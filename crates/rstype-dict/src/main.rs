@@ -689,7 +689,7 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
     }
     let _ = checks;
     let en = lex.en_exact("github");
-    println!("  github -> {:?}", en.map(|w| (&w.text, w.weight)));
+    println!("  github -> {:?}", en.map(|w| (w.text, w.weight)));
     for (a, b) in [
         ("公园", "吧"),
         ("公园", "把"),
