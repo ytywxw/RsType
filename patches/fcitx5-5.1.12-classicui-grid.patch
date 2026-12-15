@@ -208,7 +208,7 @@
          nCandidates_ = 0;
          candidateIndex_ = -1;
          hasPrev_ = false;
-@@ -397,6 +410,83 @@
+@@ -397,6 +410,86 @@
      return {width, height};
  }
  
@@ -217,7 +217,7 @@
 +                                     bool withArrows) {
 +    HorizontalLayoutInfo info;
 +    // 普通横排候选条与展开网格使用同一固定总宽，候选数量/长度变化都不会改变面板宽度。
-+    info.fixedTotal = 23 * fontHeight;
++    info.fixedTotal = 22 * fontHeight;
 +    int arrowW = 0;
 +    if (withArrows) {
 +        auto &theme = parent_->theme();
@@ -239,7 +239,10 @@
 +    }
 +    if (nCandidates_ > 0) {
 +        int extra = avail - natural;
-+        info.extraGap = extra > 0 ? extra / static_cast<int>(nCandidates_) : 0;
++        // 剩余空间均分给候选间距，但设上限：候选很少的末页不会被拉出夸张的大空档
++        const int maxExtra = std::max(2, fontHeight / 6);
++        int gap = extra > 0 ? extra / static_cast<int>(nCandidates_) : 0;
++        info.extraGap = std::min(gap, maxExtra);
 +    }
 +    return info;
 +}
@@ -251,9 +254,9 @@
 +        return info;
 +    }
 +    const int cols = std::max(1, gridColumns_);
-+    // 微信输入法风格：展开面板与普通候选条共用固定总宽（约 23 个行高像素，
++    // 微信输入法风格：展开面板与普通候选条共用固定总宽（约 22 个行高像素，
 +    // 对应 6 列），候选按宽度跨 1..6 列；放不下就换行，长短候选混排时只影响所在行的数量。
-+    const int fixedTotal = 23 * fontHeight;
++    const int fixedTotal = 22 * fontHeight;
 +    info.cells.resize(nCandidates_);
 +    int curRow = 0;
 +    int curCol = 0;
@@ -292,7 +295,7 @@
  std::pair<unsigned int, unsigned int> InputWindow::sizeHint() {
      auto &theme = parent_->theme();
      auto *fontDesc =
-@@ -437,7 +527,8 @@
+@@ -437,7 +530,8 @@
      }
      if (pango_layout_get_character_count(lowerLayout_.get())) {
          pango_layout_get_pixel_size(lowerLayout_.get(), &w, &h);
@@ -302,7 +305,7 @@
          updateIfLarger(width, w + extraW);
      }
  
-@@ -447,9 +538,12 @@
+@@ -447,9 +541,12 @@
      } else if (layoutHint_ == CandidateLayoutHint::Horizontal) {
          vertical = false;
      }
@@ -315,7 +318,7 @@
      for (size_t i = 0; i < nCandidates_; i++) {
          size_t candidateW = 0;
          size_t candidateH = 0;
-@@ -467,14 +561,25 @@
+@@ -467,14 +564,25 @@
          }
          candidateW += extraW;
  
@@ -343,7 +346,7 @@
      updateIfLarger(width, wholeW);
      candidatesHeight_ = wholeH;
      height += wholeH;
-@@ -482,7 +587,7 @@
+@@ -482,7 +590,7 @@
      width += *margin.marginLeft + *margin.marginRight;
      height += *margin.marginTop + *margin.marginBottom;
  
@@ -352,7 +355,7 @@
          const auto &prev = theme.loadAction(*theme.inputPanel->prev);
          const auto &next = theme.loadAction(*theme.inputPanel->next);
          if (prev.valid() && next.valid()) {
-@@ -546,8 +651,8 @@
+@@ -546,8 +654,8 @@
      if (pango_layout_get_character_count(lowerLayout_.get())) {
          renderLayout(cr, lowerLayout_.get(), *textMargin.marginLeft,
                       *textMargin.marginTop + currentHeight);
@@ -363,7 +366,7 @@
      }
  
      bool vertical = parent_->config().verticalCandidateList.value();
-@@ -561,15 +666,53 @@
+@@ -561,15 +669,53 @@
      candidateRegions_.reserve(nCandidates_);
      size_t wholeW = 0;
      size_t wholeH = 0;
@@ -418,7 +421,7 @@
              x = 0;
              y = currentHeight + wholeH;
          } else {
-@@ -590,13 +733,18 @@
+@@ -590,13 +736,18 @@
              candidateW = candidateLayouts_[i].width();
              candidateH = fontHeight * candidateLayouts_[i].size();
          }
@@ -439,7 +442,7 @@
          }
          const auto &highlightMargin = *theme.inputPanel->highlight->margin;
          const auto &clickMargin = *theme.inputPanel->highlight->clickMargin;
-@@ -622,17 +770,24 @@
+@@ -622,17 +773,24 @@
              highlight = true;
          }
          Rect candidateRegion;
@@ -475,7 +478,7 @@
          candidateRegions_.push_back(candidateRegion);
          if (labelLayouts_[i].characterCount()) {
              labelLayouts_[i].render(cr, x, y, fontHeight, highlight);
-@@ -646,7 +801,7 @@
+@@ -646,7 +804,7 @@
  
      prevRegion_ = Rect();
      nextRegion_ = Rect();
@@ -484,7 +487,7 @@
          const auto &prev = theme.loadAction(*theme.inputPanel->prev);
          const auto &next = theme.loadAction(*theme.inputPanel->next);
          if (prev.valid() && next.valid()) {
-@@ -817,14 +972,7 @@
+@@ -817,14 +975,7 @@
      prevHovered = prevRegion_.contains(x, y);
      if (!prevHovered) {
          nextHovered = nextRegion_.contains(x, y);
@@ -502,7 +505,7 @@
      needRepaint = needRepaint || prevHovered_ != prevHovered;
 --- a/src/ui/classic/xcbinputwindow.h
 +++ b/src/ui/classic/xcbinputwindow.h
-@@ -35,10 +35,17 @@
+@@ -35,10 +35,21 @@
      int calculatePositionX(const Rect &cursorRect,
                             const Rect *closestScreen) const;
      int calculatePositionY(const Rect &cursorRect,
@@ -518,6 +521,10 @@
 +    int frozenW_ = 0;
 +    int frozenH_ = 0;
 +    InputContext *frozenIc_ = nullptr;
++    // 上一次光标矩形：用于区分「内联预编辑逐键小幅右移」与「窗口拖动导致的光标跳变」
++    bool hasLastCursorRect_ = false;
++    int lastCursorX_ = 0;
++    int lastCursorY_ = 0;
  };
  
  } // namespace fcitx::classicui
@@ -550,7 +557,7 @@
              }
  
              // If after flip, top is out of the screen, we still prefer the top
-@@ -149,11 +149,97 @@
+@@ -149,11 +149,115 @@
          return;
      }
  
@@ -581,16 +588,34 @@
 +               contentY + actualHeight <= closestScreen->bottom();
 +    };
 +
++    // 检测光标矩形是否发生跳变（拖动窗口/切换输入位置）：内联预编辑逐键增长时每步
++    // 只移动一个字符宽，而窗口拖动后首次输入时界面会从旧光标位置跳到新位置。
++    bool cursorJumped = false;
++    {
++        const int lineH = std::max(1, cursorRect.height());
++        const int jumpX = std::max(48, lineH * 2);
++        const int jumpY = std::max(6, lineH / 3);
++        if (hasLastCursorRect_) {
++            const int dx = cursorRect.left() - lastCursorX_;
++            const int dy = cursorRect.top() - lastCursorY_;
++            if (std::abs(dx) > jumpX || std::abs(dy) > jumpY) {
++                cursorJumped = true;
++            }
++        }
++        hasLastCursorRect_ = true;
++        lastCursorX_ = cursorRect.left();
++        lastCursorY_ = cursorRect.top();
++    }
 +    int x = 0;
 +    int y = 0;
 +    // ukui-menu 的搜索框在首次获得焦点前会上报过期的 cursorRect；若冻结在首次位置，
 +    // 候选窗会停留在错误位置。对它始终跟随 cursorRect 更新位置。
 +    const bool allowFreeze = inputContext->program() != "ukui-menu";
-+    // 冻结位置只有在当前窗口尺寸仍能完整放进屏幕时才沿用：
++    // 冻结位置只有在当前窗口尺寸仍能完整放进屏幕、且光标没有跳变时才沿用：
 +    // 展开网格后窗口变高，若会溢出屏幕则重新计算位置（下方放不下会自动翻到光标上方），
 +    // 而不是把窗口硬往上推盖住输入区。
 +    const bool useFrozen = composing && allowFreeze && positionFrozen_ &&
-+                           frozenIc_ == inputContext &&
++                           frozenIc_ == inputContext && !cursorJumped &&
 +                           frozenW_ == width() && frozenH_ == height() &&
 +                           contentFitsScreen(frozenX_, frozenY_);
 +    if (useFrozen) {
@@ -650,7 +675,7 @@
      wc.stack_mode = XCB_STACK_MODE_ABOVE;
      xcb_aux_configure_window(ui_->connection(), wid_,
                               XCB_CONFIG_WINDOW_STACK_MODE |
-@@ -177,11 +263,25 @@
+@@ -177,11 +281,25 @@
          updateDPI(inputContext);
      }
      auto [width, height] = InputWindow::update(inputContext);

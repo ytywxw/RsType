@@ -40,19 +40,20 @@ const FUZZY_STEP_PENALTY: f64 = 8.0;
 pub const EXPANDED_COLS: usize = 6;
 pub const EXPANDED_ROWS: usize = 6;
 /// 候选框单行最大宽度预算（单位：1 = 一个汉字宽；ASCII 约 0.55）。
-/// 微信输入法候选框宽度固定（与 classicui 的 23*fontHeight 固定面板对齐），
-/// 候选较长时自动减少常规候选条每页数量，保证不撑宽面板。
-const CANDIDATE_WIDTH_BUDGET: f64 = 27.5;
+/// 微信输入法候选框宽度固定（与 classicui 的 22*fontHeight 固定面板对齐），
+/// 常规候选条按每个候选自身宽度流式装满一行（长候选只挤占自己所在页的剩余空间），
+/// 每页最多 9 个、放不下就换页，不再使用「按最长候选统一减少整页数量」。
+const CANDIDATE_WIDTH_BUDGET: f64 = 23.8;
 /// 常规候选每页最多 9 个（去掉候选数量设置项后的默认值）。
 const MAX_NORMAL_CANDIDATES: usize = 9;
 /// 候选显示文本最大估算宽度（与插件 displayCandidateText 的截断保持同一量级）。
-const MAX_DISPLAY_UNITS: f64 = 24.0;
+const MAX_DISPLAY_UNITS: f64 = 20.0;
 /// 展开网格中单个候选显示文本的最大宽度（超出部分截断加 …，与插件保持一致）。
 /// 微信输入法风格：长候选只占 2–3 列，不会把整行撑爆。
 pub const GRID_TEXT_BUDGET: f64 = 7.0;
 /// 展开网格每列的宽度预算（单位：1 = 一个汉字宽）；6 列固定宽度，
 /// 候选按自身宽度跨 1–6 列，放不下时换到下一行（参考微信输入法展开面板）。
-const GRID_COL_UNITS: f64 = 5.0;
+const GRID_COL_UNITS: f64 = 4.8;
 
 /// 整句解码结果：文本、分数、分词（用于用户学习）。
 struct SentenceOut {
@@ -314,8 +315,8 @@ pub struct Engine {
     clipboard_items: Vec<ClipEntry>,
     /// 候选展开面板（网格）：临时放大每页候选数。
     expanded: bool,
-    /// 按候选长度自动计算出的常规每页候选数（1–9）。
-    dynamic_page_size: usize,
+    /// 常规候选条分页边界（固定宽度下行内按各候选宽度流式装填，每页最多 9 个）。
+    normal_pages: Vec<(usize, usize)>,
     /// 展开网格列数（固定 6 列；候选按宽度跨列）。
     grid_cols: usize,
     /// 展开网格每个候选跨列数（与 candidates 等长）。
@@ -358,7 +359,7 @@ fn display_units_capped(text: &str) -> f64 {
 
 /// 单个候选占用的估算宽度（含序号槽、左右文本边距与候选间距）。
 fn candidate_slot_units(text: &str) -> f64 {
-    1.75 + display_units_capped(text)
+    1.55 + display_units_capped(text)
 }
 
 /// 按显示截断规则估算文本宽度：超过 max_units 时截断并追加「…」（宽度 +1）。
@@ -436,7 +437,7 @@ impl Engine {
             v_panel: VPanel::Menu,
             clipboard_items: Vec::new(),
             expanded: false,
-            dynamic_page_size: MAX_NORMAL_CANDIDATES,
+            normal_pages: Vec::new(),
             grid_cols: EXPANDED_COLS,
             grid_spans: Vec::new(),
             grid_pages: Vec::new(),
@@ -532,41 +533,28 @@ impl Engine {
         if self.candidates.is_empty() {
             return (0, 0);
         }
-        if self.expanded {
-            self.grid_pages
-                .get(page)
-                .copied()
-                .unwrap_or((self.candidates.len(), self.candidates.len()))
-        } else {
-            let size = self.dynamic_page_size.max(1);
-            let start = page.saturating_mul(size).min(self.candidates.len());
-            let end = (start + size).min(self.candidates.len());
-            (start, end)
-        }
+        let pages = if self.expanded { &self.grid_pages } else { &self.normal_pages };
+        pages
+            .get(page)
+            .copied()
+            .unwrap_or((self.candidates.len(), self.candidates.len()))
     }
 
     /// 光标所在页。
     fn page_of_cursor(&self) -> usize {
-        if self.expanded {
-            for (i, (start, end)) in self.grid_pages.iter().enumerate() {
-                if self.cursor >= *start && self.cursor < *end {
-                    return i;
-                }
+        let pages = if self.expanded { &self.grid_pages } else { &self.normal_pages };
+        for (i, (start, end)) in pages.iter().enumerate() {
+            if self.cursor >= *start && self.cursor < *end {
+                return i;
             }
-            self.grid_pages.len().saturating_sub(1)
-        } else {
-            self.cursor / self.dynamic_page_size.max(1)
         }
+        pages.len().saturating_sub(1)
     }
 
-    /// 当前页候选数（常规模式固定；展开网格按每行跨列数动态变化）。
+    /// 当前页候选数（常规候选条与展开网格都按内容宽度流式装填，每页数量动态变化）。
     pub fn page_size(&self) -> usize {
-        if self.expanded {
-            let (start, end) = self.page_bounds(self.page);
-            (end - start).max(1)
-        } else {
-            self.dynamic_page_size.max(1)
-        }
+        let (start, end) = self.page_bounds(self.page);
+        (end - start).max(1)
     }
 
     /// 当前页第一个候选的全局下标（插件构造当前页候选列表用）。
@@ -603,8 +591,7 @@ impl Engine {
         } else if self.expanded {
             self.grid_pages.len().max(1)
         } else {
-            let size = self.dynamic_page_size.max(1);
-            (self.candidates.len() + size - 1) / size
+            self.normal_pages.len().max(1)
         }
     }
 
@@ -695,14 +682,11 @@ impl Engine {
         if index >= self.candidates.len() {
             return Action::NotHandled;
         }
-        let page = if self.expanded {
-            self.grid_pages
-                .iter()
-                .position(|(start, end)| index >= *start && index < *end)
-                .unwrap_or(0)
-        } else {
-            index / self.dynamic_page_size.max(1)
-        };
+        let pages = if self.expanded { &self.grid_pages } else { &self.normal_pages };
+        let page = pages
+            .iter()
+            .position(|(start, end)| index >= *start && index < *end)
+            .unwrap_or(0);
         self.page = page;
         self.cursor = index;
         let (start, _) = self.page_bounds(page);
@@ -1338,8 +1322,8 @@ impl Engine {
         self.assoc_active = false;
         self.v_panel = VPanel::Menu;
         self.expanded = false;
-        self.dynamic_page_size = MAX_NORMAL_CANDIDATES;
         self.grid_cols = EXPANDED_COLS;
+        self.normal_pages.clear();
         self.grid_spans.clear();
         self.grid_pages.clear();
     }
@@ -1354,20 +1338,32 @@ impl Engine {
     }
 
     /// 刷新布局度量：
-    /// - 常规候选条：按候选最大宽度估算每页候选数（1–9）；
+    /// - 常规候选条：固定宽度下按每个候选自身宽度流式装满一行（最多 9 个），
+    ///   长候选只减少它所在页后面的候选数，其它页仍可放满 9 个短候选；
     /// - 展开网格：固定 6 列宽，每个候选按自身宽度跨 1–6 列、放不下自动换行，
     ///   每页最多 6 行（每页候选数随内容动态变化，避免长候选撑破屏幕）。
     fn refresh_layout_metrics(&mut self) {
-        let max_slot = self
-            .candidates
-            .iter()
-            .map(|c| candidate_slot_units(&c.text))
-            .fold(0.0_f64, f64::max);
-        if max_slot <= 0.0 {
-            self.dynamic_page_size = MAX_NORMAL_CANDIDATES;
-        } else {
-            let fit = (CANDIDATE_WIDTH_BUDGET / max_slot).floor() as usize;
-            self.dynamic_page_size = fit.clamp(1, MAX_NORMAL_CANDIDATES);
+        self.normal_pages.clear();
+        let n = self.candidates.len();
+        let mut start = 0usize;
+        while start < n {
+            let mut end = start;
+            let mut width = 0.0_f64;
+            let mut count = 0usize;
+            while end < n && count < MAX_NORMAL_CANDIDATES {
+                let slot = candidate_slot_units(&self.candidates[end].text);
+                if count > 0 && width + slot > CANDIDATE_WIDTH_BUDGET {
+                    break;
+                }
+                width += slot;
+                end += 1;
+                count += 1;
+            }
+            if end == start {
+                end = start + 1;
+            }
+            self.normal_pages.push((start, end));
+            start = end;
         }
         self.grid_cols = EXPANDED_COLS;
         self.grid_spans = self
@@ -1392,8 +1388,8 @@ impl Engine {
         self.cursor = 0;
         self.page = 0;
         self.sentence_words.clear();
-        self.dynamic_page_size = MAX_NORMAL_CANDIDATES;
         self.grid_cols = EXPANDED_COLS;
+        self.normal_pages.clear();
         self.grid_spans.clear();
         self.grid_pages.clear();
 
@@ -1654,10 +1650,46 @@ impl Engine {
             }
         }
 
+        // 单音节输入如果本身还是更长音节的前缀（如 a → ai/an/ang/ao，an → ang，ni → nian/ning…），
+        // 参考微信输入法：在精确同音候选之后继续展示这些更长音节的候选字，按词频排序。
+        if single_syllable_input && full_pinyin_syllables(&norm) == Some(1) {
+            let mut extra: Vec<(f64, String)> = Vec::new();
+            for syl in crate::syllable::SYLLABLES {
+                if syl.len() > norm.len() && syl.starts_with(&norm) {
+                    let Some(id) = crate::syllable::id_of(syl) else { continue };
+                    let Some(node) = self.lexicon.child_exact(0, id) else { continue };
+                    for e in self.lexicon.node_entries(node).iter().take(64) {
+                        let text = self.lexicon.entry_text(*e).to_string();
+                        if seen.contains(&text) {
+                            continue;
+                        }
+                        let score = self.base_score(e, &text, false);
+                        extra.push((score, text));
+                    }
+                }
+            }
+            extra.sort_by(|a, b| {
+                b.0.partial_cmp(&a.0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.1.cmp(&b.1))
+            });
+            for (score, text) in extra {
+                if seen.insert(text.clone()) {
+                    self.candidates.push(Candidate {
+                        text,
+                        kind: CandidateKind::Char,
+                        comment: None,
+                        score,
+                        consumed: norm.len(),
+                    });
+                }
+            }
+        }
+
         // 单音节输入允许保留全部同音字（8105 字表里同音字最多 141 个，如 yi/ji），
-        // 不再被默认 60 条候选上限截断；翻页即可看到生僻字。
+        // 并保留前缀扩展音节候选；不被默认 60 条候选上限截断。
         let cap = if single_syllable_input {
-            self.options.max_candidates.max(self.page_size()).max(256)
+            self.options.max_candidates.max(self.page_size()).max(512)
         } else {
             self.options.max_candidates.max(self.page_size())
         };
@@ -3140,7 +3172,7 @@ mod tests {
     #[test]
     fn candidate_count_and_grid_cols_adapt_to_length() {
         let mut b = crate::lexicon::Builder::new();
-        // 固定宽度候选条：9 个 2 字词放不下 9 个，按宽度每页 7 个；网格固定 6 列
+        // 固定宽度候选条：9 个 2 字词按宽度每页 6 个；网格固定 6 列
         let words = ["甲乙", "丙丁", "戊己", "庚辛", "壬癸", "子丑", "寅卯", "辰巳", "午未"];
         for (i, text) in words.iter().enumerate() {
             let syl = s("ce shi");
@@ -3149,7 +3181,7 @@ mod tests {
         let lex = std::sync::Arc::new(b.finish());
         let mut e = Engine::new(lex.clone(), Options::default());
         type_str(&mut e, "ceshi");
-        assert_eq!(e.page_size(), 7);
+        assert_eq!(e.page_size(), 6);
         assert_eq!(e.grid_cols(), 6);
 
         // 很长的候选（如剪贴板文本）→ 常规每页 1 个；展开网格仍固定 6 列，长候选跨多列
@@ -3165,6 +3197,26 @@ mod tests {
         assert_eq!(e2.grid_cols(), 6);
         assert_eq!(e2.grid_span_at(0), 2);
         assert_eq!(e2.page_size(), 1);
+    }
+
+    #[test]
+    fn single_syllable_prefix_extends_candidates() {
+        let mut b = crate::lexicon::Builder::new();
+        // a 的精确同音字（啊/阿）与更长音节 ai/an 的字
+        b.insert("啊", &s("a"), 500_000);
+        b.insert("阿", &s("a"), 100_000);
+        b.insert("爱", &s("ai"), 900_000);
+        b.insert("安", &s("an"), 800_000);
+        b.insert("昂", &s("ang"), 700_000);
+        let lex = std::sync::Arc::new(b.finish());
+        let mut e = Engine::new(lex, Options::default());
+        type_str(&mut e, "a");
+        let texts: Vec<&str> = e.candidates().iter().map(|c| c.text.as_str()).collect();
+        let pos = |t: &str| texts.iter().position(|x| *x == t).unwrap();
+        // 精确音节 a 的候选排在前面，后面再出现 ai/an/ang 的候选，且按词频排序
+        assert!(pos("啊") < pos("阿"));
+        assert!(pos("阿") < pos("爱"), "{texts:?}");
+        assert!(pos("爱") < pos("安") && pos("安") < pos("昂"), "{texts:?}");
     }
 
     #[test]
