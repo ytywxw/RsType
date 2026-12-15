@@ -1003,15 +1003,37 @@ private:
 
 class RsTypeCandidateList : public CommonCandidateList {
 public:
-    RsTypeCandidateList(RsTypeEngine *owner, InputContext *ic) : owner_(owner), ic_(ic) {}
+    RsTypeCandidateList(RsTypeEngine *owner, InputContext *ic, bool expanded = false,
+                        int gridPage = 0, int gridPageCount = 1)
+        : owner_(owner), ic_(ic), expanded_(expanded), gridPage_(gridPage),
+          gridPageCount_(gridPageCount) {}
     void setPage(int page) override;
     int gridColumns() const override { return gridCols_; }
+    int gridSpan(int idx) const override {
+        return idx >= 0 && static_cast<size_t>(idx) < gridSpans_.size()
+                   ? gridSpans_[static_cast<size_t>(idx)]
+                   : 1;
+    }
     void setGridColumns(int cols) { gridCols_ = cols > 0 ? cols : 6; }
+    void setGridSpans(std::vector<int> spans) { gridSpans_ = std::move(spans); }
+    bool hasPrev() const override {
+        return expanded_ ? gridPage_ > 0 : CommonCandidateList::hasPrev();
+    }
+    bool hasNext() const override {
+        return expanded_ ? gridPage_ + 1 < gridPageCount_
+                         : CommonCandidateList::hasNext();
+    }
+    void prev() override;
+    void next() override;
 
 private:
     RsTypeEngine *owner_;
     InputContext *ic_;
+    bool expanded_ = false;
+    int gridPage_ = 0;
+    int gridPageCount_ = 1;
     int gridCols_ = 6;
+    std::vector<int> gridSpans_;
 };
 
 class RsTypeEngine : public InputMethodEngine {
@@ -1309,16 +1331,11 @@ public:
                 action = rstype_escape(st->engine);
             } else if (sym >= FcitxKey_1 && sym <= FcitxKey_9) {
                 if (rstype_is_expanded(st->engine)) {
-                    // 展开网格：数字键选择当前选中行的第 N 列（每行序号 1–6）
+                    // 展开网格：数字键选择当前选中行的第 N 个候选（按行内实际位置）
                     const uint32_t keyIdx = static_cast<uint32_t>(sym - FcitxKey_1);
-                    const uint32_t psi = rstype_page_size(st->engine);
-                    const uint32_t cur = rstype_cursor(st->engine);
-                    const uint32_t pg = rstype_page(st->engine);
-                    const uint32_t cols = std::max<uint32_t>(1, rstype_grid_cols(st->engine));
-                    const uint32_t inPage = cur >= pg * psi ? cur - pg * psi : 0;
-                    const uint32_t rowStart = (inPage / cols) * cols;
-                    if (keyIdx < cols && rowStart + keyIdx < psi) {
-                        action = rstype_select(st->engine, rowStart + keyIdx);
+                    const int32_t local = rstype_grid_row_item(st->engine, keyIdx);
+                    if (local >= 0) {
+                        action = rstype_select(st->engine, static_cast<uint32_t>(local));
                     } else {
                         action = RSTYPE_ACTION_NOT_HANDLED;
                     }
@@ -1515,6 +1532,18 @@ public:
         entry.setConfigurable(false);
         result.push_back(std::move(entry));
         return result;
+    }
+
+    // 展开网格鼠标滚轮翻页：更新引擎页并重建当前页候选列表
+    void gridTurnPage(InputContext *ic, uint32_t page) {
+        auto *st = stateFor(ic, false);
+        if (!st || !st->engine) {
+            return;
+        }
+        if (rstype_page(st->engine) != page) {
+            rstype_goto_page(st->engine, page);
+        }
+        updateUI(ic);
     }
 
     // 候选条翻页箭头被点击后，把引擎当前页同步过去
@@ -1768,7 +1797,31 @@ private:
     bool fullwidth_ = false;
 };
 
+void RsTypeCandidateList::prev() {
+    if (expanded_) {
+        if (gridPage_ > 0) {
+            owner_->gridTurnPage(ic_, static_cast<uint32_t>(gridPage_ - 1));
+        }
+    } else {
+        CommonCandidateList::prev();
+    }
+}
+
+void RsTypeCandidateList::next() {
+    if (expanded_) {
+        if (gridPage_ + 1 < gridPageCount_) {
+            owner_->gridTurnPage(ic_, static_cast<uint32_t>(gridPage_ + 1));
+        }
+    } else {
+        CommonCandidateList::next();
+    }
+}
+
 void RsTypeCandidateList::setPage(int page) {
+    // 展开网格的候选列表只包含当前页，本地 page 恒为 0，翻页由引擎控制
+    if (expanded_) {
+        return;
+    }
     CommonCandidateList::setPage(page);
     if (owner_ && ic_ && page >= 0) {
         owner_->syncPage(ic_, static_cast<uint32_t>(page));
@@ -1803,66 +1856,98 @@ void RsTypeEngine::updateUI(InputContext *ic) {
     }
 
     const uint32_t total = rstype_candidate_count(st->engine);
-    const uint32_t pageSize = std::max<uint32_t>(1, rstype_page_size(st->engine));
-    const uint32_t cursor = rstype_cursor(st->engine);
-    const uint32_t page = rstype_page(st->engine);
-
-    // 把全部候选放进列表，由 CommonCandidateList 分页：classicui 才能显示翻页箭头并响应鼠标翻页
-    auto candidateList = std::make_unique<RsTypeCandidateList>(this, ic);
-    candidateList->setPageSize(static_cast<int>(pageSize));
     const bool expanded = rstype_is_expanded(st->engine) != 0;
-    const uint32_t gridCols = expanded ? std::max<uint32_t>(1, rstype_grid_cols(st->engine)) : 6;
-    candidateList->setGridColumns(static_cast<int>(gridCols));
+    const uint32_t page = rstype_page(st->engine);
+    const uint32_t pageCount = rstype_page_count(st->engine);
+    auto candidateList = std::make_unique<RsTypeCandidateList>(
+        this, ic, expanded, static_cast<int>(page),
+        static_cast<int>(std::max<uint32_t>(1, pageCount)));
+    candidateList->setGridColumns(
+        expanded ? static_cast<int>(std::max<uint32_t>(1, rstype_grid_cols(st->engine))) : 6);
+    candidateList->setCursorPositionAfterPaging(CursorPositionAfterPaging::ResetToFirst);
+
     if (expanded) {
+        // 展开网格：按固定 6 列宽度流式排列，长候选跨多列、每行显示的候选数随内容变化。
+        // 列出当前页的候选；标签只显示当前选中行的行内序号（1..N）。
+        const uint32_t pageStart = rstype_page_start(st->engine);
+        const uint32_t globalCursor = rstype_cursor(st->engine);
+        const uint32_t localCursor = globalCursor >= pageStart ? globalCursor - pageStart : 0;
+        const uint32_t pageSize = std::max<uint32_t>(1, rstype_page_size(st->engine));
+        candidateList->setPageSize(static_cast<int>(pageSize));
         candidateList->setLayoutHint(CandidateLayoutHint::Grid);
+        std::vector<std::string> labels;
+        std::vector<int> spans;
+        labels.reserve(pageSize);
+        spans.reserve(pageSize);
+        for (uint32_t i = 0; i < pageSize; ++i) {
+            const uint32_t labelIdx = rstype_grid_label_index(st->engine, i);
+            labels.push_back(labelIdx > 0 ? std::to_string(labelIdx) + " " : std::string());
+            spans.push_back(static_cast<int>(
+                std::max<uint32_t>(1, rstype_grid_span(st->engine, i))));
+        }
+        candidateList->setLabels(labels);
+        candidateList->setGridSpans(std::move(spans));
+        for (uint32_t local = 0; local < pageSize; ++local) {
+            const uint32_t i = pageStart + local;
+            if (i >= total) {
+                break;
+            }
+            const char *text = rstype_candidate_text(st->engine, i);
+            if (!text) {
+                continue;
+            }
+            std::string shown;
+            const char *imgPath = rstype_candidate_image(st->engine, i);
+            if (imgPath && *imgPath) {
+                shown = clipboardImageLabel(imgPath);
+            } else {
+                // 与引擎 GRID_TEXT_BUDGET 保持一致：网格里长候选截断得更短，避免撑破固定列宽
+                shown = displayCandidateText(text, 7.0);
+            }
+            if (rstype_candidate_pinned(st->engine, i)) {
+                shown = "★ " + shown;
+            }
+            candidateList->append<RsTypeCandidateWord>(this, i, shown);
+        }
+        if (!candidateList->empty()) {
+            candidateList->setGlobalCursorIndex(static_cast<int>(localCursor));
+        }
     } else {
+        // 常规候选条：把全部候选放进列表，由 CommonCandidateList 分页，
+        // classicui 才能显示翻页箭头并响应鼠标翻页。
+        const uint32_t pageSize = std::max<uint32_t>(1, rstype_page_size(st->engine));
+        const uint32_t cursor = rstype_cursor(st->engine);
+        candidateList->setPageSize(static_cast<int>(pageSize));
         candidateList->setLayoutHint(rstype_candidate_layout(st->engine) == 1
                                          ? CandidateLayoutHint::Vertical
                                          : CandidateLayoutHint::Horizontal);
-    }
-    // 与微信输入法一致：普通候选条所有候选都显示 1–9 序号；
-    // 网格展开面板只有当前选中「行」显示序号，且每一行都从 1 开始编号（1–6），
-    // 这样数字键盘 1–6 永远可选当前行的对应列，也避免两位数序号导致窗口变宽。
-    // 标签数量必须覆盖 pageSize（否则 CommonCandidateList 会抛异常闪退）。
-    const uint32_t cursorInPage =
-        cursor >= page * pageSize ? cursor - page * pageSize : 0;
-    const uint32_t gridRow = cursorInPage / gridCols;
-    const uint32_t rowStart = gridRow * gridCols;
-    std::vector<std::string> labels;
-    labels.reserve(pageSize);
-    for (uint32_t i = 0; i < pageSize; ++i) {
-        if (expanded) {
-            if (i >= rowStart && i < rowStart + gridCols) {
-                labels.push_back(std::to_string(i - rowStart + 1) + " ");
-            } else {
-                labels.push_back(std::string());
-            }
-        } else {
+        std::vector<std::string> labels;
+        labels.reserve(pageSize);
+        for (uint32_t i = 0; i < pageSize; ++i) {
             labels.push_back(std::to_string(i + 1) + " ");
         }
-    }
-    candidateList->setLabels(labels);
-    candidateList->setCursorPositionAfterPaging(CursorPositionAfterPaging::ResetToFirst);
-    for (uint32_t i = 0; i < total; ++i) {
-        const char *text = rstype_candidate_text(st->engine, i);
-        if (!text) {
-            continue;
+        candidateList->setLabels(labels);
+        for (uint32_t i = 0; i < total; ++i) {
+            const char *text = rstype_candidate_text(st->engine, i);
+            if (!text) {
+                continue;
+            }
+            std::string shown;
+            const char *imgPath = rstype_candidate_image(st->engine, i);
+            if (imgPath && *imgPath) {
+                shown = clipboardImageLabel(imgPath);
+            } else {
+                shown = displayCandidateText(text);
+            }
+            if (rstype_candidate_pinned(st->engine, i)) {
+                shown = "★ " + shown;
+            }
+            candidateList->append<RsTypeCandidateWord>(this, i, shown);
         }
-        std::string shown;
-        const char *imgPath = rstype_candidate_image(st->engine, i);
-        if (imgPath && *imgPath) {
-            shown = clipboardImageLabel(imgPath);
-        } else {
-            shown = displayCandidateText(text);
+        if (!candidateList->empty()) {
+            candidateList->setPage(static_cast<int>(page));
+            candidateList->setGlobalCursorIndex(static_cast<int>(cursor));
         }
-        if (rstype_candidate_pinned(st->engine, i)) {
-            shown = "★ " + shown;
-        }
-        candidateList->append<RsTypeCandidateWord>(this, i, shown);
-    }
-    if (!candidateList->empty()) {
-        candidateList->setPage(static_cast<int>(page));
-        candidateList->setGlobalCursorIndex(static_cast<int>(cursor));
     }
     panel.setCandidateList(std::move(candidateList));
 

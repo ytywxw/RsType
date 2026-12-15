@@ -46,6 +46,12 @@ const CANDIDATE_WIDTH_BUDGET: f64 = 30.0;
 const MAX_NORMAL_CANDIDATES: usize = 9;
 /// 候选显示文本最大估算宽度（与插件 displayCandidateText 的截断保持同一量级）。
 const MAX_DISPLAY_UNITS: f64 = 24.0;
+/// 展开网格中单个候选显示文本的最大宽度（超出部分截断加 …，与插件保持一致）。
+/// 微信输入法风格：长候选只占 2–3 列，不会把整行撑爆。
+pub const GRID_TEXT_BUDGET: f64 = 7.0;
+/// 展开网格每列的宽度预算（单位：1 = 一个汉字宽）；6 列固定宽度，
+/// 候选按自身宽度跨 1–6 列，放不下时换到下一行（参考微信输入法展开面板）。
+const GRID_COL_UNITS: f64 = 4.5;
 
 /// 整句解码结果：文本、分数、分词（用于用户学习）。
 struct SentenceOut {
@@ -309,8 +315,12 @@ pub struct Engine {
     expanded: bool,
     /// 按候选长度自动计算出的常规每页候选数（1–9）。
     dynamic_page_size: usize,
-    /// 展开网格按候选长度自动计算出的列数（1–6）。
+    /// 展开网格列数（固定 6 列；候选按宽度跨列）。
     grid_cols: usize,
+    /// 展开网格每个候选跨列数（与 candidates 等长）。
+    grid_spans: Vec<usize>,
+    /// 展开网格分页边界（每页最多 6 行，长候选跨列后每页条数不同）。
+    grid_pages: Vec<(usize, usize)>,
     /// 最近一次上屏是否为剪贴板图片（保存图片路径，供插件设置图片剪贴板并粘贴）。
     last_commit_image: Option<String>,
 }
@@ -350,6 +360,62 @@ fn candidate_slot_units(text: &str) -> f64 {
     0.65 + display_units_capped(text) + 0.5
 }
 
+/// 按显示截断规则估算文本宽度：超过 max_units 时截断并追加「…」（宽度 +1）。
+fn display_units_limited(text: &str, max_units: f64) -> f64 {
+    let mut u = 0.0;
+    let mut truncated = false;
+    for c in text.chars() {
+        let w = char_display_units(c);
+        if u + w > max_units + 1e-6 {
+            truncated = true;
+            break;
+        }
+        u += w;
+    }
+    if truncated {
+        u += 1.0;
+    }
+    u
+}
+
+/// 展开网格中候选占据的列数（1–6）。
+pub fn grid_span_for_text(text: &str) -> usize {
+    let units = 0.65 + display_units_limited(text, GRID_TEXT_BUDGET) + 0.5;
+    ((units / GRID_COL_UNITS).ceil() as usize).clamp(1, EXPANDED_COLS)
+}
+
+/// 网格中的一个候选：全局候选下标、起始列、跨列数。
+#[derive(Clone, Copy, Debug)]
+pub struct GridItem {
+    pub index: usize,
+    pub col: usize,
+    pub span: usize,
+}
+
+/// 把 [start, end) 的候选按 6 列固定宽度流式排成若干行（长候选跨多列）。
+fn pack_grid_rows(spans: &[usize], start: usize, end: usize) -> Vec<Vec<GridItem>> {
+    let mut rows = Vec::new();
+    let mut row: Vec<GridItem> = Vec::new();
+    let mut col = 0usize;
+    for idx in start..end {
+        let span = spans
+            .get(idx)
+            .copied()
+            .unwrap_or(1)
+            .clamp(1, EXPANDED_COLS);
+        if col + span > EXPANDED_COLS && !row.is_empty() {
+            rows.push(std::mem::take(&mut row));
+            col = 0;
+        }
+        row.push(GridItem { index: idx, col, span });
+        col += span;
+    }
+    if !row.is_empty() {
+        rows.push(row);
+    }
+    rows
+}
+
 impl Engine {
     pub fn new(lexicon: Arc<Lexicon>, options: Options) -> Self {
         Self {
@@ -371,6 +437,8 @@ impl Engine {
             expanded: false,
             dynamic_page_size: MAX_NORMAL_CANDIDATES,
             grid_cols: EXPANDED_COLS,
+            grid_spans: Vec::new(),
+            grid_pages: Vec::new(),
             last_commit_image: None,
         }
     }
@@ -458,15 +526,54 @@ impl Engine {
         self.page
     }
 
+    /// 某一页的候选全局下标范围 [start, end)。
+    fn page_bounds(&self, page: usize) -> (usize, usize) {
+        if self.candidates.is_empty() {
+            return (0, 0);
+        }
+        if self.expanded {
+            self.grid_pages
+                .get(page)
+                .copied()
+                .unwrap_or((self.candidates.len(), self.candidates.len()))
+        } else {
+            let size = self.dynamic_page_size.max(1);
+            let start = page.saturating_mul(size).min(self.candidates.len());
+            let end = (start + size).min(self.candidates.len());
+            (start, end)
+        }
+    }
+
+    /// 光标所在页。
+    fn page_of_cursor(&self) -> usize {
+        if self.expanded {
+            for (i, (start, end)) in self.grid_pages.iter().enumerate() {
+                if self.cursor >= *start && self.cursor < *end {
+                    return i;
+                }
+            }
+            self.grid_pages.len().saturating_sub(1)
+        } else {
+            self.cursor / self.dynamic_page_size.max(1)
+        }
+    }
+
+    /// 当前页候选数（常规模式固定；展开网格按每行跨列数动态变化）。
     pub fn page_size(&self) -> usize {
         if self.expanded {
-            self.grid_cols.max(1) * EXPANDED_ROWS
+            let (start, end) = self.page_bounds(self.page);
+            (end - start).max(1)
         } else {
             self.dynamic_page_size.max(1)
         }
     }
 
-    /// 展开网格的列数（按本页候选平均宽度动态计算，1–6）。
+    /// 当前页第一个候选的全局下标（插件构造当前页候选列表用）。
+    pub fn page_start(&self) -> usize {
+        self.page_bounds(self.page).0
+    }
+
+    /// 展开网格固定列数（6）。
     pub fn grid_cols(&self) -> usize {
         self.grid_cols.max(1)
     }
@@ -482,7 +589,9 @@ impl Engine {
         }
         self.expanded = expanded;
         if !self.candidates.is_empty() {
-            self.page = self.cursor / self.page_size();
+            self.page = self.page_of_cursor();
+        } else {
+            self.page = 0;
         }
         Action::Update
     }
@@ -490,25 +599,102 @@ impl Engine {
     pub fn page_count(&self) -> usize {
         if self.candidates.is_empty() {
             0
+        } else if self.expanded {
+            self.grid_pages.len().max(1)
         } else {
-            (self.candidates.len() + self.page_size() - 1) / self.page_size()
+            let size = self.dynamic_page_size.max(1);
+            (self.candidates.len() + size - 1) / size
         }
     }
 
     /// 当前页的候选切片。
     pub fn page_candidates(&self) -> &[Candidate] {
-        let size = self.page_size();
-        let start = self.page * size;
-        if start >= self.candidates.len() {
+        let (start, end) = self.page_bounds(self.page);
+        if start >= self.candidates.len() || start >= end {
             return &[];
         }
-        let end = (start + size).min(self.candidates.len());
         &self.candidates[start..end]
     }
 
     /// 当前页内选中的下标。
     pub fn cursor_in_page(&self) -> usize {
-        self.cursor.saturating_sub(self.page * self.page_size())
+        let (start, _) = self.page_bounds(self.page);
+        self.cursor.saturating_sub(start)
+    }
+
+    /// 展开网格当前页的行结构（每行包含按列坐标排列的候选）。
+    fn grid_rows_for_page(&self, page: usize) -> Vec<Vec<GridItem>> {
+        let (start, end) = self.page_bounds(page);
+        if start >= end {
+            return Vec::new();
+        }
+        pack_grid_rows(&self.grid_spans, start, end)
+    }
+
+    /// 当前展开页中第 local 个候选占据的列数（1–6）。
+    pub fn grid_span_at(&self, local: usize) -> usize {
+        let (start, end) = self.page_bounds(self.page);
+        let global = start + local;
+        if global >= end {
+            return 1;
+        }
+        self.grid_spans
+            .get(global)
+            .copied()
+            .unwrap_or(1)
+            .clamp(1, EXPANDED_COLS)
+    }
+
+    /// 当前展开页中第 local 个候选在当前选中行的序号（1 起）；不在选中行返回 0。
+    pub fn grid_label_index(&self, local: usize) -> usize {
+        if !self.expanded {
+            return 0;
+        }
+        let (start, _) = self.page_bounds(self.page);
+        let global = start + local;
+        for row in self.grid_rows_for_page(self.page) {
+            if row.iter().any(|it| it.index == self.cursor) {
+                return row
+                    .iter()
+                    .position(|it| it.index == global)
+                    .map(|p| p + 1)
+                    .unwrap_or(0);
+            }
+        }
+        0
+    }
+
+    /// 当前选中行的第 nth 个候选在当前页内的下标（0 起）；供数字键按行选词。
+    pub fn grid_row_item(&self, nth: usize) -> Option<usize> {
+        if !self.expanded {
+            return None;
+        }
+        let (start, _) = self.page_bounds(self.page);
+        for row in self.grid_rows_for_page(self.page) {
+            if row.iter().any(|it| it.index == self.cursor) {
+                return row.get(nth).map(|it| it.index - start);
+            }
+        }
+        None
+    }
+
+    /// 按全局下标选择候选（鼠标点击 / 测试用；跨页安全）。
+    pub fn select_global(&mut self, index: usize) -> Action {
+        if index >= self.candidates.len() {
+            return Action::NotHandled;
+        }
+        let page = if self.expanded {
+            self.grid_pages
+                .iter()
+                .position(|(start, end)| index >= *start && index < *end)
+                .unwrap_or(0)
+        } else {
+            index / self.dynamic_page_size.max(1)
+        };
+        self.page = page;
+        self.cursor = index;
+        let (start, _) = self.page_bounds(page);
+        self.select(index - start)
     }
 
     /// 预编辑文本（带音节分隔符 `'`，按首选候选的切分）。
@@ -672,7 +858,11 @@ impl Engine {
         if self.is_calc_hint() {
             return Action::Update;
         }
-        let global = self.page * self.page_size() + index;
+        let (page_start, page_end) = self.page_bounds(self.page);
+        let global = page_start + index;
+        if global >= page_end {
+            return Action::NotHandled;
+        }
         // v 工具栏主菜单：选择分类而不是直接上屏
         if self.input == "v" && self.options.toolbar && self.v_panel == VPanel::Menu {
             if let Some(c) = self.candidates.get(global).cloned() {
@@ -975,7 +1165,7 @@ impl Engine {
         self.recompute();
         if let Some(idx) = self.candidates.iter().position(|x| x.text == current_text) {
             self.cursor = idx;
-            self.page = self.cursor / self.page_size();
+            self.page = self.page_of_cursor();
         }
         Action::Update
     }
@@ -995,7 +1185,7 @@ impl Engine {
             return Action::NotHandled;
         }
         self.page = next as usize;
-        self.cursor = self.page * self.page_size();
+        self.cursor = self.page_bounds(self.page).0;
         Action::Update
     }
 
@@ -1010,49 +1200,91 @@ impl Engine {
             return Action::NotHandled;
         }
         self.cursor = next;
-        self.page = next / self.page_size();
+        self.page = self.page_of_cursor();
         Action::Update
     }
 
-    /// 网格展开面板的方向键移动：按 6 列网格上下左右移动光标。
+    /// 网格展开面板的方向键移动：按行的实际列位置上下左右移动光标。
+    /// 长候选跨多列，换行时选择列中心最接近的候选；跨页时自动翻页。
     pub fn grid_move(&mut self, dx: isize, dy: isize) -> Action {
         if self.candidates.is_empty() || !self.expanded {
             return Action::NotHandled;
         }
-        let cols = self.grid_cols.max(1) as isize;
-        let last = self.candidates.len() as isize - 1;
-        let cur = self.cursor as isize;
-        let col = cur % cols;
-        let row = cur / cols;
-        let mut new_col = col + dx;
-        let mut new_row = row + dy;
-        if dy != 0 {
-            // 换行时保持列；最后一行如果没有该列，落到该行最后一个候选
-            new_col = col;
-        }
-        if new_col < 0 {
-            new_col = 0;
-        }
-        if new_col >= cols {
-            new_col = cols - 1;
-        }
-        if new_row < 0 {
-            new_row = 0;
-        }
-        let mut next = new_row * cols + new_col;
-        if next > last {
-            if dy > 0 {
-                next = last;
-            } else {
-                next = next.min(last);
+        let mut page = self.page;
+        let mut rows = self.grid_rows_for_page(page);
+        let (cur_row, cur_pos) = match rows.iter().enumerate().find_map(|(ri, row)| {
+            row.iter()
+                .position(|it| it.index == self.cursor)
+                .map(|pi| (ri, pi))
+        }) {
+            Some(v) => v,
+            None => return Action::NotHandled,
+        };
+        let next;
+        if dx != 0 {
+            let row = &rows[cur_row];
+            let np = (cur_pos as isize + dx).clamp(0, row.len() as isize - 1) as usize;
+            if np == cur_pos {
+                return Action::NotHandled;
             }
+            next = row[np].index;
+        } else if dy != 0 {
+            let target_row = cur_row as isize + dy;
+            let (new_page, new_rows) = if target_row < 0 {
+                if page == 0 {
+                    return Action::NotHandled;
+                }
+                let p = page - 1;
+                (p, self.grid_rows_for_page(p))
+            } else if target_row as usize >= rows.len() {
+                if page + 1 >= self.page_count() {
+                    return Action::NotHandled;
+                }
+                let p = page + 1;
+                (p, self.grid_rows_for_page(p))
+            } else {
+                (page, rows)
+            };
+            rows = new_rows;
+            let r = if target_row < 0 {
+                rows.len().saturating_sub(1)
+            } else if target_row as usize >= rows.len() {
+                0
+            } else {
+                target_row as usize
+            };
+            let Some(target) = rows.get(r) else {
+                return Action::NotHandled;
+            };
+            let cur = rows
+                .iter()
+                .flatten()
+                .find(|it| it.index == self.cursor)
+                .copied();
+            let cur_center = cur
+                .map(|it| it.col as f64 + it.span as f64 / 2.0)
+                .unwrap_or(0.0);
+            let best = target
+                .iter()
+                .min_by(|a, b| {
+                    let ca = (a.col as f64 + a.span as f64 / 2.0 - cur_center).abs();
+                    let cb = (b.col as f64 + b.span as f64 / 2.0 - cur_center).abs();
+                    ca.partial_cmp(&cb).unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .copied();
+            let Some(best) = best else {
+                return Action::NotHandled;
+            };
+            next = best.index;
+            page = new_page;
+        } else {
+            return Action::NotHandled;
         }
-        let next = next.clamp(0, last) as usize;
-        if next == self.cursor {
+        if next == self.cursor && page == self.page {
             return Action::NotHandled;
         }
         self.cursor = next;
-        self.page = next / self.page_size();
+        self.page = page;
         Action::Update
     }
 
@@ -1062,7 +1294,7 @@ impl Engine {
             return Action::NotHandled;
         }
         self.page = page;
-        self.cursor = page * self.page_size();
+        self.cursor = self.page_bounds(page).0;
         Action::Update
     }
 
@@ -1096,6 +1328,8 @@ impl Engine {
         self.expanded = false;
         self.dynamic_page_size = MAX_NORMAL_CANDIDATES;
         self.grid_cols = EXPANDED_COLS;
+        self.grid_spans.clear();
+        self.grid_pages.clear();
     }
 
     // -----------------------------------------------------------------------
@@ -1107,7 +1341,10 @@ impl Engine {
         self.refresh_layout_metrics();
     }
 
-    /// 根据候选长度估算每页候选数（1–9）和网格列数（1–6），替代固定候选数量设置。
+    /// 刷新布局度量：
+    /// - 常规候选条：按候选最大宽度估算每页候选数（1–9）；
+    /// - 展开网格：固定 6 列宽，每个候选按自身宽度跨 1–6 列、放不下自动换行，
+    ///   每页最多 6 行（每页候选数随内容动态变化，避免长候选撑破屏幕）。
     fn refresh_layout_metrics(&mut self) {
         let max_slot = self
             .candidates
@@ -1116,12 +1353,25 @@ impl Engine {
             .fold(0.0_f64, f64::max);
         if max_slot <= 0.0 {
             self.dynamic_page_size = MAX_NORMAL_CANDIDATES;
-            self.grid_cols = EXPANDED_COLS;
-            return;
+        } else {
+            let fit = (CANDIDATE_WIDTH_BUDGET / max_slot).floor() as usize;
+            self.dynamic_page_size = fit.clamp(1, MAX_NORMAL_CANDIDATES);
         }
-        let fit = (CANDIDATE_WIDTH_BUDGET / max_slot).floor() as usize;
-        self.dynamic_page_size = fit.clamp(1, MAX_NORMAL_CANDIDATES);
-        self.grid_cols = fit.clamp(1, EXPANDED_COLS);
+        self.grid_cols = EXPANDED_COLS;
+        self.grid_spans = self
+            .candidates
+            .iter()
+            .map(|c| grid_span_for_text(&c.text))
+            .collect();
+        let all_rows = pack_grid_rows(&self.grid_spans, 0, self.candidates.len());
+        self.grid_pages = all_rows
+            .chunks(EXPANDED_ROWS)
+            .filter_map(|chunk| {
+                let start = chunk.first()?.first()?.index;
+                let end = chunk.last()?.last()?.index + 1;
+                Some((start, end))
+            })
+            .collect();
     }
 
     fn recompute_inner(&mut self) {
@@ -1132,6 +1382,8 @@ impl Engine {
         self.sentence_words.clear();
         self.dynamic_page_size = MAX_NORMAL_CANDIDATES;
         self.grid_cols = EXPANDED_COLS;
+        self.grid_spans.clear();
+        self.grid_pages.clear();
 
         // 0) v 工具栏面板（符号 / 表情 / 常用语）与 v 计算器
         if self.options.toolbar && self.input == "v" {
@@ -2888,7 +3140,7 @@ mod tests {
         assert_eq!(e.page_size(), 9);
         assert_eq!(e.grid_cols(), 6);
 
-        // 很长的候选（如剪贴板文本）→ 每页 1 个、网格 1 列
+        // 很长的候选（如剪贴板文本）→ 常规每页 1 个；展开网格仍固定 6 列，长候选跨多列
         let long = "这是一个非常非常长的剪贴板候选文本内容超过预算";
         let mut b2 = crate::lexicon::Builder::new();
         b2.insert(long, &s("ce shi"), 100_000);
@@ -2896,7 +3148,25 @@ mod tests {
         let mut e2 = Engine::new(lex2, Options::default());
         type_str(&mut e2, "ceshi");
         assert_eq!(e2.page_size(), 1);
-        assert_eq!(e2.grid_cols(), 1);
+        assert_eq!(e2.grid_cols(), 6);
+        let _ = e2.set_expanded(true);
+        assert_eq!(e2.grid_cols(), 6);
+        assert_eq!(e2.grid_span_at(0), 3);
+        assert_eq!(e2.page_size(), 1);
+    }
+
+    #[test]
+    fn grid_spans_follow_candidate_width_and_pack_per_row() {
+        // 6 字长词跨 2 列，3 字词/单字占 1 列
+        assert_eq!(super::grid_span_for_text("甲乙丙丁戊己"), 2);
+        assert_eq!(super::grid_span_for_text("甲乙丙"), 1);
+        assert_eq!(super::grid_span_for_text("甲"), 1);
+        let spans = vec![2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1];
+        let rows = super::pack_grid_rows(&spans, 0, spans.len());
+        // 前两个长候选各占 2 列，再加两个单字正好 6 列；其余单字每行 6 个
+        assert_eq!(rows[0].len(), 4);
+        assert_eq!(rows[1].len(), 6);
+        assert_eq!(rows[2].len(), 2);
     }
 
     #[test]
@@ -2913,10 +3183,20 @@ mod tests {
         assert!(total >= 10, "{total}");
         assert_eq!(e.set_expanded(true), Action::Update);
         assert_eq!(e.cursor(), 0);
+        // 选中行全部显示行内序号 1..6，其他行不显示序号
+        assert_eq!(e.grid_label_index(0), 1);
+        assert_eq!(e.grid_label_index(5), 6);
+        assert_eq!(e.grid_label_index(6), 0);
+        assert_eq!(e.grid_row_item(2), Some(2));
         assert_eq!(e.grid_move(1, 0), Action::Update);
         assert_eq!(e.cursor(), 1);
         assert_eq!(e.grid_move(0, 1), Action::Update);
         assert_eq!(e.cursor(), 7);
+        assert_eq!(e.grid_label_index(6), 1);
+        assert_eq!(e.grid_label_index(9), 4);
+        assert_eq!(e.grid_label_index(10), 0);
+        assert_eq!(e.grid_label_index(0), 0);
+        assert_eq!(e.grid_row_item(3), Some(9));
         assert_eq!(e.grid_move(-1, 0), Action::Update);
         assert_eq!(e.cursor(), 6);
         assert_eq!(e.grid_move(0, -1), Action::Update);
@@ -2941,10 +3221,18 @@ mod tests {
 
     #[test]
     fn expand_panel_increases_page_size() {
-        let mut e = test_engine();
+        let mut b = crate::lexicon::Builder::new();
+        let syl = s("shi");
+        for (i, ch) in "甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未申酉戌亥一二三四五六七八九十百千万亿兆京垓秭穰沟涧正载极".chars().enumerate() {
+            b.insert(&ch.to_string(), &syl, 500_000 - i as u32 * 100);
+        }
+        let lex = std::sync::Arc::new(b.finish());
+        let mut e = Engine::new(lex, Options::default());
         type_str(&mut e, "shi");
         let normal = e.page_size();
+        assert_eq!(normal, 9);
         assert_eq!(e.set_expanded(true), Action::Update);
+        // 单字网格每行 6 个、最多 6 行
         assert_eq!(e.page_size(), super::EXPANDED_COLS * super::EXPANDED_ROWS);
         assert!(e.is_expanded());
         let _ = e.set_expanded(false);

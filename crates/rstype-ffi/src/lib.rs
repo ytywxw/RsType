@@ -621,13 +621,7 @@ pub unsafe extern "C" fn rstype_select_global(e: *mut RsEngine, index: u32) -> u
     let rs = engine_mut!(e);
     ffi_guard!(ACTION_NOT_HANDLED, {
         let idx = index as usize;
-        let action = if rs.engine.candidates().get(idx).is_some() {
-            let page = idx / rs.engine.page_size();
-            let _ = rs.engine.goto_page(page);
-            rs.engine.select(idx % rs.engine.page_size())
-        } else {
-            Action::NotHandled
-        };
+        let action = rs.engine.select_global(idx);
         rs.apply_action(action)
     })
 }
@@ -825,6 +819,42 @@ pub unsafe extern "C" fn rstype_page_count(e: *mut RsEngine) -> u32 {
         return 0;
     }
     unsafe { &*e }.engine.page_count() as u32
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rstype_page_start(e: *mut RsEngine) -> u32 {
+    if e.is_null() {
+        return 0;
+    }
+    unsafe { &*e }.engine.page_start() as u32
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rstype_grid_span(e: *mut RsEngine, local_index: u32) -> u32 {
+    if e.is_null() {
+        return 1;
+    }
+    unsafe { &*e }.engine.grid_span_at(local_index as usize) as u32
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rstype_grid_label_index(e: *mut RsEngine, local_index: u32) -> u32 {
+    if e.is_null() {
+        return 0;
+    }
+    unsafe { &*e }.engine.grid_label_index(local_index as usize) as u32
+}
+
+/// 当前选中行第 nth 个候选在当前页内的下标（0 起）；越界返回 -1。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_grid_row_item(e: *mut RsEngine, nth: u32) -> i32 {
+    if e.is_null() {
+        return -1;
+    }
+    match unsafe { &*e }.engine.grid_row_item(nth as usize) {
+        Some(idx) => idx as i32,
+        None => -1,
+    }
 }
 
 /// 是否处于 v 工具栏分类面板（刚输入 v，尚未进入符号/表情等面板）。

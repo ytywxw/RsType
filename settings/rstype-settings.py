@@ -1311,9 +1311,50 @@ class SettingsWindow(QtWidgets.QWidget):
         QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(path)))
 
 
+class GreenCheckStyle(QtWidgets.QProxyStyle):
+    """复选框指示器统一使用微信绿 #07C160（避免系统默认蓝色强调色与界面其他位置不一致）。"""
+
+    def __init__(self):
+        super().__init__(QtWidgets.QStyleFactory.create("Fusion"))
+
+    def drawPrimitive(self, element, option, painter, widget=None):
+        if element == QtWidgets.QStyle.PE_IndicatorCheckBox:
+            painter.save()
+            painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
+            rect = QtCore.QRectF(option.rect).adjusted(0.5, 0.5, -0.5, -0.5)
+            enabled = bool(option.state & QtWidgets.QStyle.State_Enabled)
+            checked = bool(option.state & QtWidgets.QStyle.State_On)
+            hover = bool(option.state & QtWidgets.QStyle.State_MouseOver)
+            if checked:
+                fill = QtGui.QColor("#07C160" if enabled else "#A7E8C3")
+                painter.setPen(QtCore.Qt.NoPen)
+                painter.setBrush(fill)
+                painter.drawRoundedRect(rect, 4, 4)
+                pen = QtGui.QPen(QtGui.QColor("#FFFFFF"), 1.8)
+                pen.setCapStyle(QtCore.Qt.RoundCap)
+                pen.setJoinStyle(QtCore.Qt.RoundJoin)
+                painter.setPen(pen)
+                painter.setBrush(QtCore.Qt.NoBrush)
+                x, y, w, h = rect.x(), rect.y(), rect.width(), rect.height()
+                path = QtGui.QPainterPath()
+                path.moveTo(x + w * 0.24, y + h * 0.52)
+                path.lineTo(x + w * 0.42, y + h * 0.70)
+                path.lineTo(x + w * 0.77, y + h * 0.32)
+                painter.drawPath(path)
+            else:
+                painter.setPen(QtGui.QPen(
+                    QtGui.QColor("#07C160" if hover else "#C9CDD4"), 1.4))
+                painter.setBrush(QtGui.QColor("#FFFFFF"))
+                painter.drawRoundedRect(rect, 4, 4)
+            painter.restore()
+            return
+        super().drawPrimitive(element, option, painter, widget)
+
+
 def main():
     app = QtWidgets.QApplication(sys.argv)
     app.setApplicationName("RsType 设置")
+    app.setStyle(GreenCheckStyle())
     app.setStyleSheet(STYLE_SHEET)
     # 高 DPI（Kylin 桌面常见 2x 缩放）
     w = SettingsWindow()
