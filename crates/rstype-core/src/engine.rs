@@ -17,6 +17,10 @@ const LN_TOTAL: f64 = 18.420_680_743_952_367;
 const EXACT_WORD_BONUS: f64 = 0.6;
 /// 简拼 / 半成品前缀匹配的惩罚：打全的候选应优先于靠前缀蹭上的候选。
 const PREFIX_PENALTY: f64 = 2.0;
+/// 末尾用未打完的声母/半成品来匹配「单字」时的额外惩罚：
+/// 如 kaishicaid 末尾 d 既可匹配双字词「菜单」(dan 没打完)，也可匹配单字「打」(da 没打完)，
+/// 后者靠单字高频（才/打）常压过更合理的双字词，这里让半成品单字让位给同长度前缀的多字词。
+const HALF_CHAR_PENALTY: f64 = 2.0;
 /// 整句候选与首选分差超过该值就不再展示（避免「我们嗯」这类垃圾整句占满前排）。
 const SENTENCE_GAP: f64 = 3.0;
 /// 首词/单字候选若只覆盖输入的一部分（end < n），每少覆盖一个音节扣一点分：
@@ -189,6 +193,21 @@ fn mixed_split<'a>(norm: &'a str, lex: &Lexicon) -> Option<(&'a str, &'a str)> {
         let suffix = &norm[s..];
         let Some(pre_syl) = full_pinyin_syllables(prefix) else { continue };
         if full_pinyin_syllables(suffix).is_some() {
+            continue;
+        }
+        // 若存在更长的完整拼音前缀切分、且剩下的尾巴仍是合法拼音前缀（半成品音节），
+        // 说明这段输入更像「拼音还没打完」（如 kais=kaish…、kaishicaid=kaishicai+dan 的半成品 d），
+        // 不能把末尾的 is / id 当成英文后缀（否则会出「咯is」「开始才ID」而丢掉「开始/开始菜单」）。
+        let suffix_is_pinyin_prefix = |a: usize| -> bool {
+            if a >= n {
+                return false;
+            }
+            let tail = &norm[a..];
+            syllable::SYLLABLES.iter().any(|sy| sy.len() >= tail.len() && sy.starts_with(tail))
+        };
+        if (s + 1..n).any(|s2| {
+            full_pinyin_syllables(&norm[..s2]).is_some() && suffix_is_pinyin_prefix(s2)
+        }) {
             continue;
         }
         let known = lex.en_exact(suffix).is_some();
@@ -891,7 +910,10 @@ impl Engine {
                 let take = entries.len().min(entry_limit);
                 for e in &entries[..take] {
                     let text = self.lexicon.entry_text(*e);
-                    let score = self.base_score(e, text, false) - PREFIX_PENALTY * prefix_n as f64;
+                    let half_char = !last_is_full && text.chars().count() <= 1;
+                    let score = self.base_score(e, text, false)
+                        - PREFIX_PENALTY * prefix_n as f64
+                        - if half_char { HALF_CHAR_PENALTY } else { 0.0 };
                     let key = (p, Rc::<str>::from(text));
                     match out.get(&key) {
                         Some(old) if old.score >= score => {}
@@ -1309,6 +1331,22 @@ mod tests {
     }
 
     #[test]
+    fn half_typed_char_yields_to_word_with_same_prefix() {
+        // kaishicaid：末尾 d 既能补成「菜单」(dan)，也能补成单字「打」(da)；
+        // 高清单字「才/打」不应压过双字词「菜单」→ 首选「开始菜单」而不是「开始才打」。
+        let lex = Lexicon::build(vec![
+            ("开始".to_string(), s("kai shi"), 100_000),
+            ("才".to_string(), s("cai"), 60_000),
+            ("打".to_string(), s("da"), 40_000),
+            ("菜单".to_string(), s("cai dan"), 8_000),
+            ("单".to_string(), s("dan"), 5_000),
+        ]);
+        let mut e = Engine::new(Arc::new(lex), Options::default());
+        type_str(&mut e, "kaishicaid");
+        assert_eq!(e.candidates()[0].text, "开始菜单");
+    }
+
+    #[test]
     fn intermediate_homophone_not_pruned_by_entry_limit() {
         use crate::lexicon::{bigram_hash, Builder};
         let mut b = Builder::new();
@@ -1363,6 +1401,9 @@ mod tests {
         assert!(mixed_split("woxiangqubeijing", &lex).is_none());
         assert!(mixed_split("women", &lex).is_none());
         assert!(mixed_split("woaigithub", &lex).is_some());
+        // 末尾残留是未打完的拼音前缀时不能切成英文后缀
+        assert!(mixed_split("kais", &lex).is_none());
+        assert!(mixed_split("kaishicaid", &lex).is_none());
         assert_eq!(full_pinyin_syllables("woxiangqubeijing"), Some(5));
         assert!(full_pinyin_syllables("github").is_none());
     }
