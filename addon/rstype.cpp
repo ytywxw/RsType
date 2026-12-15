@@ -657,15 +657,12 @@ public:
             if (kv.second && kv.second->engine) {
                 rstype_engine_reload(kv.second->engine, nullptr);
                 rstype_reset(kv.second->engine);
-                auto *ic = kv.first;
-                if (rstype_show_status_bar(kv.second->engine)) {
-                    ic->statusArea().addAction(StatusGroup::InputMethod, &langAction_);
-                } else {
-                    ic->statusArea().removeAction(&langAction_);
-                }
-                langAction_.setShortText(english_ ? "英" : "中");
             }
         }
+        // 注意：不要在这里遍历 states_ 去操作 statusArea。部分输入上下文可能已被销毁/切换，
+        // 对其调用 statusArea()/addAction 会在设置窗口保存配置（ReloadAddonConfig）时触发段错误，
+        // 导致 fcitx5 崩溃、已打开的 WorkBuddy 等 Electron 应用输入法连接失效。
+        langAction_.setShortText(english_ ? "英" : "中");
     }
 
     void syncStatusAction(InputContext *ic) {
