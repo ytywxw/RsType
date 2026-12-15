@@ -4,9 +4,11 @@
 //! rstype-cli [--lexicon PATH] [--config PATH] type <拼音>
 //! rstype-cli [--lexicon PATH] demo
 //! rstype-cli [--lexicon PATH] bench [迭代次数]
+//! rstype-cli [--lexicon PATH] check-chars [8105.dict.yaml]
 //! rstype-cli doctor
 //! ```
 
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -45,8 +47,12 @@ fn main() -> ExitCode {
         "demo" => cmd_demo(&lexicon_arg, &config_arg),
         "bench" => cmd_bench(&lexicon_arg, &config_arg, rest.get(1).and_then(|s| s.parse().ok()).unwrap_or(30)),
         "doctor" => cmd_doctor(&lexicon_arg, &config_arg),
+        "check-chars" => cmd_check_chars(
+            &lexicon_arg,
+            rest.get(1).map(|s| s.as_str()).unwrap_or(".cache/rime-ice/cn_dicts/8105.dict.yaml"),
+        ),
         _ => {
-            eprintln!("用法:\n  rstype-cli [--lexicon PATH] [--config PATH] type <拼音>\n  rstype-cli [--lexicon PATH] demo\n  rstype-cli [--lexicon PATH] bench [迭代次数]\n  rstype-cli doctor");
+            eprintln!("用法:\n  rstype-cli [--lexicon PATH] [--config PATH] type <拼音>\n  rstype-cli [--lexicon PATH] demo\n  rstype-cli [--lexicon PATH] bench [迭代次数]\n  rstype-cli [--lexicon PATH] check-chars [8105.dict.yaml]\n  rstype-cli doctor");
             return ExitCode::FAILURE;
         }
     };
@@ -111,12 +117,82 @@ fn cmd_type(lexicon_arg: &Option<PathBuf>, config_arg: &Option<PathBuf>, input: 
         let idx = i % e.page_size() + 1;
         let page_mark = if page == 0 { String::new() } else { format!("(第{}页) ", page + 1) };
         println!("  {page_mark}{idx}. [{}] {}  ({:.2})", kind_tag(c.kind), c.text.replace('\n', "⏎"), c.score);
-        if i >= 59 {
+        if i >= 319 {
             break;
         }
     }
     let _ = kind_name;
     Ok(())
+}
+
+fn cmd_check_chars(lexicon_arg: &Option<PathBuf>, dict_path: &str) -> Result<(), String> {
+    let path = find_lexicon(lexicon_arg).ok_or_else(|| "找不到 lexicon.bin".to_string())?;
+    let lex = Arc::new(Lexicon::load(&path).map_err(|e| format!("加载词库 {} 失败: {e}", path.display()))?);
+    let text = std::fs::read_to_string(dict_path).map_err(|e| format!("读取字表 {dict_path} 失败: {e}"))?;
+    let mut by_syl: BTreeMap<String, Vec<char>> = BTreeMap::new();
+    let mut started = false;
+    for raw in text.lines() {
+        let line = raw.trim_end_matches('\r');
+        if !started {
+            if line.trim() == "..." {
+                started = true;
+            }
+            continue;
+        }
+        let s = line.trim();
+        if s.is_empty() || s.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = s.split('\t').collect();
+        if parts.len() < 2 {
+            continue;
+        }
+        let mut chars = parts[0].chars();
+        let (Some(ch), None) = (chars.next(), chars.next()) else { continue };
+        let syl = parts[1].trim();
+        if syl.is_empty() || syl.contains(' ') {
+            continue;
+        }
+        let v = by_syl.entry(syl.to_string()).or_default();
+        if !v.contains(&ch) {
+            v.push(ch);
+        }
+    }
+    if by_syl.is_empty() {
+        return Err(format!("字表 {dict_path} 没有解析到条目"));
+    }
+    let total_chars: usize = by_syl.values().map(|v| v.len()).sum();
+    let mut missing: Vec<(String, Vec<char>)> = Vec::new();
+    for (syl, chars) in &by_syl {
+        let mut e = Engine::new(lex.clone(), Options::default());
+        for c in syl.chars() {
+            e.process_char(c);
+        }
+        let cands: HashSet<&str> = e.candidates().iter().map(|c| c.text.as_str()).collect();
+        let miss: Vec<char> = chars.iter().copied().filter(|c| {
+            let mut buf = [0u8; 4];
+            !cands.contains(c.encode_utf8(&mut buf) as &str)
+        }).collect();
+        if !miss.is_empty() {
+            missing.push((syl.clone(), miss));
+        }
+    }
+    println!(
+        "单字候选覆盖检查：音节 {} 个，字表单字（去重）{} 个，缺失音节 {} 个",
+        by_syl.len(),
+        total_chars,
+        missing.len()
+    );
+    for (syl, miss) in &missing {
+        let chars: String = miss.iter().collect();
+        println!("  缺失 {syl}: {chars}");
+    }
+    if missing.is_empty() {
+        println!("全部单字都能在对应音节候选中找到。");
+        Ok(())
+    } else {
+        Err(format!("有 {} 个音节缺少单字候选", missing.len()))
+    }
 }
 
 fn cmd_demo(lexicon_arg: &Option<PathBuf>, config_arg: &Option<PathBuf>) -> Result<(), String> {

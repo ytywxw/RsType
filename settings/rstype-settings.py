@@ -427,11 +427,13 @@ QPushButton#stepBtn:hover { background: #E4E7EB; }
 QPushButton#stepBtn:disabled { color: #C2C7CF; }
 #stepValue { font-size: 15px; font-weight: 700; }
 QScrollArea { border: none; background: transparent; }
-QScrollBar:vertical { background: transparent; width: 8px; margin: 2px 0; }
-QScrollBar::handle:vertical { background: #D5D9DF; border-radius: 4px; min-height: 28px; }
-QScrollBar::handle:vertical:hover { background: #BFC5CD; }
-QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
-QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
+QPushButton#titleBtn, QPushButton#titleClose {
+    background: transparent; color: #86909C; border: none; border-radius: 6px;
+    font-size: 13px; padding: 0;
+}
+QPushButton#titleBtn:hover { background: #E9EBEF; color: #1F2329; }
+QPushButton#titleClose:hover { background: #F53F3F; color: #FFFFFF; }
+QSizeGrip { background: transparent; width: 16px; height: 16px; }
 #listHost { background: transparent; }
 #phraseRow { background: #F7F8FA; border-radius: 9px; }
 #phraseRow:hover { background: #F1F3F5; }
@@ -446,20 +448,206 @@ QMessageBox { background: #FFFFFF; }
 """
 
 
+class ThinScrollBar(QtWidgets.QScrollBar):
+    """细滚动条：默认完全透明，只在滚动时淡入显示，宽度 4px。"""
+
+    def __init__(self, orientation, parent=None):
+        super().__init__(orientation, parent)
+        self.setFixedWidth(4)
+        self.setAttribute(QtCore.Qt.WA_TranslucentBackground, True)
+        self.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents, True)
+        self._opacity = 0.0
+        self._anim = QtCore.QPropertyAnimation(self, b"fadeOpacity", self)
+        self._anim.setDuration(140)
+        self._hide_timer = QtCore.QTimer(self)
+        self._hide_timer.setSingleShot(True)
+        self._hide_timer.timeout.connect(self._fade_out)
+
+    def _get_opacity(self):
+        return self._opacity
+
+    def _set_opacity(self, value):
+        self._opacity = float(value)
+        # 完全隐藏时不拦截鼠标，避免右侧 4px 空白区误点到滚动条
+        self.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents, self._opacity < 0.05)
+        self.update()
+
+    fadeOpacity = QtCore.pyqtProperty(float, _get_opacity, _set_opacity)
+
+    def _handle_geometry(self):
+        groove = self.height()
+        span = max(1, self.maximum() - self.minimum())
+        page = max(1, self.pageStep())
+        handle_h = max(24, min(groove, int(groove * page / (span + page))))
+        pos = int((self.value() - self.minimum()) / span * (groove - handle_h))
+        return pos, handle_h, groove, span
+
+    def flash(self):
+        self._hide_timer.stop()
+        self._anim.stop()
+        if self._opacity < 0.999:
+            self._anim.setStartValue(self._opacity)
+            self._anim.setEndValue(1.0)
+            self._anim.start()
+        self._hide_timer.start(900)
+
+    def _fade_out(self):
+        self._anim.stop()
+        self._anim.setStartValue(self._opacity)
+        self._anim.setEndValue(0.0)
+        self._anim.start()
+
+    def paintEvent(self, _event):
+        if self._opacity <= 0.01 or self.maximum() <= self.minimum():
+            return
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
+        pos, handle_h, _groove, _span = self._handle_geometry()
+        color = QtGui.QColor("#BFC5CD")
+        color.setAlphaF(0.9 * self._opacity)
+        painter.setPen(QtCore.Qt.NoPen)
+        painter.setBrush(color)
+        painter.drawRoundedRect(QtCore.QRectF(0.5, pos + 1, self.width() - 1, max(1, handle_h - 2)), 2, 2)
+        painter.end()
+
+    def mousePressEvent(self, event):
+        if event.button() != QtCore.Qt.LeftButton or self.maximum() <= self.minimum():
+            super().mousePressEvent(event)
+            return
+        pos, handle_h, _groove, _span = self._handle_geometry()
+        y = event.pos().y()
+        if pos <= y <= pos + handle_h:
+            self._drag_offset = y - pos
+            self._dragging = True
+            self.flash()
+        else:
+            # 点击轨道：向上/下一页
+            step = self.pageStep() if y > pos else -self.pageStep()
+            self.setValue(self.value() + step)
+            self.flash()
+        event.accept()
+
+    def mouseMoveEvent(self, event):
+        if getattr(self, "_dragging", False) and (event.buttons() & QtCore.Qt.LeftButton):
+            pos, handle_h, groove, span = self._handle_geometry()
+            travel = max(1, groove - handle_h)
+            ratio = max(0.0, min(1.0, (event.pos().y() - self._drag_offset) / travel))
+            self.setValue(self.minimum() + round(ratio * span))
+            self.flash()
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if getattr(self, "_dragging", False):
+            self._dragging = False
+            self._drag_offset = 0
+            self.flash()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def wheelEvent(self, event):
+        self.flash()
+        super().wheelEvent(event)
+
+
+class AutoHideScrollArea(QtWidgets.QScrollArea):
+    """滚动区：滚动条只在滚动时出现，滚动静止约 0.9s 后淡出隐藏。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFrameShape(QtWidgets.QFrame.NoFrame)
+        self.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        self.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAsNeeded)
+        self.setVerticalScrollBar(ThinScrollBar(QtCore.Qt.Vertical, self))
+        self.verticalScrollBar().valueChanged.connect(lambda _v: self.verticalScrollBar().flash())
+        self.viewport().installEventFilter(self)
+
+    def eventFilter(self, obj, event):
+        if obj is self.viewport() and event.type() in (QtCore.QEvent.Wheel, QtCore.QEvent.MouseMove):
+            if event.type() == QtCore.QEvent.Wheel:
+                self.verticalScrollBar().flash()
+        return super().eventFilter(obj, event)
+
+
+class TitleBar(QtWidgets.QWidget):
+    """自绘标题栏：透明背景与窗口内容融为一体，负责拖动窗口和最小化/关闭。"""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setObjectName("titleBar")
+        self._drag_offset = None
+        lay = QtWidgets.QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 10, 0)
+        lay.setSpacing(2)
+        lay.addStretch(1)
+        self.btn_min = self._make_button("−", "titleBtn", "最小化")
+        self.btn_close = self._make_button("✕", "titleClose", "关闭")
+        self.btn_min.clicked.connect(lambda: self.window().showMinimized())
+        self.btn_close.clicked.connect(lambda: self.window().close())
+        lay.addWidget(self.btn_min)
+        lay.addWidget(self.btn_close)
+
+    def _make_button(self, text, name, tip):
+        b = QtWidgets.QPushButton(text, self)
+        b.setObjectName(name)
+        b.setFixedSize(30, 26)
+        b.setCursor(QtCore.Qt.PointingHandCursor)
+        b.setFocusPolicy(QtCore.Qt.NoFocus)
+        b.setToolTip(tip)
+        return b
+
+    def mousePressEvent(self, event):
+        if event.button() == QtCore.Qt.LeftButton:
+            self._drag_offset = event.globalPos() - self.window().frameGeometry().topLeft()
+            event.accept()
+        else:
+            super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._drag_offset is not None and (event.buttons() & QtCore.Qt.LeftButton):
+            self.window().move(event.globalPos() - self._drag_offset)
+            event.accept()
+        else:
+            super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        self._drag_offset = None
+        super().mouseReleaseEvent(event)
+
+
 class SettingsWindow(QtWidgets.QWidget):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("RsType 设置")
         self.setObjectName("root")
+        self.setWindowFlags(QtCore.Qt.Window | QtCore.Qt.FramelessWindowHint)
         self.resize(920, 640)
         self.setMinimumSize(860, 600)
 
         self.cfg = load_settings()
         self._build_ui()
+        self.title_bar = TitleBar(self)
+        self.title_bar.setGeometry(0, 0, self.width(), 40)
+        self.title_bar.raise_()
+        self.size_grip = QtWidgets.QSizeGrip(self)
+        self.size_grip.setFixedSize(16, 16)
+        self.size_grip.raise_()
         self._sync_from_config()
         self._refresh_phrase_list()
         self._refresh_about()
         self._refresh_learn_count()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "title_bar"):
+            self.title_bar.setGeometry(0, 0, self.width(), 40)
+            self.title_bar.raise_()
+        if hasattr(self, "size_grip"):
+            self.size_grip.move(self.width() - 16, self.height() - 16)
+            self.size_grip.raise_()
 
     # ---------------- UI 骨架 ----------------
     def _build_ui(self):
@@ -612,11 +800,8 @@ class SettingsWindow(QtWidgets.QWidget):
         outer = QtWidgets.QVBoxLayout(page)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
-        scroll = QtWidgets.QScrollArea()
+        scroll = AutoHideScrollArea()
         scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
-        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
         inner = QtWidgets.QWidget()
         inner.setObjectName("scrollHost")
         lay = QtWidgets.QVBoxLayout(inner)
@@ -744,7 +929,7 @@ class SettingsWindow(QtWidgets.QWidget):
         head.addWidget(self.lbl_phrase_count)
         cl.addLayout(head)
 
-        self.scroll = QtWidgets.QScrollArea()
+        self.scroll = AutoHideScrollArea()
         self.scroll.setWidgetResizable(True)
         self.scroll.setMinimumHeight(260)
         host = QtWidgets.QWidget()
@@ -764,11 +949,8 @@ class SettingsWindow(QtWidgets.QWidget):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
 
-        scroll = QtWidgets.QScrollArea()
+        scroll = AutoHideScrollArea()
         scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
-        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
         inner = QtWidgets.QWidget()
         inner.setObjectName("scrollHost")
         lay = QtWidgets.QVBoxLayout(inner)

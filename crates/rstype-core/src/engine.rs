@@ -734,13 +734,17 @@ impl Engine {
         wordish.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
         let best_wordish = wordish.first().map(|c| c.score).unwrap_or(f64::NEG_INFINITY);
         let min_keep = self.page_size();
+        // 单音节完整输入（如 hui）：单字候选必须完整，不能按「最佳候选 - 9」裁掉，
+        // 否则某个同音字被用户学习/上下文大幅加权后（如「会」13 分），其余单字（如「绘」）会被整批剪掉。
+        let single_syllable_input = full_pinyin_syllables(&norm) == Some(1);
         let mut kept = 0usize;
         for c in wordish {
             if seen.contains(&c.text) {
                 continue;
             }
+            let is_char = matches!(c.kind, CandidateKind::Char);
             // 低于最佳词候选一截的冷僻同音词直接丢掉；但至少保留够一页
-            if kept >= min_keep && c.score < best_wordish - JUNK_CUTOFF {
+            if !(single_syllable_input && is_char) && kept >= min_keep && c.score < best_wordish - JUNK_CUTOFF {
                 continue;
             }
             if seen.insert(c.text.clone()) {
@@ -749,7 +753,14 @@ impl Engine {
             }
         }
 
-        self.candidates.truncate(self.options.max_candidates.max(self.page_size()));
+        // 单音节输入允许保留全部同音字（8105 字表里同音字最多 141 个，如 yi/ji），
+        // 不再被默认 60 条候选上限截断；翻页即可看到生僻字。
+        let cap = if single_syllable_input {
+            self.options.max_candidates.max(self.page_size()).max(256)
+        } else {
+            self.options.max_candidates.max(self.page_size())
+        };
+        self.candidates.truncate(cap);
     }
 
     fn remember_context(&mut self, text: &str, words: Option<&[String]>) {
@@ -805,6 +816,7 @@ impl Engine {
         let mut first_words: HashMap<String, FirstWord> = HashMap::new();
         let mut first_chars: HashMap<String, FirstWord> = HashMap::new();
         let total_syllables = full_pinyin_syllables(norm).unwrap_or(0);
+        let single_syllable_input = total_syllables == 1;
         let prof = std::env::var_os("RSTYPE_PROFILE").is_some();
         let mut t_explore = std::time::Duration::ZERO;
         let mut t_emit = std::time::Duration::ZERO;
@@ -821,7 +833,13 @@ impl Engine {
             if cache[pos].is_none() {
                 // 句中使用位置也需保留多个同音词条：只取 2 个会让「号码」在 好吗/好嘛 之后被剪掉，
                 // 即使 bigram(手机,号码) 很强也选不到（同理 咸/贵/订 等常用字常排在同音字第 3 位之后）。
-                let entry_limit = if pos == 0 { 16 } else { 6 };
+                // 单音节输入要把该音节节点的全部单字条目都取出（否则同音字超过 16 个会被截断）；
+                // 多音节输入起点取 16 个即可填满候选条。
+                let entry_limit = if pos == 0 {
+                    if single_syllable_input { 512 } else { 16 }
+                } else {
+                    6
+                };
                 let t0 = std::time::Instant::now();
                 let matches = self.words_starting_at(norm, boundaries, pos, entry_limit);
                 t_explore += t0.elapsed();
@@ -1508,6 +1526,31 @@ mod tests {
         assert_eq!(e.commit_current(), Action::Commit("我".into()));
         type_str(&mut e, "yao");
         assert_eq!(e.candidates()[0].text, "要", "上文「我」的 bigram 让「要」优先");
+    }
+
+    #[test]
+    fn single_syllable_keeps_all_homophones_despite_user_boost() {
+        let mut b = crate::lexicon::Builder::new();
+        let syl = s("hui");
+        let mut chars = Vec::new();
+        // 25 个同音字：远超旧逻辑的 16 条节点上限，且权重递减
+        for i in 0..25u32 {
+            let ch = char::from_u32(0x4e00 + i).unwrap().to_string();
+            b.insert(&ch, &syl, 100_000 - i * 1000);
+            chars.push(ch);
+        }
+        let lex = std::sync::Arc::new(b.finish());
+        let mut e = Engine::new(lex, Options::default());
+        // 模拟用户把第一个字学得很熟（加成后最佳候选远高于其余单字）
+        for _ in 0..30 {
+            e.user_mut().record(&chars[0]);
+        }
+        type_str(&mut e, "hui");
+        let texts: Vec<String> = e.candidates().iter().map(|c| c.text.clone()).collect();
+        assert!(texts.len() >= 25, "同音字被截断: {} 个 -> {texts:?}", texts.len());
+        for ch in &chars {
+            assert!(texts.contains(ch), "缺少单字 {ch}：{texts:?}");
+        }
     }
 
     #[test]
