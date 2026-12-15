@@ -84,6 +84,24 @@ pub fn bigram_hash(prev: &str, next: &str) -> u64 {
     h
 }
 
+/// 跳词二元语法（中间隔一个轻量词，如「充|一下|电」里的 充→电）的哈希：
+/// 以 0x02 开头与普通词对哈希空间分开，仍复用同一张二分查找表。
+pub fn skip_bigram_hash(prev: &str, next: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut feed = |bytes: &[u8], h: &mut u64| {
+        for &b in bytes {
+            *h ^= b as u64;
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    feed(&[0x02], &mut h);
+    feed(prev.as_bytes(), &mut h);
+    h ^= 0x1f;
+    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    feed(next.as_bytes(), &mut h);
+    h
+}
+
 impl Lexicon {
     /// 用词条构造词库（先建临时 HashMap，再拍平为紧凑数组）。
     /// 同一编码下重复的词条保留最大权重。
@@ -336,10 +354,18 @@ impl Lexicon {
 
     /// 词对 (prev, next) 的二元语法加成；`next == ""` 表示句末。未收录返回 0。
     pub fn bigram_bonus(&self, prev: &str, next: &str) -> f64 {
+        self.bigram_bonus_by_key(bigram_hash(prev, next))
+    }
+
+    /// 跳词二元语法加成（prev 与 next 中间隔一个轻量词）。未收录返回 0。
+    pub fn skip_bigram_bonus(&self, prev: &str, next: &str) -> f64 {
+        self.bigram_bonus_by_key(skip_bigram_hash(prev, next))
+    }
+
+    fn bigram_bonus_by_key(&self, key: u64) -> f64 {
         if self.bigrams.is_empty() {
             return 0.0;
         }
-        let key = bigram_hash(prev, next);
         match self.bigrams.binary_search_by_key(&key, |x| x.0) {
             Ok(i) => self.bigrams[i].1 as f64,
             Err(_) => 0.0,

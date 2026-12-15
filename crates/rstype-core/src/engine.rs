@@ -695,7 +695,7 @@ impl Engine {
             if cache[pos].is_none() {
                 // 句中使用位置也需保留多个同音词条：只取 2 个会让「号码」在 好吗/好嘛 之后被剪掉，
                 // 即使 bigram(手机,号码) 很强也选不到（同理 咸/贵/订 等常用字常排在同音字第 3 位之后）。
-                let entry_limit = if pos == 0 { 16 } else { 5 };
+                let entry_limit = if pos == 0 { 16 } else { 6 };
                 let t0 = std::time::Instant::now();
                 let matches = self.words_starting_at(norm, boundaries, pos, entry_limit);
                 t_explore += t0.elapsed();
@@ -739,6 +739,10 @@ impl Engine {
                     }
                     if let Some(prev) = prev_text {
                         add += self.lexicon.bigram_bonus(prev, &m.text);
+                        // 跳词二元语法：prev 与当前词之间隔着一个轻量词（如 充|一下|电 里的 充→电）
+                        if let Some(pp) = st.path.as_ref().and_then(|p| p.prev.as_ref()) {
+                            add += self.lexicon.skip_bigram_bonus(&pp.text, &m.text);
+                        }
                     } else {
                         // 句首词：用 BOS→w 的转移概率（「请」等常作句首请求前缀的词更占优）
                         add += self.lexicon.bigram_bonus(BOS_SENTINEL, &m.text);
@@ -843,7 +847,13 @@ impl Engine {
                     let q = if brk.len() >= 2 { brk[brk.len() - 2] } else { pos };
                     let rest = &norm[q..];
                     let consumed = p - q;
-                    syllable::SYLLABLES.iter().any(|sy| sy.len() > consumed && rest.starts_with(sy))
+                    // 只有「更长的音节分支确实还能继续切下去」时才算切在音节中间；
+                    // 否则像 haimanguiyi 的 man（更长的 mang 后面是死路 ui）会被误删。
+                    syllable::SYLLABLES.iter().any(|sy| {
+                        sy.len() > consumed
+                            && rest.starts_with(sy)
+                            && { let after = q + sy.len(); after <= n && (after == n || can_continue[after]) }
+                    })
                 } else {
                     false
                 };
@@ -1213,6 +1223,37 @@ mod tests {
         }
         assert_eq!(e.move_cursor(1), Action::Update);
         assert_eq!(e.cursor(), 1);
+    }
+
+    #[test]
+    fn skip_bigram_links_words_across_light_middle() {
+        use crate::lexicon::{skip_bigram_hash, Builder};
+        let mut b = Builder::new();
+        b.insert("充", &s("chong"), 10_000);
+        b.insert("冲", &s("chong"), 20_000);
+        b.insert("一下", &s("yi xia"), 50_000);
+        b.insert("电", &s("dian"), 3_000);
+        b.insert("点", &s("dian"), 20_000);
+        b.set_bigrams(vec![(skip_bigram_hash("充", "电"), 4.0)]);
+        let mut e = Engine::new(Arc::new(b.finish()), Options::default());
+        type_str(&mut e, "chongyixiadian");
+        assert_eq!(e.candidates()[0].text, "充一下电");
+    }
+
+    #[test]
+    fn syllable_boundary_backtracks_when_longer_syllable_dead_ends() {
+        // man 后面本可以是 mang，但 mang 之后剩 ui 是死路；不能因此把「蛮」剪掉
+        let lex = Lexicon::build(vec![
+            ("还".to_string(), s("hai"), 50_000),
+            ("蛮".to_string(), s("man"), 30_000),
+            ("曼谷".to_string(), s("man gu"), 40_000),
+            ("诡异".to_string(), s("gui yi"), 30_000),
+            ("贵".to_string(), s("gui"), 20_000),
+            ("一".to_string(), s("yi"), 50_000),
+        ]);
+        let mut e = Engine::new(Arc::new(lex), Options::default());
+        type_str(&mut e, "haimanguiyi");
+        assert_eq!(e.candidates()[0].text, "还蛮诡异");
     }
 
     #[test]

@@ -35,9 +35,9 @@ const CHAR_TABLE_SCALE: f64 = 0.1;
 /// 二元语法加成上限（避免语料稀疏造成的极端值；口语短句需要足够大的加成压过错误分词）。
 const BIGRAM_CAP: f64 = 4.0;
 /// 保留的二元语法条数上限（按加成从高到低截断）。
-const BIGRAM_MAX_KEEP: usize = 3_000_000;
+const BIGRAM_MAX_KEEP: usize = 4_000_000;
 /// 二元语法置信度阻尼：出现 c 次的词对，加成乘以 c/(c+K)，抑制只出现一两次的偶然搭配。
-const BIGRAM_CONF_K: f64 = 3.0;
+const BIGRAM_CONF_K: f64 = 0.5;
 /// 词库 unigram 的分母（与 rstype-core 的 LN_TOTAL = ln(1e8) 保持一致）。
 const UNIGRAM_TOTAL: f64 = 1.0e8;
 /// 词典先验在语料校准后的占比：语料没覆盖到的词仍保留一部分词典权重，避免专业词/冷僻字直接归零。
@@ -414,10 +414,23 @@ struct PassStats {
     id_text: Vec<String>,
     id_counts: Vec<u32>,
     pair_counts: HashMap<u64, u32>,
+    /// 跳词词对计数：(prev2_id << 32) | cur_id，中间词为轻量词
+    skip_pair_counts: HashMap<u64, u32>,
 }
 
 /// BOS 在 id 表中的固定编号（0 = EOS，1 = BOS，真实词条从 2 开始）
 const BOS_ID: u32 = 1;
+
+/// 跳词二元语法允许的中间轻量词（虚词/量词/趋向补语等）
+const LIGHT_MIDDLE_WORDS: &[&str] = &[
+    "的", "了", "着", "过", "地", "得", "吗", "吧", "呢", "啊", "呀", "哦", "嘛", "哈",
+    "一下", "一会儿", "一会", "一点", "一个", "个", "次", "一次", "一种", "一些", "点",
+    "起来", "下去", "出来", "进去", "上", "下", "给", "住", "到",
+];
+
+fn is_light_middle(word: &str) -> bool {
+    LIGHT_MIDDLE_WORDS.contains(&word)
+}
 
 impl PassStats {
     fn new() -> Self {
@@ -433,6 +446,7 @@ impl PassStats {
             id_text: vec![String::new(), bos], // 0 = EOS，1 = BOS
             id_counts: vec![0, 0],
             pair_counts: HashMap::new(),
+            skip_pair_counts: HashMap::new(),
         }
     }
 
@@ -467,13 +481,24 @@ fn flush_run(
     run.clear();
     ps.runs += 1;
     let mut prev_id: u32 = BOS_ID;
+    let mut prev2_id: u32 = 0;
     for w in words.iter() {
         let id = ps.intern(w);
         ps.id_counts[id as usize] += 1;
         ps.tokens += 1;
         if want_pairs {
             *ps.pair_counts.entry(((prev_id as u64) << 32) | id as u64).or_insert(0) += 1;
+            // 跳词对：prev2 → 当前词，中间 prev_id 是轻量词（BOS 不算）
+            if prev2_id != 0 && prev2_id != BOS_ID {
+                let mid = ps.id_text.get(prev_id as usize).map(|x| x.as_str()).unwrap_or("");
+                if is_light_middle(mid) {
+                    *ps.skip_pair_counts
+                        .entry(((prev2_id as u64) << 32) | id as u64)
+                        .or_insert(0) += 1;
+                }
+            }
         }
+        prev2_id = prev_id;
         prev_id = id;
     }
     // 只有句末标点/换行才算句末（逗号、顿号等停顿不记 EOS，避免「公园，把…」污染句末统计）
@@ -534,7 +559,10 @@ fn build_bigrams(ps: &PassStats, final_weights: &HashMap<String, u64>, min_count
         let wt = final_weights.get(w).copied().unwrap_or(1) as f64;
         (wt + 1.0) / UNIGRAM_TOTAL
     };
-    let mut out: Vec<(u64, f32)> = Vec::with_capacity(ps.pair_counts.len());
+    let mut general: Vec<(u64, f32)> = Vec::with_capacity(ps.pair_counts.len());
+    // 句末（EOS）和句首（BOS）转移数量少但影响大：加成很小（例如 电→EOS）时若被高加成词对挤出
+    // 保留上限，就会把「本来有正加成」当成 0，系统性偏向句末/句首加成大的同音词，因此单独全量保留。
+    let mut special: Vec<(u64, f32)> = Vec::new();
     for (&key, &c) in ps.pair_counts.iter() {
         if c < min_count {
             continue;
@@ -570,11 +598,53 @@ fn build_bigrams(ps: &PassStats, final_weights: &HashMap<String, u64>, min_count
             continue;
         }
         let next = if b == 0 { "" } else { ps.id_text[b].as_str() };
-        out.push((rstype_core::lexicon::bigram_hash(&ps.id_text[a], next), bonus as f32));
+        let pair = (rstype_core::lexicon::bigram_hash(&ps.id_text[a], next), bonus as f32);
+        if b == 0 || a == BOS_ID as usize {
+            special.push(pair);
+        } else {
+            general.push(pair);
+        }
     }
-    out.sort_unstable_by(|x, y| y.1.partial_cmp(&x.1).unwrap_or(std::cmp::Ordering::Equal));
-    // 按加成从高到低截断
-    out.truncate(BIGRAM_MAX_KEEP);
+    // 跳词二元语法：中间隔一个轻量词的词对（学习「充→电」「喝→水」这类跨轻量词搭配）
+    for (&key, &c) in ps.skip_pair_counts.iter() {
+        if c < min_count {
+            continue;
+        }
+        let a = (key >> 32) as usize;
+        let b = (key & 0xffff_ffff) as usize;
+        let ca = ps.id_counts.get(a).copied().unwrap_or(0) as f64;
+        if ca <= 0.0 || b == 0 {
+            continue;
+        }
+        let p_bi = c as f64 / (ca + 1.0);
+        let pu = p_uni(&ps.id_text[b]);
+        if pu <= 0.0 {
+            continue;
+        }
+        let ratio = p_bi / pu;
+        let conf = c as f64 / (c as f64 + BIGRAM_CONF_K);
+        let mut bonus = (1.0 + ratio).ln() * conf;
+        if !bonus.is_finite() || bonus < 0.0 {
+            bonus = 0.0;
+        }
+        if bonus > BIGRAM_CAP {
+            bonus = BIGRAM_CAP;
+        }
+        if bonus <= 1e-4 {
+            continue;
+        }
+        general.push((
+            rstype_core::lexicon::skip_bigram_hash(&ps.id_text[a], &ps.id_text[b]),
+            bonus as f32,
+        ));
+    }
+    stats.bigram_pairs += ps.skip_pair_counts.len();
+    general.sort_unstable_by(|x, y| y.1.partial_cmp(&x.1).unwrap_or(std::cmp::Ordering::Equal));
+    // 按加成从高到低截断普通词对
+    let keep_general = BIGRAM_MAX_KEEP.saturating_sub(special.len());
+    general.truncate(keep_general);
+    let mut out = general;
+    out.extend(special);
     out.sort_unstable_by_key(|x| x.0);
     stats.bigram_kept = out.len();
     out

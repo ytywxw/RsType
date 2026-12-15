@@ -72,15 +72,15 @@ if [ -d "$DEST/novels" ] && ls "$DEST"/novels/*.txt >/dev/null 2>&1; then
 fi
 
 # 口语对话语料：LCCC（清华大学 COAI 实验室，微博多轮对话，CC-BY / 研究用途）。
-# 只取 base_train 压缩流的前 ~64MB（约 4200 万字的口语对话），解压时允许尾部截断。
+# 取 base_train 压缩流的前 128MB（约 8500 万字的口语对话），解压时允许尾部截断。
 LCCC_DIR="$DEST/lccc"
-LCCC_GZ="$LCCC_DIR/base_part.gz"
+LCCC_GZ="$LCCC_DIR/base_128.gz"
 LCCC_TXT="$DEST/corpus_lccc.txt"
 mkdir -p "$LCCC_DIR"
 if [ ! -s "$LCCC_TXT" ] || [ "$(stat -c%s "$LCCC_TXT" 2>/dev/null || echo 0)" -lt 5000000 ]; then
-    if [ ! -s "$LCCC_GZ" ] || [ "$(stat -c%s "$LCCC_GZ" 2>/dev/null || echo 0)" -lt 60000000 ]; then
-        echo "下载 LCCC 口语对话语料（前 64MB，约 4200 万字）..."
-        curl -sL --noproxy '*' -m 280 -r 0-67108863 -o "$LCCC_GZ" \
+    if [ ! -s "$LCCC_GZ" ] || [ "$(stat -c%s "$LCCC_GZ" 2>/dev/null || echo 0)" -lt 120000000 ]; then
+        echo "下载 LCCC 口语对话语料（前 128MB，约 8500 万字）..."
+        curl -sL --noproxy '*' -m 520 -r 0-134217727 -o "$LCCC_GZ" \
             "https://hf-mirror.com/datasets/silver/lccc/resolve/main/lccc_base_train.jsonl.gz" || true
     fi
     if [ -s "$LCCC_GZ" ]; then
@@ -167,13 +167,13 @@ PYX
 fi
 
 # 豆瓣对话语料（Douban Conversation Corpus 的 JSONL 镜像）片段：
-# 取第 6–36MB 段，约 1000 万口语对话字符，补充日常聊天表达（前 6MB 留作本地评测，不参与训练）。
+# 取第 6–116MB 段，约 3100 万口语对话字符，补充日常聊天表达（前 6MB 留作本地评测，不参与训练）。
 DOUBAN="$DIALOG_DIR/douban_part.jsonl"
 DOUBAN_TXT="$DEST/corpus_douban.txt"
 if [ ! -s "$DOUBAN_TXT" ] || [ "$(stat -c%s "$DOUBAN_TXT" 2>/dev/null || echo 0)" -lt 1000000 ]; then
-    if [ ! -s "$DOUBAN" ] || [ "$(stat -c%s "$DOUBAN" 2>/dev/null || echo 0)" -lt 20000000 ]; then
-        echo "下载豆瓣对话语料片段（第 6–36MB）..."
-        curl -sL --noproxy '*' -m 180 -r 6291456-37748735 -o "$DOUBAN" \
+    if [ ! -s "$DOUBAN" ] || [ "$(stat -c%s "$DOUBAN" 2>/dev/null || echo 0)" -lt 90000000 ]; then
+        echo "下载豆瓣对话语料片段（第 6–116MB）..."
+        curl -sL --noproxy '*' -m 500 -r 6291456-121634815 -o "$DOUBAN" \
             "https://hf-mirror.com/datasets/TingchenFu/ChineseDialogue/resolve/main/douban.jsonl" || true
     fi
     if [ -s "$DOUBAN" ]; then
