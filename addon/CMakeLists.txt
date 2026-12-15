@@ -22,7 +22,7 @@ if(NOT EXISTS "${CORE_LIB}")
 endif()
 
 add_library(rstype MODULE rstype.cpp)
-target_link_libraries(rstype PRIVATE PkgConfig::FCITX5 "${CORE_LIB}" dl pthread)
+target_link_libraries(rstype PRIVATE PkgConfig::FCITX5 "${CORE_LIB}" dl pthread X11)
 target_compile_options(rstype PRIVATE -Wall -Wextra)
 set_target_properties(rstype PROPERTIES PREFIX "lib" OUTPUT_NAME "rstype")
 

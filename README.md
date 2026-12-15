@@ -49,7 +49,7 @@ M0 技术验证完成，v0.1 MVP 的"能日用"主干已跑通：**在银河麒�
 - **中英文**：单按 Shift（左右 / 仅左 / 仅右 / 可关闭）；`ToggleKey` 可配置自定义快捷键（如 `Ctrl+Shift+Space`、`Alt+A`、`F9`）；fcitx5 全局 `Ctrl+Space` 仍可用。
 - **选词/翻页/编辑**：数字键 `1`–`9` 选词；空格/回车上屏；退格删拼音；Esc 取消；`←/→` 移动候选光标；`- / =`、`↑ / ↓`、`PgUp / PgDn`、`[ / ]`、`Tab / Shift+Tab` 翻页。
 - **分段上屏**：输入长句时选中只覆盖前半段的候选（如 `juzhongdakai` 选「居中」），上屏后剩余拼音 `dakai` 留在组合中可继续选「打开」。
-- **标点**：中文模式自动输出全角标点（`，。？！；：（）【】「」《》`）；**自动配对**：按 `(` `[` `{` `<` `"` `'` 自动补齐右半并把光标移到中间（`（）` `【】` `「」` `《》` `“”` `‘’`），再按对应右半键会跳过已补的右字符不重复输出（支持嵌套，如 `（（））`、`“‘你好’”`；组合中按左括号会先上屏候选再配对）；`PunctuationStyle=Halfwidth` 可切为 ASCII 半角标点（半角与英文模式不做配对）；组合中 `'` 仍是隔音符；数字后面紧跟的 `.` `,` `:` `;` `_` 始终保持半角（`3.14`、`12:30`）；Shift+Space 切换全角/半角字符模式（全角时直接输出的数字/符号转全角）。
+- **标点**：中文模式自动输出全角标点（`，。？！；：（）【】「」《》`）；**自动配对**（参考微信输入法）：按 `(` `[` `{` `<` `"` `'` 时先上屏左半，再补上屏右半，最后发 Left 光标键把光标移到两个符号中间（`（）` `【】` `「」` `《》` `“”` `‘’`）；再按对应右半键会跳过已补的右字符不重复输出（支持嵌套，如 `（（））`、`“‘你好’”`；组合中按左括号会先上屏候选再配对）；`PunctuationStyle=Halfwidth` 可切为 ASCII 半角标点（半角与英文模式不做配对）；组合中 `'` 仍是隔音符；数字后面紧跟的 `.` `,` `:` `;` `_` 始终保持半角（`3.14`、`12:30`）；Shift+Space 切换全角/半角字符模式（全角时直接输出的数字/符号转全角）。
 - 托盘右键「配置」：`scripts/install-dev.sh` 会安装 `fcitx5-config-qt` 包装脚本，直接打开 RsType 设置窗口（不再弹 fcitx5-configtool 找不到工具的错误框）。
 
 ## 设置窗口
@@ -87,6 +87,15 @@ fcitx5 5.1.12 的 classicui 托盘/输入法菜单（`XCBMenu`）在子菜单索
 
 从源码重编时在 fcitx5-5.1.12 源码根目录执行 `patch -p1 < patches/fcitx5-5.1.12-classicui-menu-grab.patch`，再 `ninja -C <build> install`。若再次遇到鼠标被占，可执行
 `busctl --user call org.fcitx.Fcitx5 /controller org.fcitx.Fcitx.Controller1 Exit; sleep 1; busctl --user call org.fcitx.Fcitx5 /controller org.fcitx.Fcitx.Controller1 Activate` 立即重启释放。
+
+## 已知环境修复：ukui-menu 开始菜单输入崩溃
+
+ukui-menu 3.26.0 的 `MainWindow::inputMethodEvent` 在搜索框 `QLineEdit` 还没有焦点时收到 `QInputMethodEvent`，会调用 `MainViewWidget::setLineEditFocus`（内部 `QLineEdit::setFocus`）→ Qt 的 fcitx 平台输入插件在 `focusObjectChanged` 中同步再发 `QInputMethodEvent` → 再次进入 `MainWindow::inputMethodEvent`，形成无限递归导致栈溢出 core dump，表现就是「按 Win 打开开始菜单后直接输入，菜单立即关闭、无法输入」。
+
+已在本仓库 fcitx5 插件（`addon/rstype.cpp`）中规避，无需修改系统 ukui-menu：
+- 识别 `program` 为 `ukui-menu` 的输入上下文；
+- 每次菜单打开后的第一次键入字符前，用 `XSendEvent` 向 ukui-menu 的搜索框发送一次合成鼠标点击（不移动真实鼠标）让搜索框先获得焦点，之后输入法事件发给 `QLineEdit`，中文输入和候选窗均正常；失焦/切换窗口后重置；
+- 查找 ukui-menu 窗口优先读窗口管理器的 `_NET_CLIENT_LIST_STACKING`，失败再遍历窗口树兜底。依赖链接 `libX11`。
 
 ## ⚠ 关于 fcitx5 安装位置（重要）
 

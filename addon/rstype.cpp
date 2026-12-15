@@ -10,10 +10,16 @@
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unistd.h>
 #include <vector>
+
+#include <X11/Xatom.h>
+#include <X11/Xlib.h>
+#include <X11/Xutil.h>
 
 #include <fcitx/addonfactory.h>
 #include <fcitx/addoninstance.h>
@@ -248,6 +254,169 @@ bool toggleKeyMatches(const ToggleKeySpec &ks, KeySym sym, bool ctrl, bool alt, 
     return sym == ks.sym;
 }
 
+bool isUkuiMenuProgram(InputContext *ic) {
+    if (!ic) {
+        return false;
+    }
+    const std::string p = lowerAscii(ic->program());
+    return p.find("ukui-menu") != std::string::npos ||
+           p.find("ukui_menu") != std::string::npos ||
+           p.find("ukuimenu") != std::string::npos;
+}
+
+bool isTextKeySym(KeySym sym) {
+    // 字母、数字与可见 ASCII 符号（不含空格/控制键）；用于判断是否开始键入
+    return sym >= 0x21 && sym <= 0x7e;
+}
+
+bool isUkuiMenuWindow(Display *d, Window w) {
+    if (!w) {
+        return false;
+    }
+    bool matched = false;
+    char *name = nullptr;
+    if (XFetchName(d, w, &name) && name) {
+        matched = std::strcmp(name, "ukui-menu") == 0;
+        XFree(name);
+    }
+    if (!matched) {
+        Atom netName = XInternAtom(d, "_NET_WM_NAME", False);
+        Atom utf8 = XInternAtom(d, "UTF8_STRING", False);
+        Atom type = None;
+        int fmt = 0;
+        unsigned long n = 0, after = 0;
+        unsigned char *data = nullptr;
+        if (XGetWindowProperty(d, w, netName, 0, 64, False, utf8, &type, &fmt, &n, &after,
+                               &data) == Success &&
+            data) {
+            if (n == std::strlen("ukui-menu") && std::memcmp(data, "ukui-menu", n) == 0) {
+                matched = true;
+            }
+            XFree(data);
+        }
+    }
+    if (!matched) {
+        return false;
+    }
+    XWindowAttributes attr;
+    return XGetWindowAttributes(d, w, &attr) && attr.map_state == IsViewable && attr.width > 200;
+}
+
+Window findUkuiMenuWindow(Display *d, Window w, int depth) {
+    static thread_local int budget = 0;
+    if (depth == 0) {
+        budget = 3000;
+        // 优先查窗口管理器维护的顶层客户端窗口列表，避免遍历整棵窗口树
+        const Window root = DefaultRootWindow(d);
+        for (const char *prop : {"_NET_CLIENT_LIST_STACKING", "_NET_CLIENT_LIST"}) {
+            Atom atom = XInternAtom(d, prop, True);
+            if (!atom) {
+                continue;
+            }
+            Atom type = None;
+            int fmt = 0;
+            unsigned long n = 0, after = 0;
+            unsigned char *data = nullptr;
+            if (XGetWindowProperty(d, root, atom, 0, 2048, False, XA_WINDOW, &type, &fmt, &n,
+                                   &after, &data) == Success &&
+                data) {
+                Window found = 0;
+                auto *ids = reinterpret_cast<Window *>(data);
+                for (unsigned long i = 0; i < n && !found; ++i) {
+                    if (isUkuiMenuWindow(d, ids[i])) {
+                        found = ids[i];
+                    }
+                }
+                XFree(data);
+                if (found) {
+                    return found;
+                }
+            }
+        }
+    }
+    if (depth > 16 || budget <= 0) {
+        return 0;
+    }
+    --budget;
+    if (isUkuiMenuWindow(d, w)) {
+        return w;
+    }
+    Window root, parent, *children = nullptr;
+    unsigned int count = 0;
+    if (XQueryTree(d, w, &root, &parent, &children, &count)) {
+        Window result = 0;
+        for (unsigned int i = 0; i < count && !result && budget > 0; ++i) {
+            result = findUkuiMenuWindow(d, children[i], depth + 1);
+        }
+        if (children) {
+            XFree(children);
+        }
+        if (result) {
+            return result;
+        }
+    }
+    return 0;
+}
+
+// ukui-menu 3.26.0 的 MainWindow::inputMethodEvent 在搜索框 QLineEdit 尚未获得焦点时会
+// 调用 setLineEditFocus -> QLineEdit::setFocus；Qt 的 fcitx 平台输入插件在
+// focusObjectChanged 中同步再发 QInputMethodEvent，导致
+// setFocus -> inputMethodEvent -> setFocus 无限递归（栈溢出 core dump、开始菜单关闭）。
+// 解决：第一次键入字符前，向 ukui-menu 的搜索框发送一次合成鼠标点击（XSendEvent，
+// 不移动真实鼠标），让 QLineEdit 先获得焦点；之后输入法事件发给 QLineEdit，一切正常。
+static bool clickUkuiMenuSearchBox() {
+    Display *d = XOpenDisplay(nullptr);
+    if (!d) {
+        // fcitx5 若由 D-Bus 激活可能没有 DISPLAY 环境变量；Kylin 桌面固定 :0，兜底尝试
+        d = XOpenDisplay(":0");
+    }
+    if (!d) {
+        return false;
+    }
+    const Window root = DefaultRootWindow(d);
+    Window target = findUkuiMenuWindow(d, root, 0);
+    bool ok = false;
+    if (target) {
+        XWindowAttributes attr;
+        if (XGetWindowAttributes(d, target, &attr) && attr.map_state == IsViewable && attr.width > 200) {
+            int rx = 0, ry = 0;
+            Window child = None;
+            XTranslateCoordinates(d, target, root, 0, 0, &rx, &ry, &child);
+            // 搜索框在菜单顶部，水平居中，约占窗口高度 4%（不同尺寸菜单按比例取）
+            const int px = attr.width / 2;
+            int py = static_cast<int>(attr.height * 0.038);
+            if (py < 8) {
+                py = 8;
+            }
+            XEvent ev;
+            std::memset(&ev, 0, sizeof(ev));
+            ev.xbutton.type = ButtonPress;
+            ev.xbutton.display = d;
+            ev.xbutton.window = target;
+            ev.xbutton.root = root;
+            ev.xbutton.subwindow = None;
+            ev.xbutton.time = CurrentTime;
+            ev.xbutton.x = px;
+            ev.xbutton.y = py;
+            ev.xbutton.x_root = rx + px;
+            ev.xbutton.y_root = ry + py;
+            ev.xbutton.state = 0;
+            ev.xbutton.button = Button1;
+            ev.xbutton.same_screen = True;
+            XSendEvent(d, target, True, ButtonPressMask, &ev);
+            ev.xbutton.type = ButtonRelease;
+            XSendEvent(d, target, True, ButtonReleaseMask, &ev);
+            XFlush(d);
+            XSync(d, False);
+            ok = true;
+            // 给 Qt 事件循环一点时间处理聚焦，避免输入法事件先到时搜索框尚未聚焦
+            usleep(60000);
+        }
+    }
+    XCloseDisplay(d);
+    return ok;
+}
+
 } // namespace
 
 class RsTypeEngine;
@@ -265,6 +434,8 @@ public:
     bool english = false;
     bool shiftPressed = false;
     bool shiftUsed = false;
+    // ukui-menu 开始菜单：第一次键入前是否需要自动点击聚焦搜索框（失焦/重新打开后复位）
+    bool ukuiMenuFocused = false;
     // 自动补全的右半字符栈（括号/引号的右半）；再次按对应右半键时跳过已有右字符，
     // 光标移动/焦点切换后清空。
     std::vector<std::string> pendingClose;
@@ -311,6 +482,7 @@ public:
                 auto it = states_.find(icEvent.inputContext());
                 if (it != states_.end() && it->second) {
                     it->second->pendingClose.clear();
+                    it->second->ukuiMenuFocused = false;
                 }
             });
     }
@@ -405,6 +577,24 @@ public:
         // 带 Ctrl/Alt/Super 的组合键交给应用与 fcitx 热键
         if (ctrl || alt || super) {
             return;
+        }
+
+        // ---- ukui-menu 开始菜单：首次键入前自动聚焦搜索框，规避 ukui-menu 3.26.0
+        // 在搜索框未聚焦时收到 QInputMethodEvent 导致 setLineEditFocus 递归崩溃的 bug ----
+        if (isUkuiMenuProgram(ic)) {
+            static const bool traceMenu = std::getenv("RSTYPE_TRACE") != nullptr;
+            if (traceMenu) {
+                std::fprintf(stderr, "[rstype-trace] ukui-menu key sym=0x%x focused=%d program=%s\n",
+                             (unsigned)sym, st->ukuiMenuFocused ? 1 : 0, ic->program().c_str());
+            }
+            if (!st->ukuiMenuFocused && isTextKeySym(sym)) {
+                if (traceMenu) {
+                    std::fprintf(stderr, "[rstype-trace] ukui-menu auto-click search box\n");
+                }
+                if (clickUkuiMenuSearchBox()) {
+                    st->ukuiMenuFocused = true;
+                }
+            }
         }
 
         // ---- 未组合：Shift+Space 切换全角/半角（全角字符模式，默认半角）----
@@ -539,8 +729,11 @@ public:
         FCITX_UNUSED(entry);
         auto *ic = event.inputContext();
         auto *st = stateFor(ic, true);
-        if (st && st->engine) {
-            rstype_engine_reload(st->engine, nullptr);
+        if (st) {
+            st->ukuiMenuFocused = false;
+            if (st->engine) {
+                rstype_engine_reload(st->engine, nullptr);
+            }
         }
     }
 
@@ -549,6 +742,7 @@ public:
         auto it = states_.find(event.inputContext());
         if (it != states_.end() && it->second) {
             it->second->pendingClose.clear();
+            it->second->ukuiMenuFocused = false;
         }
         reset(entry, event);
     }
@@ -622,10 +816,12 @@ private:
         return ptr;
     }
 
-    // 成对补全：一次提交左+右半，再发 Left 光标键把光标移到中间（大多数前端不实现
+    // 成对补全（参考微信输入法）：先上屏左半，再补上屏右半，最后发 Left 光标键
+    // 把光标移到两个符号中间。分数次提交也与前端输入事件顺序一致（大多数前端不实现
     // CommitStringWithCursor，用 forwardKey 兼容 GTK/Qt/Electron/终端等）。
     void commitPaired(InputContext *ic, RsTypeState *st, const std::string &open, const std::string &close) {
-        ic->commitString(open + close);
+        ic->commitString(open);
+        ic->commitString(close);
         ic->forwardKey(Key(FcitxKey_Left));
         st->pendingClose.push_back(close);
     }
