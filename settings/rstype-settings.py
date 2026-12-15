@@ -448,128 +448,31 @@ QMessageBox { background: #FFFFFF; }
 """
 
 
-class ThinScrollBar(QtWidgets.QScrollBar):
-    """细滚动条：默认完全透明，只在滚动时淡入显示，宽度 4px。"""
-
-    def __init__(self, orientation, parent=None):
-        super().__init__(orientation, parent)
-        self.setFixedWidth(4)
-        self.setAttribute(QtCore.Qt.WA_TranslucentBackground, True)
-        self.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents, True)
-        self._opacity = 0.0
-        self._anim = QtCore.QPropertyAnimation(self, b"fadeOpacity", self)
-        self._anim.setDuration(140)
-        self._hide_timer = QtCore.QTimer(self)
-        self._hide_timer.setSingleShot(True)
-        self._hide_timer.timeout.connect(self._fade_out)
-
-    def _get_opacity(self):
-        return self._opacity
-
-    def _set_opacity(self, value):
-        self._opacity = float(value)
-        # 完全隐藏时不拦截鼠标，避免右侧 4px 空白区误点到滚动条
-        self.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents, self._opacity < 0.05)
-        self.update()
-
-    fadeOpacity = QtCore.pyqtProperty(float, _get_opacity, _set_opacity)
-
-    def _handle_geometry(self):
-        groove = self.height()
-        span = max(1, self.maximum() - self.minimum())
-        page = max(1, self.pageStep())
-        handle_h = max(24, min(groove, int(groove * page / (span + page))))
-        pos = int((self.value() - self.minimum()) / span * (groove - handle_h))
-        return pos, handle_h, groove, span
-
-    def flash(self):
-        self._hide_timer.stop()
-        self._anim.stop()
-        if self._opacity < 0.999:
-            self._anim.setStartValue(self._opacity)
-            self._anim.setEndValue(1.0)
-            self._anim.start()
-        self._hide_timer.start(900)
-
-    def _fade_out(self):
-        self._anim.stop()
-        self._anim.setStartValue(self._opacity)
-        self._anim.setEndValue(0.0)
-        self._anim.start()
-
-    def paintEvent(self, _event):
-        if self._opacity <= 0.01 or self.maximum() <= self.minimum():
-            return
-        painter = QtGui.QPainter(self)
-        painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
-        pos, handle_h, _groove, _span = self._handle_geometry()
-        color = QtGui.QColor("#BFC5CD")
-        color.setAlphaF(0.9 * self._opacity)
-        painter.setPen(QtCore.Qt.NoPen)
-        painter.setBrush(color)
-        painter.drawRoundedRect(QtCore.QRectF(0.5, pos + 1, self.width() - 1, max(1, handle_h - 2)), 2, 2)
-        painter.end()
-
-    def mousePressEvent(self, event):
-        if event.button() != QtCore.Qt.LeftButton or self.maximum() <= self.minimum():
-            super().mousePressEvent(event)
-            return
-        pos, handle_h, _groove, _span = self._handle_geometry()
-        y = event.pos().y()
-        if pos <= y <= pos + handle_h:
-            self._drag_offset = y - pos
-            self._dragging = True
-            self.flash()
-        else:
-            # 点击轨道：向上/下一页
-            step = self.pageStep() if y > pos else -self.pageStep()
-            self.setValue(self.value() + step)
-            self.flash()
-        event.accept()
-
-    def mouseMoveEvent(self, event):
-        if getattr(self, "_dragging", False) and (event.buttons() & QtCore.Qt.LeftButton):
-            pos, handle_h, groove, span = self._handle_geometry()
-            travel = max(1, groove - handle_h)
-            ratio = max(0.0, min(1.0, (event.pos().y() - self._drag_offset) / travel))
-            self.setValue(self.minimum() + round(ratio * span))
-            self.flash()
-            event.accept()
-            return
-        super().mouseMoveEvent(event)
-
-    def mouseReleaseEvent(self, event):
-        if getattr(self, "_dragging", False):
-            self._dragging = False
-            self._drag_offset = 0
-            self.flash()
-            event.accept()
-            return
-        super().mouseReleaseEvent(event)
-
-    def wheelEvent(self, event):
-        self.flash()
-        super().wheelEvent(event)
-
-
-class AutoHideScrollArea(QtWidgets.QScrollArea):
-    """滚动区：滚动条只在滚动时出现，滚动静止约 0.9s 后淡出隐藏。"""
+class HiddenScrollArea(QtWidgets.QScrollArea):
+    """滚动区：完全隐藏滚动条，仍支持滚轮 / 触控板滚动。"""
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setFrameShape(QtWidgets.QFrame.NoFrame)
         self.setStyleSheet("QScrollArea { background: transparent; border: none; }")
         self.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
-        self.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAsNeeded)
-        self.setVerticalScrollBar(ThinScrollBar(QtCore.Qt.Vertical, self))
-        self.verticalScrollBar().valueChanged.connect(lambda _v: self.verticalScrollBar().flash())
-        self.viewport().installEventFilter(self)
+        self.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
 
-    def eventFilter(self, obj, event):
-        if obj is self.viewport() and event.type() in (QtCore.QEvent.Wheel, QtCore.QEvent.MouseMove):
-            if event.type() == QtCore.QEvent.Wheel:
-                self.verticalScrollBar().flash()
-        return super().eventFilter(obj, event)
+    def wheelEvent(self, event):
+        bar = self.verticalScrollBar()
+        if bar.maximum() > bar.minimum():
+            pixel = event.pixelDelta().y()
+            if pixel:
+                bar.setValue(bar.value() - pixel)
+                event.accept()
+                return
+            angle = event.angleDelta().y()
+            if angle:
+                steps = angle / 120.0
+                bar.setValue(bar.value() - round(steps * 96))
+                event.accept()
+                return
+        super().wheelEvent(event)
 
 
 class TitleBar(QtWidgets.QWidget):
@@ -580,20 +483,20 @@ class TitleBar(QtWidgets.QWidget):
         self.setObjectName("titleBar")
         self._drag_offset = None
         lay = QtWidgets.QHBoxLayout(self)
-        lay.setContentsMargins(0, 0, 10, 0)
+        lay.setContentsMargins(0, 0, 4, 0)
         lay.setSpacing(2)
         lay.addStretch(1)
         self.btn_min = self._make_button("−", "titleBtn", "最小化")
         self.btn_close = self._make_button("✕", "titleClose", "关闭")
         self.btn_min.clicked.connect(lambda: self.window().showMinimized())
         self.btn_close.clicked.connect(lambda: self.window().close())
-        lay.addWidget(self.btn_min)
-        lay.addWidget(self.btn_close)
+        lay.addWidget(self.btn_min, 0, QtCore.Qt.AlignVCenter)
+        lay.addWidget(self.btn_close, 0, QtCore.Qt.AlignVCenter)
 
     def _make_button(self, text, name, tip):
         b = QtWidgets.QPushButton(text, self)
         b.setObjectName(name)
-        b.setFixedSize(30, 26)
+        b.setFixedSize(28, 28)
         b.setCursor(QtCore.Qt.PointingHandCursor)
         b.setFocusPolicy(QtCore.Qt.NoFocus)
         b.setToolTip(tip)
@@ -630,7 +533,7 @@ class SettingsWindow(QtWidgets.QWidget):
         self.cfg = load_settings()
         self._build_ui()
         self.title_bar = TitleBar(self)
-        self.title_bar.setGeometry(0, 0, self.width(), 40)
+        self.title_bar.setGeometry(0, 0, self.width(), 44)
         self.title_bar.raise_()
         self.size_grip = QtWidgets.QSizeGrip(self)
         self.size_grip.setFixedSize(16, 16)
@@ -643,7 +546,7 @@ class SettingsWindow(QtWidgets.QWidget):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         if hasattr(self, "title_bar"):
-            self.title_bar.setGeometry(0, 0, self.width(), 40)
+            self.title_bar.setGeometry(0, 0, self.width(), 44)
             self.title_bar.raise_()
         if hasattr(self, "size_grip"):
             self.size_grip.move(self.width() - 16, self.height() - 16)
@@ -660,7 +563,7 @@ class SettingsWindow(QtWidgets.QWidget):
         sidebar.setObjectName("sidebar")
         sidebar.setFixedWidth(206)
         sb = QtWidgets.QVBoxLayout(sidebar)
-        sb.setContentsMargins(16, 22, 16, 16)
+        sb.setContentsMargins(16, 48, 16, 16)
         sb.setSpacing(6)
 
         brand = QtWidgets.QHBoxLayout()
@@ -706,7 +609,7 @@ class SettingsWindow(QtWidgets.QWidget):
         # 右侧内容
         right = QtWidgets.QWidget()
         rl = QtWidgets.QVBoxLayout(right)
-        rl.setContentsMargins(28, 24, 28, 16)
+        rl.setContentsMargins(28, 48, 20, 16)
         rl.setSpacing(12)
         self.pages = QtWidgets.QStackedWidget()
         self.pages.addWidget(self._build_input_page())
@@ -716,11 +619,8 @@ class SettingsWindow(QtWidgets.QWidget):
         rl.addWidget(self.pages, 1)
 
         bottom = QtWidgets.QHBoxLayout()
-        tip = QtWidgets.QLabel("所有更改保存后立即生效，无需重启输入法")
-        tip.setObjectName("hint")
         self.status_label = QtWidgets.QLabel("")
         self.status_label.setObjectName("status")
-        bottom.addWidget(tip)
         bottom.addStretch(1)
         bottom.addWidget(self.status_label)
         rl.addLayout(bottom)
@@ -732,17 +632,14 @@ class SettingsWindow(QtWidgets.QWidget):
 
         self._switch_page(0)
 
-    def _page_header(self, title, desc):
+    def _page_header(self, title, desc=""):
         w = QtWidgets.QWidget()
         lay = QtWidgets.QVBoxLayout(w)
         lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(8)
+        lay.setSpacing(0)
         t = QtWidgets.QLabel(title)
         t.setObjectName("pageTitle")
-        d = QtWidgets.QLabel(desc)
-        d.setObjectName("pageDesc")
         lay.addWidget(t)
-        lay.addWidget(d)
         return w, lay
 
     def _new_page(self, title, desc):
@@ -800,7 +697,7 @@ class SettingsWindow(QtWidgets.QWidget):
         outer = QtWidgets.QVBoxLayout(page)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
-        scroll = AutoHideScrollArea()
+        scroll = HiddenScrollArea()
         scroll.setWidgetResizable(True)
         inner = QtWidgets.QWidget()
         inner.setObjectName("scrollHost")
@@ -813,34 +710,29 @@ class SettingsWindow(QtWidgets.QWidget):
         cl = self._new_card(lay, "候选条")
         self.stepper_page_size = Stepper(3, 9, 7)
         self.stepper_page_size.changed.connect(self._on_page_size)
-        self._add_row(cl, "每页候选个数", "候选条每页显示 3–9 个候选词", self.stepper_page_size)
+        self._add_row(cl, "每页候选个数", "", self.stepper_page_size)
         self._add_separator(cl)
         self.seg_layout = Segmented(["横排候选条", "竖排列表"])
         self.seg_layout.changed.connect(self._on_layout)
-        self._add_row(cl, "候选排列", "横排为简约候选条；竖排为传统纵向列表", self.seg_layout)
+        self._add_row(cl, "候选排列", "", self.seg_layout)
 
         cl = self._new_card(lay, "按键")
         self.seg_shift = Segmented(["左右 Shift", "仅左 Shift", "仅右 Shift", "关闭"])
         self.seg_shift.changed.connect(self._on_shift_toggle)
-        self._add_row(cl, "单按 Shift 切换中英文",
-                      "关闭后仍可按住 Shift 临时输入大写字母", self.seg_shift)
+        self._add_row(cl, "单按 Shift 切换中英文", "", self.seg_shift)
         self._add_separator(cl)
         self.seg_punct = Segmented(["全角标点", "半角标点"])
         self.seg_punct.changed.connect(self._on_punctuation_style)
-        self._add_row(cl, "中文标点样式",
-                      "全角：，。？！；半角：ASCII . , ? !（数字内的 . , : 始终半角）", self.seg_punct)
+        self._add_row(cl, "中文标点样式", "", self.seg_punct)
         self._add_separator(cl)
         self.edit_toggle_key = QtWidgets.QLineEdit()
         self.edit_toggle_key.setPlaceholderText("留空只用 Shift；示例：Ctrl+Shift+Space、Alt+A、F9")
         self.edit_toggle_key.setAttribute(QtCore.Qt.WA_InputMethodEnabled, False)
         self.edit_toggle_key.editingFinished.connect(self._on_toggle_key_changed)
-        self._add_row(cl, "自定义切中英快捷键",
-                      "可选 Ctrl / Alt / Shift / Super 组合；修改后立即生效", self.edit_toggle_key)
+        self._add_row(cl, "自定义切中英快捷键", "", self.edit_toggle_key)
         self._add_separator(cl)
-        hint = QtWidgets.QLabel("· 切换中英文：单按 Shift 或 Ctrl+Space（fcitx5 全局），也可自定义快捷键\n"
-                                "· 选词：数字键 1–9；翻页：- / =、↑ / ↓、PgUp / PgDn、[ / ]、Tab / Shift+Tab；取消：Esc\n"
-                                "· 全 / 半角：Shift+Space 切换直接输入的全角/半角字符；数字内标点自动保持半角\n"
-                                "· 引号：中文模式下按 \" 和 ' 左右交替输出 “ ” 与 ‘ ’")
+        hint = QtWidgets.QLabel("· 切换中英文：单按 Shift、Ctrl+Space 或自定义快捷键\n"
+                                "· 选词 1–9 · 翻页 - = / ↑ ↓ / [ ] / Tab · Esc 取消 · 引号括号自动配对")
         hint.setObjectName("hint")
         hint.setWordWrap(True)
         cl.addWidget(hint)
@@ -858,7 +750,7 @@ class SettingsWindow(QtWidgets.QWidget):
         btn_clear_learn.setCursor(QtCore.Qt.PointingHandCursor)
         btn_clear_learn.clicked.connect(self._on_clear_learning)
         bl.addWidget(btn_clear_learn)
-        self._add_row(cl, "个人词频", "记录你选过的词，让常用同音词自动排到前面", box)
+        self._add_row(cl, "个人词频", "", box)
 
         lay.addStretch(1)
         scroll.setWidget(inner)
@@ -875,15 +767,7 @@ class SettingsWindow(QtWidgets.QWidget):
         self._add_separator(cl)
         self.seg_theme = Segmented(["浅色主题", "暗色主题"])
         self.seg_theme.changed.connect(self._on_theme_changed)
-        self._add_row(cl, "主题模式", "浅色：白色圆角卡片；暗色：深灰圆角卡片 + 白色文字", self.seg_theme)
-
-        cl = self._new_card(lay, "主题说明")
-        note = QtWidgets.QLabel("候选框主题来自 fcitx5 classicui 的 rstype / rstype-dark 主题："
-                                "圆角卡片、柔和阴影、微信绿选中胶囊、纯数字序号与 ‹ › 翻页箭头。\n"
-                                "修改后立即应用到当前桌面的 fcitx5。")
-        note.setObjectName("hint")
-        note.setWordWrap(True)
-        cl.addWidget(note)
+        self._add_row(cl, "主题模式", "", self.seg_theme)
         lay.addStretch(1)
         return page
 
@@ -911,7 +795,7 @@ class SettingsWindow(QtWidgets.QWidget):
         row.addWidget(self.edit_text, 1)
         row.addWidget(self.btn_add)
         cl.addLayout(row)
-        hint = QtWidgets.QLabel("编码支持完整拼音（可带空格）、简拼或字母码（如 mail）；添加后立即生效。")
+        hint = QtWidgets.QLabel("编码支持全拼、简拼或字母码（如 mail）。")
         hint.setObjectName("hint")
         hint.setWordWrap(True)
         cl.addWidget(hint)
@@ -929,7 +813,7 @@ class SettingsWindow(QtWidgets.QWidget):
         head.addWidget(self.lbl_phrase_count)
         cl.addLayout(head)
 
-        self.scroll = AutoHideScrollArea()
+        self.scroll = HiddenScrollArea()
         self.scroll.setWidgetResizable(True)
         self.scroll.setMinimumHeight(260)
         host = QtWidgets.QWidget()
@@ -949,7 +833,7 @@ class SettingsWindow(QtWidgets.QWidget):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
 
-        scroll = AutoHideScrollArea()
+        scroll = HiddenScrollArea()
         scroll.setWidgetResizable(True)
         inner = QtWidgets.QWidget()
         inner.setObjectName("scrollHost")
@@ -960,8 +844,7 @@ class SettingsWindow(QtWidgets.QWidget):
         lay.addWidget(header)
 
         cl = self._new_card(lay, "RsType")
-        intro = QtWidgets.QLabel("基于 fcitx5 + Rust 引擎的拼音输入法：整句解码、用户词频学习、"
-                                 "中英混打、词二元语法，本地优先、默认不联网、无账号、无广告。")
+        intro = QtWidgets.QLabel("本地优先、默认不联网、无账号、无广告的 fcitx5 + Rust 拼音输入法。")
         intro.setObjectName("hint")
         intro.setWordWrap(True)
         cl.addWidget(intro)
@@ -1014,15 +897,11 @@ class SettingsWindow(QtWidgets.QWidget):
         self.chk_offline = QtWidgets.QCheckBox("单机模式（关闭所有联网能力）")
         self.chk_offline.setCursor(QtCore.Qt.PointingHandCursor)
         self.chk_offline.stateChanged.connect(self._on_offline_mode_changed)
-        self._add_row(cl, "不联网",
-                      "RsType 当前版本本身不发起任何网络请求：不上传输入内容、不检查更新、无账号与同步；"
-                      "此开关关闭后仍保持纯本地运行，供后续版本（翻译/更新检查等）统一拦截网络能力。",
-                      self.chk_offline)
+        self._add_row(cl, "不联网", "", self.chk_offline)
 
         cl = self._new_card(lay, "开源与致谢")
-        lic = QtWidgets.QLabel("RsType 代码以 MIT OR Apache-2.0 双许可发布。\n"
-                               "词库基于 rime-ice（雾凇拼音）整理；词二元语法统计来自公开中文语料（维基百科样本 CC-BY-SA、"
-                               "SFT 中文语料 CC-BY-SA 等），语料本身不随程序分发。")
+        lic = QtWidgets.QLabel("代码以 MIT OR Apache-2.0 双许可发布；词库基于 rime-ice（雾凇拼音），"
+                               "语料统计来自公开中文语料，语料本身不随程序分发。")
         lic.setObjectName("hint")
         lic.setWordWrap(True)
         cl.addWidget(lic)
