@@ -97,6 +97,27 @@ fn utc_fallback(secs: i64) -> LocalTime {
     }
 }
 
+/// 当前本地日期时间（微信输入法 v1 计算器 `sj`）：`YYYY-MM-DD HH:MM:SS`。
+pub fn now_datetime_string() -> String {
+    let t = now();
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        t.year, t.month, t.day, t.hour, t.minute, t.second
+    )
+}
+
+/// 当前本地日期：`YYYY-MM-DD`。
+pub fn now_date_string() -> String {
+    let t = now();
+    format!("{:04}-{:02}-{:02}", t.year, t.month, t.day)
+}
+
+/// 当前本地时间：`HH:MM:SS`。
+pub fn now_time_string() -> String {
+    let t = now();
+    format!("{:02}:{:02}:{:02}", t.hour, t.minute, t.second)
+}
+
 /// 关键词对应的特殊候选（返回 (文本, 是否首位优先)）。
 pub fn special_candidates(keyword: &str) -> Vec<String> {
     let now = now();
@@ -135,5 +156,8 @@ mod tests {
         assert!(v[0].ends_with("日"));
         assert!(!special_candidates("xingqi").is_empty());
         assert!(!special_candidates("shijian").is_empty());
+        assert_eq!(now_datetime_string().len(), 19);
+        assert_eq!(now_date_string().len(), 10);
+        assert_eq!(now_time_string().len(), 8);
     }
 }

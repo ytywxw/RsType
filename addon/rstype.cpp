@@ -1261,7 +1261,7 @@ public:
         if (composing) {
             // v 计算器模式：数字与运算符作为表达式字符送进引擎
             if (rstype_is_calc_mode(st->engine)) {
-                int ch = calcInputChar(sym);
+                int ch = calcInputChar(sym, shift);
                 if (ch > 0) {
                     applyAction(ic, st, rstype_process_char(st->engine, static_cast<uint32_t>(ch)));
                     keyEvent.accept();
@@ -1270,7 +1270,7 @@ public:
             } else if (rstype_is_v_toolbar_menu(st->engine)) {
                 // v 工具栏主菜单：数字键用于选择「符号/表情/常用语/剪贴板」分类；
                 // 只有运算符 / = / . / ( 等进入计算器表达式（= 可让表达式以数字开头：v=1+2*3）。
-                int ch = calcInputChar(sym);
+                int ch = calcInputChar(sym, shift);
                 const bool isDigit = sym >= FcitxKey_0 && sym <= FcitxKey_9;
                 if (ch > 0 && !isDigit && sym != FcitxKey_minus) {
                     applyAction(ic, st, rstype_process_char(st->engine, static_cast<uint32_t>(ch)));
@@ -1686,21 +1686,28 @@ private:
         st->lastWasDigit = false;
     }
 
-    static int calcInputChar(KeySym sym) {
+    static int calcInputChar(KeySym sym, bool shift = false) {
         if (sym >= FcitxKey_0 && sym <= FcitxKey_9) {
             return '0' + static_cast<int>(sym - FcitxKey_0);
         }
         switch (sym) {
-        case FcitxKey_plus: return '+';
-        case FcitxKey_minus: return '-';
-        case FcitxKey_asterisk: return '*';
-        case FcitxKey_slash: return '/';
+        case FcitxKey_plus:
+        case FcitxKey_KP_Add: return '+';
+        case FcitxKey_minus:
+        case FcitxKey_KP_Subtract: return '-';
+        case FcitxKey_asterisk:
+        case FcitxKey_KP_Multiply: return '*';
+        case FcitxKey_slash:
+        case FcitxKey_KP_Divide: return '/';
         case FcitxKey_parenleft: return '(';
         case FcitxKey_parenright: return ')';
-        case FcitxKey_period: return '.';
+        case FcitxKey_period:
+        case FcitxKey_KP_Decimal: return '.';
         case FcitxKey_percent: return '%';
         case FcitxKey_asciicircum: return '^';
-        case FcitxKey_equal: return '=';
+        // 主键盘 Shift+= 在不同布局/输入法下可能上报 equal+Shift 或 plus；
+        // 计算模式中 Shift+= 一律作为加号进入表达式，不能被当普通字符上屏。
+        case FcitxKey_equal: return shift ? '+' : '=';
         default: return 0;
         }
     }

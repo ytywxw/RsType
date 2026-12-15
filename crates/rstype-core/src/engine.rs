@@ -36,6 +36,9 @@ const JUNK_CUTOFF: f64 = 9.0;
 /// 模糊音每次音节转换的扣分：只应作为精确拼音的兜底，不能让常见词（如「直接」）
 /// 靠 zh/z 模糊压过精确命中但词频较低的目标词（如「字节」）。
 const FUZZY_STEP_PENALTY: f64 = 8.0;
+/// 候选展开网格：6 列 × 6 行（参考微信输入法展开面板）。
+pub const EXPANDED_COLS: usize = 6;
+pub const EXPANDED_ROWS: usize = 6;
 
 /// 整句解码结果：文本、分数、分词（用于用户学习）。
 struct SentenceOut {
@@ -416,8 +419,7 @@ impl Engine {
 
     pub fn page_size(&self) -> usize {
         if self.expanded {
-            // 候选展开面板：6 列 × 3 行
-            18
+            EXPANDED_COLS * EXPANDED_ROWS
         } else {
             self.options.clamped_page_size()
         }
@@ -474,7 +476,8 @@ impl Engine {
                 return String::new();
             }
             if self.input.starts_with("v=") {
-                return self.input[2..].to_string();
+                // 与微信输入法一致：计算模式预编辑保留 v 前缀，如 v22+3
+                return format!("v{}", &self.input[2..]);
             }
             if self.input.len() > 1 {
                 return self.input.clone();
@@ -1077,12 +1080,24 @@ impl Engine {
             // 支持 v=1+2（v 面板里数字用于选分类，用 = 或运算符开头进入表达式）
             let expr = self.input[1..].trim_start_matches('=');
             if !expr.is_empty() {
-                if let Ok(result) = crate::calc::eval(expr) {
+                let trimmed = expr.trim_end_matches('=');
+                let texts: Vec<String> = if trimmed.eq_ignore_ascii_case("sj") {
+                    // 当前时间：与微信输入法 v1 计算提示一致
+                    vec![
+                        crate::datetime::now_datetime_string(),
+                        crate::datetime::now_date_string(),
+                        crate::datetime::now_time_string(),
+                    ]
+                } else {
+                    crate::calc::candidates(expr)
+                };
+                for (i, text) in texts.into_iter().enumerate() {
                     self.candidates.push(Candidate {
-                        text: result,
-                        kind: CandidateKind::Sentence,
+                        text,
+                        // Phrase 不参与用户学习，避免计算结果污染词频
+                        kind: CandidateKind::Phrase,
                         comment: None,
-                        score: 1_000_000.0,
+                        score: 1_000_000.0 - i as f64,
                         consumed: self.input.len(),
                     });
                 }
@@ -2579,7 +2594,7 @@ mod tests {
         let mut e = test_engine();
         type_str(&mut e, "v=1+2*3");
         assert_eq!(e.candidates()[0].text, "7");
-        assert_eq!(e.preedit(), "1+2*3");
+        assert_eq!(e.preedit(), "v1+2*3");
         assert!(e.is_calc_mode());
     }
 
@@ -2660,7 +2675,7 @@ mod tests {
             assert_eq!(e.process_char(ch), Action::Update);
         }
         assert_eq!(e.candidates()[0].text, "70");
-        assert_eq!(e.preedit(), "55+15");
+        assert_eq!(e.preedit(), "v55+15");
         // 数字也可选择其他分类（v4 表情）
         let mut e = test_engine();
         type_str(&mut e, "v");
@@ -2671,6 +2686,32 @@ mod tests {
         type_str(&mut e, "v=1+2*3");
         assert!(e.is_calc_mode());
         assert_eq!(e.candidates()[0].text, "7");
+    }
+
+    #[test]
+    fn wechat_style_calc_features_and_preedit() {
+        let mut e = test_engine();
+        type_str(&mut e, "v=22+3");
+        let texts: Vec<String> = e.candidates().iter().map(|c| c.text.clone()).collect();
+        assert_eq!(texts.iter().take(4).cloned().collect::<Vec<_>>(), vec!["25", "22+3=25", "贰拾伍元整", "二十五元整"]);
+        assert_eq!(e.preedit(), "v22+3");
+
+        let mut e = test_engine();
+        type_str(&mut e, "v=123");
+        let texts: Vec<String> = e.candidates().iter().map(|c| c.text.clone()).collect();
+        assert!(texts.contains(&"壹佰贰拾叁".to_string()), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "壹佰贰拾叁元整"), "{texts:?}");
+
+        let mut e = test_engine();
+        type_str(&mut e, "v=12.19");
+        assert_eq!(e.candidates()[0].text, "十二月十九日");
+        assert!(e.candidates().iter().any(|c| c.text == "12月19日"));
+
+        let mut e = test_engine();
+        type_str(&mut e, "v=sj");
+        let top = &e.candidates()[0].text;
+        assert_eq!(top.len(), 19, "{top}");
+        assert!(top.contains('-') && top.contains(':'), "{top}");
     }
 
     #[test]
@@ -2806,7 +2847,7 @@ mod tests {
         type_str(&mut e, "shi");
         let normal = e.page_size();
         assert_eq!(e.set_expanded(true), Action::Update);
-        assert_eq!(e.page_size(), 18);
+        assert_eq!(e.page_size(), super::EXPANDED_COLS * super::EXPANDED_ROWS);
         assert!(e.is_expanded());
         let _ = e.set_expanded(false);
         assert_eq!(e.page_size(), normal);
