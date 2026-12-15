@@ -74,6 +74,10 @@ static uint32_t char_to_keysym(char c) {
         return 0xff1b; /* Escape */
     case '\t':
         return 0x0020; /* space */
+    case '\x01':
+        return 0xff54; /* Down */
+    case '\x02':
+        return 0xff52; /* Up */
     default:
         return (uint32_t)(unsigned char)c;
     }

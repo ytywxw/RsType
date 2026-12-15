@@ -156,6 +156,10 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
+fn raw_is_image(flag: &str) -> bool {
+    matches!(flag, "i" | "I" | "P")
+}
+
 fn encode_clip_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -211,15 +215,20 @@ fn load_clipboard_history(path: &Path, retention_days: u64) -> Vec<ClipEntry> {
         if body.is_empty() {
             continue;
         }
-        let pinned = flag == "p";
+        let pinned = flag == "p" || flag == "P";
+        let is_image = raw_is_image(flag);
         if !pinned && max_age > 0 && now > ts && now - ts > max_age {
             continue;
         }
         let text = decode_clip_text(body);
-        if text.is_empty() || text.chars().count() > 2000 {
+        let image = if is_image { Some(text.clone()) } else { None };
+        if text.is_empty() || (image.is_none() && text.chars().count() > 2000) {
             continue;
         }
-        out.push(ClipEntry { text, pinned, ts });
+        if image.is_some() && !std::path::Path::new(&text).exists() {
+            continue;
+        }
+        out.push(ClipEntry { text, pinned, ts, image });
     }
     out
 }
@@ -231,7 +240,13 @@ fn save_clipboard_history(rs: &RsEngine) -> std::io::Result<()> {
     }
     let mut out = String::from("# RsType clipboard history (local only; p=pinned)\n");
     for e in rs.engine.clipboard_entries() {
-        out.push_str(if e.pinned { "p" } else { "u" });
+        let flag = match (e.image.is_some(), e.pinned) {
+            (false, false) => "u",
+            (false, true) => "p",
+            (true, false) => "i",
+            (true, true) => "P",
+        };
+        out.push_str(flag);
         out.push('\t');
         out.push_str(&e.ts.to_string());
         out.push('\t');
@@ -877,6 +892,48 @@ pub unsafe extern "C" fn rstype_add_clipboard_item(e: *mut RsEngine, text: *cons
     }));
 }
 
+/// 向剪贴板历史加入一张图片（path 为本地 PNG 文件路径）。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_add_clipboard_image(e: *mut RsEngine, path: *const c_char) {
+    if e.is_null() || path.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let rs = unsafe { &mut *e };
+        let p = unsafe { CStr::from_ptr(path) }.to_string_lossy();
+        rs.engine.add_clipboard_image(&p);
+        let _ = save_clipboard_history(rs);
+        rs.refresh();
+    }));
+}
+
+/// 当前候选若为图片剪贴板条目，返回图片文件路径（否则空串）。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_candidate_image(e: *mut RsEngine, index: u32) -> *const c_char {
+    if e.is_null() {
+        return std::ptr::null();
+    }
+    let rs = unsafe { &*e };
+    if let Some(c) = rs.engine.candidates().get(index as usize) {
+        if let Some(img) = rs.engine.clipboard_entry_image(&c.text) {
+            return img.as_ptr() as *const c_char;
+        }
+    }
+    std::ptr::null()
+}
+
+/// 最近一次提交的候选若为图片剪贴板条目，返回图片路径（否则空串）。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_last_commit_image(e: *mut RsEngine) -> *const c_char {
+    if e.is_null() {
+        return std::ptr::null();
+    }
+    match unsafe { &*e }.engine.last_commit_image() {
+        Some(p) => p.as_ptr() as *const c_char,
+        None => std::ptr::null(),
+    }
+}
+
 /// 清空剪贴板历史并落盘。
 #[no_mangle]
 pub unsafe extern "C" fn rstype_clear_clipboard_history(e: *mut RsEngine) -> u32 {
@@ -1012,6 +1069,18 @@ mod tests {
         assert_eq!(entries.len(), 2, "{entries:?}");
         assert_eq!(entries[0].text, "第一行\n第二行");
         assert!(entries.iter().any(|e| e.pinned && e.text == "置顶旧条目"));
+        // 图片条目持久化（i = 未置顶图片，P = 置顶图片）
+        let img = tmp.join("img-2x2-test.png");
+        std::fs::write(&img, b"\x89PNG\r\n\x1a\n").unwrap();
+        std::fs::write(
+            &path,
+            format!("i\t{now}\t{}\nP\t{old}\t{}\n", img.display(), img.display()),
+        )
+        .unwrap();
+        let entries = load_clipboard_history(&path, 7);
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        assert!(entries.iter().all(|e| e.image.is_some()));
+        assert!(entries.iter().any(|e| e.pinned && e.image.is_some()));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -7,7 +7,12 @@
  *  - 只做：按键映射、中文标点转换、中/英切换、UI 更新、生命周期管理。
  */
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <sys/select.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -158,26 +163,361 @@ std::string trimAscii(const std::string &s) {
     return s.substr(a, b - a);
 }
 
-// 读取系统剪贴板文本（v 工具栏剪贴板历史，仅在启用时调用）
-std::string readClipboardText() {
-    FILE *fp = popen("xclip -selection clipboard -o 2>/dev/null", "r");
-    if (!fp) {
+// ---- 原生 X11 剪贴板读取（不再为每次按 v 启动 xclip 子进程）----
+//
+// 直接通过 Xlib 向 CLIPBOARD 选择所有者请求 UTF8_STRING / STRING / image/png，
+// 支持 INCR 大数据块（截图 PNG 等），文本与图片都走同一套实现。
+
+using XTestFakeKeyEventFn = int (*)(Display *, unsigned int, int, unsigned long);
+static XTestFakeKeyEventFn xTestFakeKeyEventFn();
+static void waitModifiersReleased(Display *d, int timeoutMs);
+
+struct ClipboardContent {
+    bool isImage = false;
+    std::string text;
+    std::string imagePath;
+};
+
+static long long steadyNowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+static bool fetchX11Selection(Display *d, Window win, Atom clipboard, Atom target,
+                              Atom property, std::string &out, size_t maxBytes,
+                              int timeoutMs) {
+    out.clear();
+    XDeleteProperty(d, win, property);
+    XConvertSelection(d, clipboard, target, property, win, CurrentTime);
+    XFlush(d);
+    const int fd = ConnectionNumber(d);
+    const long long deadline = steadyNowMs() + timeoutMs;
+    bool incr = false;
+    for (;;) {
+        while (XPending(d)) {
+            XEvent ev;
+            XNextEvent(d, &ev);
+            if (ev.type == SelectionNotify && ev.xselection.requestor == win &&
+                ev.xselection.selection == clipboard && ev.xselection.target == target) {
+                if (ev.xselection.property == None) {
+                    return false;
+                }
+                Atom type = None;
+                int fmt = 0;
+                unsigned long n = 0, after = 0;
+                unsigned char *data = nullptr;
+                if (XGetWindowProperty(d, win, property, 0, 262144, False, AnyPropertyType, &type,
+                                       &fmt, &n, &after, &data) != Success) {
+                    return false;
+                }
+                Atom incrAtom = XInternAtom(d, "INCR", False);
+                if (type == incrAtom) {
+                    if (data) XFree(data);
+                    // 启动 INCR：删除属性，随后从 PropertyNotify 逐块接收
+                    XDeleteProperty(d, win, property);
+                    XFlush(d);
+                    incr = true;
+                    continue;
+                }
+                if (type == None) {
+                    if (data) XFree(data);
+                    return false;
+                }
+                const size_t unit = fmt == 32 ? 4 : fmt == 16 ? 2 : 1;
+                if (data) {
+                    out.assign(reinterpret_cast<const char *>(data), n * unit);
+                    XFree(data);
+                }
+                return true;
+            }
+            if (ev.type == PropertyNotify && incr && ev.xproperty.window == win &&
+                ev.xproperty.atom == property && ev.xproperty.state == PropertyNewValue) {
+                Atom type = None;
+                int fmt = 0;
+                unsigned long n = 0, after = 0;
+                unsigned char *data = nullptr;
+                if (XGetWindowProperty(d, win, property, 0, 262144, True, AnyPropertyType, &type,
+                                       &fmt, &n, &after, &data) == Success) {
+                    const size_t unit = fmt == 32 ? 4 : fmt == 16 ? 2 : 1;
+                    if (data) {
+                        if (out.size() + n * unit <= maxBytes) {
+                            out.append(reinterpret_cast<const char *>(data), n * unit);
+                        }
+                        XFree(data);
+                    }
+                    if (n == 0) {
+                        return !out.empty();
+                    }
+                }
+            }
+        }
+        long long remain = deadline - steadyNowMs();
+        if (remain <= 0) {
+            return false;
+        }
+        fd_set fds;
+        FD_ZERO(&fds);
+        FD_SET(fd, &fds);
+        timeval tv{static_cast<long>(remain / 1000), static_cast<long>((remain % 1000) * 1000)};
+        select(fd + 1, &fds, nullptr, nullptr, &tv);
+    }
+}
+
+static uint64_t fnv1aHash(const std::string &data) {
+    uint64_t h = 1469598103934665603ULL;
+    for (unsigned char c : data) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static std::string clipboardImageDir() {
+    const char *xdg = std::getenv("XDG_DATA_HOME");
+    std::string base;
+    if (xdg && *xdg) {
+        base = xdg;
+    } else {
+        const char *home = std::getenv("HOME");
+        base = home && *home ? std::string(home) + "/.local/share" : "/tmp";
+    }
+    return base + "/rstype/clipboard-images";
+}
+
+// 解析 PNG IHDR 尺寸；不是 PNG 返回 false。
+static bool pngSize(const std::string &data, uint32_t &w, uint32_t &h) {
+    static const unsigned char sig[8] = {0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a};
+    if (data.size() < 24 || std::memcmp(data.data(), sig, 8) != 0) {
+        return false;
+    }
+    auto be32 = [&](size_t off) -> uint32_t {
+        return (static_cast<unsigned char>(data[off]) << 24) |
+               (static_cast<unsigned char>(data[off + 1]) << 16) |
+               (static_cast<unsigned char>(data[off + 2]) << 8) |
+               static_cast<unsigned char>(data[off + 3]);
+    };
+    w = be32(16);
+    h = be32(20);
+    return w > 0 && h > 0 && w < 100000 && h < 100000;
+}
+
+static std::string saveClipboardImagePng(const std::string &data) {
+    uint32_t w = 0, h = 0;
+    if (!pngSize(data, w, h) || data.size() > 16 * 1024 * 1024) {
         return {};
     }
-    std::string out;
-    char buf[4096];
-    size_t n;
-    while ((n = fread(buf, 1, sizeof(buf), fp)) > 0) {
-        out.append(buf, n);
-        if (out.size() > 32768) {
-            break;
+    const std::string dir = clipboardImageDir();
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    if (ec) {
+        return {};
+    }
+    char nameBuf[128];
+    std::snprintf(nameBuf, sizeof(nameBuf), "img-%ux%u-%016llx.png", w, h,
+                  static_cast<unsigned long long>(fnv1aHash(data)));
+    const std::string path = dir + "/" + nameBuf;
+    if (!std::filesystem::exists(path, ec)) {
+        std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+        if (!ofs) {
+            return {};
+        }
+        ofs.write(data.data(), static_cast<std::streamsize>(data.size()));
+        if (!ofs) {
+            return {};
         }
     }
-    int rc = pclose(fp);
-    if (rc != 0 || out.empty()) {
-        return {};
+    return path;
+}
+
+static ClipboardContent readClipboardNative() {
+    ClipboardContent result;
+    Display *d = XOpenDisplay(nullptr);
+    if (!d) {
+        d = XOpenDisplay(":0");
     }
-    return out;
+    if (!d) {
+        return result;
+    }
+    const Window root = DefaultRootWindow(d);
+    Window win = XCreateSimpleWindow(d, root, 0, 0, 1, 1, 0, 0, 0);
+    XSelectInput(d, win, PropertyChangeMask);
+    Atom clipboard = XInternAtom(d, "CLIPBOARD", False);
+    Atom utf8 = XInternAtom(d, "UTF8_STRING", False);
+    Atom property = XInternAtom(d, "RSTYPE_CLIP_READ", False);
+    std::string data;
+    bool ok = fetchX11Selection(d, win, clipboard, utf8, property, data, 65536, 250);
+    if (!ok || data.empty()) {
+        ok = fetchX11Selection(d, win, clipboard, XA_STRING, property, data, 65536, 250);
+    }
+    if (ok && !data.empty()) {
+        result.text = data;
+        // 过滤明显的二进制（例如某些程序把图片放在 STRING 下）
+        bool printable = true;
+        for (unsigned char c : data) {
+            if (c == 0) {
+                printable = false;
+                break;
+            }
+        }
+        if (!printable) {
+            result.text.clear();
+            ok = false;
+        }
+    }
+    if (result.text.empty()) {
+        Atom png = XInternAtom(d, "image/png", False);
+        std::string img;
+        if (fetchX11Selection(d, win, clipboard, png, property, img, 16 * 1024 * 1024, 700) &&
+            !img.empty()) {
+            std::string path = saveClipboardImagePng(img);
+            if (!path.empty()) {
+                result.isImage = true;
+                result.imagePath = path;
+            }
+        }
+    }
+    XDestroyWindow(d, win);
+    XCloseDisplay(d);
+    return result;
+}
+
+// ---- 原生 X11 图片剪贴板写回（选择所有者线程，支持 INCR）----
+static std::atomic<uint64_t> gImageClipboardGen{0};
+
+static void pasteClipboardShortcutAsync() {
+    std::thread([] {
+        usleep(120000);
+        Display *d = XOpenDisplay(nullptr);
+        if (!d) d = XOpenDisplay(":0");
+        if (!d) return;
+        auto fn = xTestFakeKeyEventFn();
+        if (fn) {
+            waitModifiersReleased(d, 300);
+            KeyCode ctrl = XKeysymToKeycode(d, XK_Control_L);
+            KeyCode v = XKeysymToKeycode(d, XK_v);
+            if (ctrl && v) {
+                fn(d, ctrl, 1, 0);
+                usleep(15000);
+                fn(d, v, 1, 0);
+                usleep(15000);
+                fn(d, v, 0, 0);
+                fn(d, ctrl, 0, 0);
+                XSync(d, False);
+            }
+        }
+        XCloseDisplay(d);
+    }).detach();
+}
+
+static void copyImageToClipboard(const std::string &path) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) return;
+    std::string data((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    if (data.empty()) return;
+    static std::once_flag xinitOnce;
+    std::call_once(xinitOnce, [] { XInitThreads(); });
+    const uint64_t gen = ++gImageClipboardGen;
+    std::thread([gen, data] {
+        Display *d = XOpenDisplay(nullptr);
+        if (!d) d = XOpenDisplay(":0");
+        if (!d) return;
+        const Window root = DefaultRootWindow(d);
+        Window win = XCreateSimpleWindow(d, root, 0, 0, 1, 1, 0, 0, 0);
+        Atom clipboard = XInternAtom(d, "CLIPBOARD", False);
+        Atom targets = XInternAtom(d, "TARGETS", False);
+        Atom png = XInternAtom(d, "image/png", False);
+        Atom incrAtom = XInternAtom(d, "INCR", False);
+        XSetSelectionOwner(d, clipboard, win, CurrentTime);
+        XFlush(d);
+        if (XGetSelectionOwner(d, clipboard) != win) {
+            XDestroyWindow(d, win);
+            XCloseDisplay(d);
+            return;
+        }
+        struct Pending {
+            Window req = 0;
+            Atom prop = 0;
+            size_t off = 0;
+            bool active = false;
+        } pending;
+        auto sendChunk = [&] {
+            if (!pending.active) return;
+            if (pending.off < data.size()) {
+                const size_t n = std::min<size_t>(100000, data.size() - pending.off);
+                XChangeProperty(d, pending.req, pending.prop, png, 8, PropModeReplace,
+                                reinterpret_cast<const unsigned char *>(data.data() + pending.off),
+                                static_cast<int>(n));
+                pending.off += n;
+            } else {
+                XChangeProperty(d, pending.req, pending.prop, png, 8, PropModeReplace, nullptr, 0);
+                pending.active = false;
+            }
+            XFlush(d);
+        };
+        const int fd = ConnectionNumber(d);
+        while (gen == gImageClipboardGen.load()) {
+            while (XPending(d)) {
+                XEvent ev;
+                XNextEvent(d, &ev);
+                if (ev.type == SelectionClear) {
+                    pending.active = false;
+                    goto done;
+                }
+                if (ev.type == SelectionRequest) {
+                    auto req = ev.xselectionrequest;
+                    XEvent reply;
+                    std::memset(&reply, 0, sizeof(reply));
+                    reply.xselection.type = SelectionNotify;
+                    reply.xselection.display = req.display;
+                    reply.xselection.requestor = req.requestor;
+                    reply.xselection.selection = req.selection;
+                    reply.xselection.target = req.target;
+                    reply.xselection.time = req.time;
+                    reply.xselection.property = None;
+                    if (req.target == targets) {
+                        Atom list[] = {png, targets};
+                        XChangeProperty(d, req.requestor, req.property, XA_ATOM, 32, PropModeReplace,
+                                        reinterpret_cast<const unsigned char *>(list), 2);
+                        reply.xselection.property = req.property;
+                    } else if (req.target == png && req.property != None) {
+                        if (data.size() <= 100000) {
+                            XChangeProperty(d, req.requestor, req.property, png, 8, PropModeReplace,
+                                            reinterpret_cast<const unsigned char *>(data.data()),
+                                            static_cast<int>(data.size()));
+                            reply.xselection.property = req.property;
+                        } else {
+                            unsigned long total = static_cast<unsigned long>(data.size());
+                            XChangeProperty(d, req.requestor, req.property, incrAtom, 32,
+                                            PropModeReplace,
+                                            reinterpret_cast<const unsigned char *>(&total), 1);
+                            reply.xselection.property = req.property;
+                            pending = Pending{req.requestor, req.property, 0, true};
+                            XSelectInput(d, req.requestor, PropertyChangeMask);
+                        }
+                    }
+                    XSendEvent(d, req.requestor, False, 0, &reply);
+                    XFlush(d);
+                } else if (ev.type == PropertyNotify && pending.active &&
+                           ev.xproperty.window == pending.req && ev.xproperty.atom == pending.prop &&
+                           ev.xproperty.state == PropertyDelete) {
+                    sendChunk();
+                }
+            }
+            fd_set fds;
+            FD_ZERO(&fds);
+            FD_SET(fd, &fds);
+            timeval tv{0, 100000};
+            select(fd + 1, &fds, nullptr, nullptr, &tv);
+            if (XGetSelectionOwner(d, clipboard) != win) {
+                break;
+            }
+        }
+    done:
+        XDestroyWindow(d, win);
+        XCloseDisplay(d);
+    }).detach();
+    pasteClipboardShortcutAsync();
 }
 
 // 候选条显示截断：剪贴板等候选可能包含整段长文本，直接显示会撑爆候选窗。
@@ -223,6 +563,27 @@ std::string displayCandidateText(const std::string &text, size_t maxChars = 28) 
         out += "…";
     }
     return out;
+}
+
+// 从图片历史路径（img-1920x1080-hash.png）生成候选显示文本。
+std::string clipboardImageLabel(const std::string &path) {
+    std::string name = path.substr(path.find_last_of('/') == std::string::npos ? 0 : path.find_last_of('/') + 1);
+    if (name.rfind("img-", 0) == 0) {
+        size_t dash = name.find('-', 4);
+        if (dash != std::string::npos) {
+            name = name.substr(4, dash - 4);
+            for (char &c : name) {
+                if (c == 'x') {
+                    c = 'x'; // keep ascii x; display uses × below
+                }
+            }
+            size_t xpos = name.find('x');
+            if (xpos != std::string::npos) {
+                return "图片 " + name.substr(0, xpos) + "×" + name.substr(xpos + 1);
+            }
+        }
+    }
+    return "图片";
 }
 
 std::string lowerAscii(std::string s) {
@@ -500,8 +861,6 @@ static bool clickUkuiMenuSearchBox() {
 // GTK 窗口来分派这个合成事件，ForwardKey 会被直接丢掉，导致自动配对后光标没有
 // 移到两个符号中间（或者右括号跳过失败）。这里用 XTest 在 X 服务器层注入真实的
 // 左/右方向键事件，GTK/Qt/Chromium/终端都能收到，且不会依赖 GTK 事件分发。
-using XTestFakeKeyEventFn = int (*)(Display *, unsigned int, int, unsigned long);
-
 static XTestFakeKeyEventFn xTestFakeKeyEventFn() {
     static std::mutex mu;
     static XTestFakeKeyEventFn fn = nullptr;
@@ -889,9 +1248,11 @@ public:
             }
             uint32_t ch = static_cast<uint32_t>(std::tolower(static_cast<int>(sym)));
             if (!composing && ch == 'v' && rstype_clipboard_history(st->engine)) {
-                std::string clip = readClipboardText();
-                if (!clip.empty()) {
-                    rstype_add_clipboard_item(st->engine, clip.c_str());
+                ClipboardContent clip = readClipboardNative();
+                if (clip.isImage && !clip.imagePath.empty()) {
+                    rstype_add_clipboard_image(st->engine, clip.imagePath.c_str());
+                } else if (!clip.text.empty()) {
+                    rstype_add_clipboard_item(st->engine, clip.text.c_str());
                 }
             }
             st->lastWasDigit = false;
@@ -1324,6 +1685,14 @@ private:
     void applyAction(InputContext *ic, RsTypeState *st, uint32_t action) {
         static const bool trace = std::getenv("RSTYPE_TRACE") != nullptr;
         if (action == RSTYPE_ACTION_COMMIT) {
+            const char *img = rstype_last_commit_image(st->engine);
+            if (img && *img) {
+                // 图片剪贴板条目：把图片重新放到系统剪贴板并触发粘贴（Ctrl+V），不提交文件路径文本
+                copyImageToClipboard(img);
+                st->lastWasDigit = false;
+                updateUI(ic);
+                return;
+            }
             const char *text = rstype_commit_text(st->engine);
             if (trace) {
                 std::fprintf(stderr, "[rstype-trace] commit action text=%s\n", text ? text : "(null)");
@@ -1400,9 +1769,16 @@ void RsTypeEngine::updateUI(InputContext *ic) {
                                          ? CandidateLayoutHint::Vertical
                                          : CandidateLayoutHint::Horizontal);
     }
-    // 与微信输入法一致的纯数字序号（不显示「1.」点号），末尾留空格隔开候选词
-    static const std::vector<std::string> kLabels = {"1 ", "2 ", "3 ", "4 ", "5 ",
-                                                     "6 ", "7 ", "8 ", "9 "};
+    // 与微信输入法一致的纯数字序号（不显示「1.」点号），末尾留空格隔开候选词。
+    // 展开网格每页 18 条，标签数量必须覆盖 pageSize（否则 CommonCandidateList 会抛异常闪退）。
+    static const std::vector<std::string> kLabels = [] {
+        std::vector<std::string> v;
+        v.reserve(36);
+        for (int i = 1; i <= 36; ++i) {
+            v.push_back(std::to_string(i) + " ");
+        }
+        return v;
+    }();
     candidateList->setLabels(kLabels);
     candidateList->setCursorPositionAfterPaging(CursorPositionAfterPaging::ResetToFirst);
     for (uint32_t i = 0; i < total; ++i) {
@@ -1410,7 +1786,13 @@ void RsTypeEngine::updateUI(InputContext *ic) {
         if (!text) {
             continue;
         }
-        std::string shown = displayCandidateText(text);
+        std::string shown;
+        const char *imgPath = rstype_candidate_image(st->engine, i);
+        if (imgPath && *imgPath) {
+            shown = clipboardImageLabel(imgPath);
+        } else {
+            shown = displayCandidateText(text);
+        }
         if (rstype_candidate_pinned(st->engine, i)) {
             shown = "★ " + shown;
         }

@@ -268,6 +268,8 @@ pub struct ClipEntry {
     pub text: String,
     pub pinned: bool,
     pub ts: u64,
+    /// 图片剪贴板：PNG 文件路径；文本条目为 None。
+    pub image: Option<String>,
 }
 
 pub struct Engine {
@@ -295,6 +297,8 @@ pub struct Engine {
     clipboard_items: Vec<ClipEntry>,
     /// 候选展开面板（6 列网格）：临时放大每页候选数。
     expanded: bool,
+    /// 最近一次上屏是否为剪贴板图片（保存图片路径，供插件设置图片剪贴板并粘贴）。
+    last_commit_image: Option<String>,
 }
 
 fn now_unix() -> u64 {
@@ -323,6 +327,7 @@ impl Engine {
             v_panel: VPanel::Menu,
             clipboard_items: Vec::new(),
             expanded: false,
+            last_commit_image: None,
         }
     }
 
@@ -541,6 +546,11 @@ impl Engine {
         self.options.calculator && self.input.starts_with('v') && self.input.len() > 1
     }
 
+    /// 当前是否处于 v 计算器空表达式（显示使用提示，提示项不可上屏）。
+    pub fn is_calc_hint(&self) -> bool {
+        self.is_calc_mode() && self.input[1..].trim_start_matches('=').is_empty()
+    }
+
     /// 是否刚输入 v、正在显示 v 工具栏分类面板。
     pub fn is_v_toolbar_menu(&self) -> bool {
         self.options.toolbar && self.input == "v"
@@ -575,6 +585,9 @@ impl Engine {
 
     /// 上屏当前选中的候选（空格）。
     pub fn commit_current(&mut self) -> Action {
+        if self.is_calc_hint() {
+            return Action::Update;
+        }
         // v 工具栏主菜单：空格确认当前选中的分类（默认第一个：符号）
         if self.input == "v" && self.options.toolbar && self.v_panel == VPanel::Menu {
             return self.select(self.cursor_in_page());
@@ -591,6 +604,9 @@ impl Engine {
 
     /// 数字键 / 鼠标选择当前页第 `index` 个候选（0 起）。
     pub fn select(&mut self, index: usize) -> Action {
+        if self.is_calc_hint() {
+            return Action::Update;
+        }
         let global = self.page * self.page_size() + index;
         // v 工具栏主菜单：选择分类而不是直接上屏
         if self.input == "v" && self.options.toolbar && self.v_panel == VPanel::Menu {
@@ -626,7 +642,10 @@ impl Engine {
     /// 提交一个候选：整句/完整词清空组合；只覆盖输入前缀的词/单字（如 juzhongdakai 选「居中」）
     /// 上屏后把剩余拼音（dakai）留在组合里继续选词（长句分段上屏基础行为）。
     fn finish_candidate(&mut self, c: Candidate) -> Action {
-        self.learn(&c);
+        let commit_image = self.clipboard_entry_image(&c.text).map(|s| s.to_string());
+        if commit_image.is_none() {
+            self.learn(&c);
+        }
         let text = c.text.clone();
         let norm = normalize(&self.input);
         // 记录上文最后词（整句用分词结果最后一个词；词/单字用候选本身；长短语取末尾两字近似）
@@ -645,6 +664,7 @@ impl Engine {
         } else {
             self.clear_state();
         }
+        self.last_commit_image = commit_image;
         // 上屏后准备联想候选（默认关闭，Tab 进入联想行）
         if self.options.associate && !self.prev_word.is_empty() {
             self.next_suggestions = self.lexicon.associations_for(&self.prev_word);
@@ -656,6 +676,9 @@ impl Engine {
 
     /// 回车：原样上屏当前输入字母。
     pub fn commit_raw(&mut self) -> Action {
+        if self.is_calc_hint() {
+            return Action::Update;
+        }
         if self.input.is_empty() {
             return Action::NotHandled;
         }
@@ -787,7 +810,7 @@ impl Engine {
         }
         let old_pinned = self.clipboard_items.iter().find(|e| e.text == t).map(|e| e.pinned).unwrap_or(false);
         self.clipboard_items.retain(|x| x.text != t);
-        self.clipboard_items.insert(0, ClipEntry { text: t.to_string(), pinned: old_pinned, ts });
+        self.clipboard_items.insert(0, ClipEntry { text: t.to_string(), pinned: old_pinned, ts, image: None });
         // 最多 50 条，且尽量保留置顶条目
         while self.clipboard_items.len() > 50 {
             if let Some(pos) = self.clipboard_items.iter().rposition(|e| !e.pinned) {
@@ -799,6 +822,41 @@ impl Engine {
         if self.input == "v" && self.options.toolbar && self.v_panel == VPanel::Clipboard {
             self.recompute();
         }
+    }
+
+    /// 添加图片剪贴板条目（text 为图片文件路径）。
+    pub fn add_clipboard_image(&mut self, path: &str) {
+        let path = path.trim();
+        if path.is_empty() {
+            return;
+        }
+        let old_pinned = self.clipboard_items.iter().find(|e| e.text == path).map(|e| e.pinned).unwrap_or(false);
+        self.clipboard_items.retain(|e| e.text != path);
+        self.clipboard_items.insert(
+            0,
+            ClipEntry { text: path.to_string(), pinned: old_pinned, ts: now_unix(), image: Some(path.to_string()) },
+        );
+        while self.clipboard_items.len() > 50 {
+            if let Some(pos) = self.clipboard_items.iter().rposition(|e| !e.pinned) {
+                self.clipboard_items.remove(pos);
+            } else {
+                self.clipboard_items.pop();
+            }
+        }
+        if self.input == "v" && self.options.toolbar && self.v_panel == VPanel::Clipboard {
+            self.recompute();
+        }
+    }
+
+    pub fn clipboard_entry_image(&self, text: &str) -> Option<&str> {
+        self.clipboard_items
+            .iter()
+            .find(|e| e.text == text)
+            .and_then(|e| e.image.as_deref())
+    }
+
+    pub fn last_commit_image(&self) -> Option<&str> {
+        self.last_commit_image.as_deref()
     }
 
     pub fn clipboard_entries(&self) -> &[ClipEntry] {
@@ -967,6 +1025,22 @@ impl Engine {
                         kind: CandidateKind::Sentence,
                         comment: None,
                         score: 1_000_000.0,
+                        consumed: self.input.len(),
+                    });
+                }
+            } else {
+                // 空表达式：显示微信输入法风格的使用提示，保持候选框可见
+                for hint in [
+                    "数字计算：输入 55+15 → 70",
+                    "大小转换：输入 123 → 壹佰贰拾叁",
+                    "日期格式：输入 12.19 → 十二月十九日",
+                    "当前时间：输入 sj → 2026-12-15 14:27:45",
+                ] {
+                    self.candidates.push(Candidate {
+                        text: hint.to_string(),
+                        kind: CandidateKind::Phrase,
+                        comment: None,
+                        score: 100.0,
                         consumed: self.input.len(),
                     });
                 }
@@ -2525,6 +2599,11 @@ mod tests {
         // v1 选择「计算」分类 -> 进入计算器模式，后续数字/运算符直接进算式（对齐微信输入法）
         assert_eq!(e.select(0), Action::Update);
         assert!(e.is_calc_mode());
+        assert!(e.is_calc_hint());
+        assert_eq!(e.candidates().len(), 4);
+        assert!(e.candidates()[0].text.contains("55+15"));
+        assert_eq!(e.commit_current(), Action::Update);
+        assert_eq!(e.select(0), Action::Update);
         for ch in "55+15".chars() {
             assert_eq!(e.process_char(ch), Action::Update);
         }

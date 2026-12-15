@@ -11,6 +11,7 @@
 正常输入中文，且无需额外编译依赖。
 """
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -1206,6 +1207,9 @@ class SettingsWindow(QtWidgets.QWidget):
         try:
             if path.exists():
                 path.unlink()
+            img_dir = data_dir() / "clipboard-images"
+            if img_dir.exists():
+                shutil.rmtree(img_dir, ignore_errors=True)
         except OSError:
             pass
         reload_addon("rstype")
