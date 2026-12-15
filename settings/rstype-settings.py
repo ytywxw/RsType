@@ -84,6 +84,7 @@ DEFAULT_RSTYPE = {
     "Associate": "False",
     "EmojiSuggest": "True",
     "ShowStatusBar": "True",
+    "ClipboardHistory": "False",
     "Fuzzy": "False",
     "FuzzyZh": "True",
     "FuzzyCh": "True",
@@ -774,6 +775,7 @@ class SettingsWindow(QtWidgets.QWidget):
             ("Calculator", "计算器"),
             ("Associate", "联想（Tab）"),
             ("ShowStatusBar", "状态栏"),
+            ("ClipboardHistory", "剪贴板历史"),
         ]
         grid = QtWidgets.QGridLayout()
         grid.setHorizontalSpacing(28)

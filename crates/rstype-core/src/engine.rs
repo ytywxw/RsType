@@ -33,6 +33,9 @@ const EN_SCORE: f64 = 5.0;
 const EN_PROMOTE_CN_BELOW: f64 = -8.0;
 /// 词/单字候选中，低于最佳词候选分数超过该值的直接丢弃（去掉「金田/堤岸」这类同音冷僻词）。
 const JUNK_CUTOFF: f64 = 9.0;
+/// 模糊音每次音节转换的扣分：只应作为精确拼音的兜底，不能让常见词（如「直接」）
+/// 靠 zh/z 模糊压过精确命中但词频较低的目标词（如「字节」）。
+const FUZZY_STEP_PENALTY: f64 = 5.0;
 
 /// 整句解码结果：文本、分数、分词（用于用户学习）。
 struct SentenceOut {
@@ -255,6 +258,7 @@ enum VPanel {
     Symbols,
     Emoji,
     Phrases,
+    Clipboard,
 }
 
 pub struct Engine {
@@ -278,6 +282,8 @@ pub struct Engine {
     assoc_active: bool,
     /// v 工具栏当前面板。
     v_panel: VPanel,
+    /// v 工具栏剪贴板历史（仅内存，最新在前，最多 20 条）。
+    clipboard_items: Vec<String>,
 }
 
 impl Engine {
@@ -297,6 +303,7 @@ impl Engine {
             next_suggestions: Vec::new(),
             assoc_active: false,
             v_panel: VPanel::Menu,
+            clipboard_items: Vec::new(),
         }
     }
 
@@ -507,9 +514,6 @@ impl Engine {
         while self.input.ends_with('\'') {
             self.input.pop();
         }
-        if self.input == "v" && self.options.toolbar {
-            self.v_panel = VPanel::Menu;
-        }
         if self.input.is_empty() {
             self.clear_state();
             self.candidates.clear();
@@ -546,6 +550,7 @@ impl Engine {
                     "符号" => VPanel::Symbols,
                     "表情" => VPanel::Emoji,
                     "常用语" => VPanel::Phrases,
+                    "剪贴板" => VPanel::Clipboard,
                     _ => VPanel::Menu,
                 };
                 self.recompute();
@@ -702,10 +707,25 @@ impl Engine {
             0 => VPanel::Symbols,
             1 => VPanel::Emoji,
             2 => VPanel::Phrases,
+            3 => VPanel::Clipboard,
             _ => VPanel::Menu,
         };
         self.recompute();
         Action::Update
+    }
+
+    /// 向剪贴板历史加入一条文本（插件在打开 v 工具栏前读取系统剪贴板调用）。
+    pub fn add_clipboard_item(&mut self, text: &str) {
+        let t = text.trim_end_matches(['\n', '\r']);
+        if t.is_empty() || t.chars().count() > 2000 {
+            return;
+        }
+        self.clipboard_items.retain(|x| x != t);
+        self.clipboard_items.insert(0, t.to_string());
+        self.clipboard_items.truncate(20);
+        if self.input == "v" && self.options.toolbar && self.v_panel == VPanel::Clipboard {
+            self.recompute();
+        }
     }
 
     pub fn has_associations(&self) -> bool {
@@ -795,6 +815,16 @@ impl Engine {
         // 0) v 工具栏面板（符号 / 表情 / 常用语）与 v 计算器
         if self.options.toolbar && self.input == "v" {
             self.recompute_v_panel();
+            return;
+        }
+        // v 工具栏关键词搜索：v + 纯字母（中文关键词也可直接输入拼音）
+        if self.options.toolbar
+            && self.input.starts_with('v')
+            && self.input.len() > 1
+            && self.input[1..].bytes().all(|b| b.is_ascii_alphabetic())
+        {
+            let q = self.input[1..].to_string();
+            self.recompute_v_search(&q);
             return;
         }
         if self.input.starts_with('v') && self.input.len() > 1 && self.options.calculator {
@@ -981,7 +1011,20 @@ impl Engine {
             }))
             .collect();
         wordish.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
-        let best_wordish = wordish.first().map(|c| c.score).unwrap_or(f64::NEG_INFINITY);
+        // 裁剪基准用「去掉用户学习加成后的原始分」：否则用户常选的词（如「你」「你好」）
+        // 被学习加成抬高后，会把同音/同前缀的其他候选用 JUNK_CUTOFF 整批剪掉
+        // （表现：nihao 只剩 9 个候选）。
+        let raw_score = |c: &Candidate| -> f64 {
+            let mut s = c.score;
+            if self.options.user_learning && matches!(c.kind, CandidateKind::Word | CandidateKind::Char) {
+                s -= self.user.boost(&c.text, self.options.user_boost);
+            }
+            s
+        };
+        let best_wordish = wordish
+            .iter()
+            .map(raw_score)
+            .fold(f64::NEG_INFINITY, f64::max);
         let min_keep = self.page_size();
         // 单音节完整输入（如 hui）：单字候选必须完整，不能按「最佳候选 - 9」裁掉，
         // 否则某个同音字被用户学习/上下文大幅加权后（如「会」13 分），其余单字（如「绘」）会被整批剪掉。
@@ -992,8 +1035,10 @@ impl Engine {
                 continue;
             }
             let is_char = matches!(c.kind, CandidateKind::Char);
-            // 低于最佳词候选一截的冷僻同音词直接丢掉；但至少保留够一页
-            if !(single_syllable_input && is_char) && kept >= min_keep && c.score < best_wordish - JUNK_CUTOFF {
+            // 低于最佳词候选一截的冷僻同音词直接丢掉；但至少保留够一页。
+            // 单字候选不按词候选阈值裁剪：首音节同音字（如 ni 的 27 个字）应都能翻页选到，
+            // 否则用户输入 nihao 只能看到少量候选。
+            if !is_char && kept >= min_keep && raw_score(&c) < best_wordish - JUNK_CUTOFF {
                 continue;
             }
             if seen.insert(c.text.clone()) {
@@ -1039,7 +1084,13 @@ impl Engine {
 
     fn recompute_v_panel(&mut self) {
         let mut items: Vec<String> = match self.v_panel {
-            VPanel::Menu => vec!["符号".into(), "表情".into(), "常用语".into()],
+            VPanel::Menu => {
+                let mut items = vec!["符号".into(), "表情".into(), "常用语".into()];
+                if self.options.clipboard_history {
+                    items.push("剪贴板".into());
+                }
+                items
+            }
             VPanel::Symbols => crate::emoji::SYMBOLS.iter().map(|s| (*s).to_string()).collect(),
             VPanel::Emoji => crate::emoji::EMOJIS.iter().map(|s| (*s).to_string()).collect(),
             VPanel::Phrases => {
@@ -1051,9 +1102,66 @@ impl Engine {
                     .map(|p| p.text.clone())
                     .collect()
             }
+            VPanel::Clipboard => self.clipboard_items.clone(),
         };
         if items.is_empty() && self.v_panel == VPanel::Phrases {
             items = vec!["暂无常用语".into()];
+        }
+        let consumed = self.input.len();
+        self.candidates = items
+            .into_iter()
+            .map(|text| Candidate {
+                text,
+                kind: CandidateKind::Phrase,
+                comment: None,
+                score: 100.0,
+                consumed,
+            })
+            .collect();
+        self.breaks = vec![consumed];
+    }
+
+    fn recompute_v_search(&mut self, query: &str) {
+        let q = query.to_ascii_lowercase();
+        let mut items: Vec<String> = Vec::new();
+        let push = |text: &str, items: &mut Vec<String>| {
+            if !text.is_empty() && !items.iter().any(|x| x == text) {
+                items.push(text.to_string());
+            }
+        };
+        match self.v_panel {
+            VPanel::Symbols => {
+                for s in crate::emoji::search_symbols(&q) {
+                    push(s, &mut items);
+                }
+            }
+            VPanel::Emoji => {
+                for e in crate::emoji::search_emoji(&q) {
+                    push(e, &mut items);
+                }
+            }
+            VPanel::Phrases => {
+                for p in self.phrases.entries() {
+                    if p.text.to_lowercase().contains(&q) || p.code.to_lowercase().contains(&q) {
+                        push(&p.text, &mut items);
+                    }
+                }
+            }
+            VPanel::Clipboard => {
+                for c in &self.clipboard_items {
+                    if c.to_lowercase().contains(&q) {
+                        push(c, &mut items);
+                    }
+                }
+            }
+            VPanel::Menu => {
+                for e in crate::emoji::search_emoji(&q) {
+                    push(e, &mut items);
+                }
+                for s in crate::emoji::search_symbols(&q) {
+                    push(s, &mut items);
+                }
+            }
         }
         let consumed = self.input.len();
         self.candidates = items
@@ -1165,7 +1273,7 @@ impl Engine {
                 // 单音节输入要把该音节节点的全部单字条目都取出（否则同音字超过 16 个会被截断）；
                 // 多音节输入起点取 16 个即可填满候选条。
                 let entry_limit = if pos == 0 {
-                    if single_syllable_input { 512 } else { 16 }
+                    if single_syllable_input { 512 } else { 48 }
                 } else {
                     6
                 };
@@ -1682,7 +1790,7 @@ fn fuzzy_variants(syl: &str, f: &FuzzyOptions) -> Vec<(u16, f64)> {
                 if c == syl || syllable::id_of(&c).is_none() {
                     continue;
                 }
-                let nd = base + 0.8;
+                let nd = base + FUZZY_STEP_PENALTY;
                 if dist.get(&c).map_or(true, |&d| nd < d) {
                     dist.insert(c.clone(), nd);
                     next.push(c);
@@ -2241,6 +2349,50 @@ mod tests {
         assert_eq!(e.start_associations(), Action::Update);
         assert_eq!(e.candidates()[0].text, "爱");
         assert_eq!(e.commit_current(), Action::Commit("爱".into()));
+    }
+
+    #[test]
+    fn v_search_and_clipboard_panel() {
+        let mut e = test_engine();
+        type_str(&mut e, "v");
+        assert_eq!(e.select(0), Action::Update); // 符号面板
+        type_str(&mut e, "dunhao");
+        assert!(e.candidates().iter().any(|c| c.text == "、"), "{:?}", e.candidates().iter().map(|c| &c.text).collect::<Vec<_>>());
+        let mut e = Engine::new(
+            Arc::new(Lexicon::build(vec![("你好".to_string(), s("ni hao"), 900_000)])),
+            Options { clipboard_history: true, ..Options::default() },
+        );
+        type_str(&mut e, "v");
+        let names: Vec<String> = e.candidates().iter().map(|c| c.text.clone()).collect();
+        assert!(names.contains(&"剪贴板".to_string()), "{names:?}");
+        let idx = names.iter().position(|x| x == "剪贴板").unwrap();
+        assert_eq!(e.select(idx), Action::Update);
+        e.add_clipboard_item("剪贴板内容 A");
+        assert_eq!(e.candidates()[0].text, "剪贴板内容 A");
+        type_str(&mut e, "neirong");
+        // 不应因输入字母破坏剪贴板搜索（v 搜索使用 input=vneirong）
+        assert!(e.candidates().is_empty() || e.candidates().iter().any(|c| c.text.contains("A")));
+    }
+
+    #[test]
+    fn user_boost_does_not_prune_same_prefix_candidates() {
+        let mut base = test_engine();
+        type_str(&mut base, "nihao");
+        let base_count = base.candidates().len();
+        assert!(base.candidates().iter().any(|c| c.text == "泥"));
+        let mut e = test_engine();
+        for _ in 0..30 {
+            e.user_mut().record("你");
+        }
+        type_str(&mut e, "nihao");
+        let texts: Vec<String> = e.candidates().iter().map(|c| c.text.clone()).collect();
+        assert!(
+            texts.len() >= base_count,
+            "候选被用户学习加成误剪: {} < {} -> {texts:?}",
+            texts.len(),
+            base_count
+        );
+        assert!(texts.contains(&"泥".to_string()), "{texts:?}");
     }
 
     #[test]

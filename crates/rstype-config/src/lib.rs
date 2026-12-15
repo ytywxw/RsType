@@ -505,6 +505,7 @@ impl Config {
             toolbar: self.toolbar,
             associate: self.associate,
             emoji_suggest: self.emoji_suggest,
+            clipboard_history: self.clipboard_history,
             ..Options::default()
         }
     }

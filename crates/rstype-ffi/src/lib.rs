@@ -722,6 +722,31 @@ pub unsafe extern "C" fn rstype_open_v_panel(e: *mut RsEngine, which: u32) -> u3
     })
 }
 
+/// 是否启用剪贴板历史（v 工具栏）。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_clipboard_history(e: *mut RsEngine) -> u32 {
+    if e.is_null() {
+        return 0;
+    }
+    unsafe { &*e }.engine.options().clipboard_history as u32
+}
+
+/// 向剪贴板历史加入一条文本。
+/// # Safety
+/// `text` 必须是有效 UTF-8 C 字符串；同 `rstype_engine_free`。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_add_clipboard_item(e: *mut RsEngine, text: *const c_char) {
+    if e.is_null() || text.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let rs = unsafe { &mut *e };
+        let t = unsafe { CStr::from_ptr(text) }.to_string_lossy();
+        rs.engine.add_clipboard_item(&t);
+        rs.refresh();
+    }));
+}
+
 /// 保存用户词库。
 /// # Safety
 /// 同 `rstype_engine_free`。

@@ -63,6 +63,89 @@ pub fn suggest(text: &str) -> Option<&'static str> {
     best.map(|(_, e)| e)
 }
 
+const SYMBOL_SEARCH: &[(&str, &str)] = &[
+    ("逗号 douhao comma ,", "，"), ("句号 juhao period .", "。"), ("问号 wenhao question ?", "？"),
+    ("感叹号 gantanhao exclamation !", "！"), ("顿号 dunhao 、", "、"), ("分号 fenhao semicolon ;", "；"),
+    ("冒号 maohao colon :", "："), ("省略号 shengluehao ellipsis …", "…"), ("破折号 pozhehao dash", "——"),
+    ("左引号 yinhao quote", "“"), ("右引号 yinhao quote", "”"), ("单引号 danyinhao quote", "‘"),
+    ("括号 kuohao bracket paren", "（"), ("方括号 fangkuohao bracket", "【"), ("书名号 shuminghao", "《》"),
+    ("人民币 renminbi yuan money", "￥"), ("点 dian dot", "·"), ("波浪号 bolanghao tilde", "～"),
+    ("乘号 chenghao times", "×"), ("除号 chuhao divide", "÷"), ("正负号 zhengfuhao", "±"),
+    ("约等于 yuedengyu approx", "≈"), ("不等于 budengyu", "≠"), ("小于等于 xiaoyudengyu", "≤"),
+    ("大于等于 dayudengyu", "≥"), ("无穷 wuqiong infinity", "∞"), ("度 du degree", "°"),
+    ("摄氏度 sheshidu", "℃"), ("根号 genhao sqrt", "√"), ("星号 xinghao star", "★"),
+    ("箭头 jiantou arrow", "→"), ("对勾 duigou check", "✓"), ("叉号 chahao cross", "✗"),
+];
+
+const EMOJI_SEARCH: &[(&str, &str)] = &[
+    ("笑 xiao smile happy 开心", "😄"), ("哈哈 haha laugh", "😂"), ("微笑 weixiao", "😊"),
+    ("爱 ai love heart 喜欢", "😍"), ("亲亲 qinqin kiss", "😘"), ("酷 ku cool", "😎"),
+    ("思考 sikao think", "🤔"), ("睡觉 shuijiao sleep", "😴"), ("哭 ku cry sad", "😭"),
+    ("伤心 shangxin sad", "😢"), ("尴尬 gaga", "😅"), ("害羞 haixiu", "😳"),
+    ("惊讶 jingya surprise", "😱"), ("生气 shengqi angry", "😡"), ("口罩 kouzhao", "😷"),
+    ("握手 woshou handshake", "🤝"), ("赞 zan like good 厉害", "👍"), ("差 cha dislike", "👎"),
+    ("好 hao ok", "👌"), ("谢谢 xiexie thanks", "🙏"), ("鼓掌 guzhang clap", "👏"),
+    ("加油 jiayou 努力", "💪"), ("胜利 shengli victory", "✌️"), ("你好 nihao hello wave 挥手", "👋"),
+    ("心碎 xinsui", "💔"), ("庆祝 qingzhu 恭喜", "🎉"), ("生日 shengri", "🎂"), ("礼物 liwu gift", "🎁"),
+    ("玫瑰 meigui rose", "🌹"), ("花 hua flower", "🌸"), ("太阳 taiyang sun", "☀️"),
+    ("月亮 yueliang moon", "🌙"), ("星星 xingxing star", "⭐"), ("火 huo fire", "🔥"),
+    ("水 shui water", "💧"), ("雨 yu rain", "🌧️"), ("雪 xue snow", "❄️"), ("彩虹 caihong", "🌈"),
+    ("饭 fan rice food", "🍚"), ("面 mian noodle", "🍜"), ("汉堡 hanbao burger", "🍔"),
+    ("蛋糕 dangao cake", "🍰"), ("咖啡 kafei coffee", "☕"), ("茶 cha tea", "🍵"),
+    ("啤酒 pijiu beer", "🍺"), ("苹果 pingguo apple", "🍎"), ("西瓜 xigua", "🍉"),
+    ("猫 mao cat", "🐱"), ("狗 gou dog", "🐶"), ("熊猫 xiongmao panda", "🐼"), ("鱼 yu fish", "🐟"),
+    ("猪 zhu pig", "🐷"), ("兔 tu rabbit", "🐰"), ("手机 shouji phone", "📱"),
+    ("电脑 diannao computer", "💻"), ("书 shu book", "📚"), ("学习 xuexi study", "📖"),
+    ("音乐 yinyue music", "🎵"), ("电影 dianying movie", "🎬"), ("相机 xiangji camera", "📷"),
+    ("时间 shijian time 闹钟", "⏰"), ("钱 qian money", "💰"), ("红包 hongbao", "🧧"),
+    ("工作 gongzuo work", "💼"), ("家 jia home 房子", "🏠"), ("车 che car", "🚗"),
+    ("飞机 feiji plane", "✈️"), ("火车 huoche train", "🚄"), ("自行车 zixingche bike", "🚲"),
+    ("足球 zuqiu football", "⚽"), ("篮球 lanqiu basketball", "🏀"), ("游戏 youxi game", "🎮"),
+    ("灯泡 dengpao idea", "💡"), ("钥匙 yaoshi key", "🔑"), ("锁 suo lock", "🔒"),
+    ("提醒 tixing bell", "🔔"), ("正确 zhengque ok", "✅"), ("错误 cuowu no", "❌"),
+    ("警告 jinggao warning", "⚠️"), ("疑问 yiwen question", "❓"), ("感叹 gantan", "‼️"),
+    ("厉害 lihai 满分", "💯"), ("累 lei tired", "😩"), ("困 kun sleepy", "😴"),
+];
+
+fn query_matches(aliases: &str, q: &str) -> bool {
+    let q = q.to_ascii_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    aliases.split_whitespace().any(|a| {
+        let a = a.to_ascii_lowercase();
+        a == q || a.contains(&q)
+    })
+}
+
+/// 按关键词（中文/拼音/英文）搜索表情。
+pub fn search_emoji(q: &str) -> Vec<&'static str> {
+    if q.is_empty() {
+        return EMOJIS.to_vec();
+    }
+    let mut out: Vec<&'static str> = Vec::new();
+    for (aliases, em) in EMOJI_SEARCH {
+        if query_matches(aliases, q) && !out.contains(em) {
+            out.push(em);
+        }
+    }
+    out
+}
+
+/// 按关键词（中文/拼音/英文）搜索符号。
+pub fn search_symbols(q: &str) -> Vec<&'static str> {
+    if q.is_empty() {
+        return SYMBOLS.to_vec();
+    }
+    let mut out: Vec<&'static str> = Vec::new();
+    for (aliases, sym) in SYMBOL_SEARCH {
+        if query_matches(aliases, q) && !out.contains(sym) {
+            out.push(sym);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::suggest;
@@ -75,5 +158,9 @@ mod tests {
         assert_eq!(suggest("的"), None);
         assert!(!super::SYMBOLS.is_empty());
         assert!(!super::EMOJIS.is_empty());
+        assert!(super::search_emoji("xiao").contains(&"😄"));
+        assert!(super::search_emoji("开心").contains(&"😄"));
+        assert!(super::search_symbols("dunhao").contains(&"、"));
+        assert!(super::search_emoji("love").contains(&"😍"));
     }
 }

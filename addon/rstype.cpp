@@ -158,6 +158,28 @@ std::string trimAscii(const std::string &s) {
     return s.substr(a, b - a);
 }
 
+// 读取系统剪贴板文本（v 工具栏剪贴板历史，仅在启用时调用）
+std::string readClipboardText() {
+    FILE *fp = popen("xclip -selection clipboard -o 2>/dev/null", "r");
+    if (!fp) {
+        return {};
+    }
+    std::string out;
+    char buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), fp)) > 0) {
+        out.append(buf, n);
+        if (out.size() > 32768) {
+            break;
+        }
+    }
+    int rc = pclose(fp);
+    if (rc != 0 || out.empty()) {
+        return {};
+    }
+    return out;
+}
+
 std::string lowerAscii(std::string s) {
     for (auto &c : s) {
         c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -647,14 +669,10 @@ public:
     }
 
     void syncStatusAction(InputContext *ic) {
+        FCITX_UNUSED(ic);
+        // 只更新动作文本；不要在菜单点击回调里触发 StatusArea 刷新/重建，
+        // 否则 classicui 托盘菜单在下次右键时会立即被收起。
         langAction_.setShortText(english_ ? "英" : "中");
-        if (!ic) {
-            ic = instance_->mostRecentInputContext();
-        }
-        if (ic) {
-            langAction_.update(ic);
-            ic->updateUserInterface(UserInterfaceComponent::StatusArea, true);
-        }
     }
 
     void keyEvent(const InputMethodEntry &entry, KeyEvent &keyEvent) override {
@@ -800,6 +818,12 @@ public:
                 return;
             }
             uint32_t ch = static_cast<uint32_t>(std::tolower(static_cast<int>(sym)));
+            if (!composing && ch == 'v' && rstype_clipboard_history(st->engine)) {
+                std::string clip = readClipboardText();
+                if (!clip.empty()) {
+                    rstype_add_clipboard_item(st->engine, clip.c_str());
+                }
+            }
             st->lastWasDigit = false;
             applyAction(ic, st, rstype_process_char(st->engine, ch));
             keyEvent.accept();

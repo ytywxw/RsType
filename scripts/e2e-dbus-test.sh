@@ -105,5 +105,6 @@ run_case "以词定字首字"    "nihao["              --expect "你"
 run_case "以词定字尾字"    "nihao]"              --expect "好"
 run_case "v 计算器"        "v1+2*3 "             --expect "7"
 run_case "v 工具栏（符号）" "v  "                  --expect "，"
+run_case "v 关键词搜索"    "vdunhao "            --expect "、"
 echo "== 结果: $pass 通过, $fail 失败 =="
 exit $((fail > 0))

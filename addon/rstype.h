@@ -57,6 +57,8 @@ uint32_t rstype_word_char(RsEngine *e, uint32_t last);
 uint32_t rstype_forget_current(RsEngine *e);
 uint32_t rstype_start_associations(RsEngine *e);
 uint32_t rstype_open_v_panel(RsEngine *e, uint32_t which);
+uint32_t rstype_clipboard_history(RsEngine *e);
+void rstype_add_clipboard_item(RsEngine *e, const char *text);
 
 #ifdef __cplusplus
 }

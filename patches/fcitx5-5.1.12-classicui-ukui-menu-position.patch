@@ -1,0 +1,30 @@
+--- a/src/ui/classic/xcbinputwindow.cpp
++++ b/src/ui/classic/xcbinputwindow.cpp
+@@ -155,12 +155,15 @@ void XCBInputWindow::updatePosition(InputContext *inputContext) {
+     int x = 0;
+     int y = 0;
+-    if (composing && positionFrozen_ && frozenIc_ == inputContext) {
++    // ukui-menu 的搜索框首次获焦前会上报过期 cursorRect；若冻结在首次位置，
++    // 候选窗会停在错误位置。对它始终跟随 cursorRect 更新。
++    const bool allowFreeze = inputContext->program() != "ukui-menu";
++    if (composing && allowFreeze && positionFrozen_ && frozenIc_ == inputContext) {
+         // 同一次组合输入期间保持候选窗位置不变：客户端内联预编辑会随每个字母变长，
+         // 上报的 cursorRect 水平右移；若每次都跟随，候选窗会逐键向右抖动。
+         x = frozenX_;
+         y = frozenY_;
+     } else {
+         const Rect &cursorRect = inputContext->cursorRect();
+         const Rect *closestScreen = getClosestScreen(cursorRect);
+         x = calculatePositionX(cursorRect, closestScreen);
+         y = calculatePositionY(cursorRect, closestScreen);
+-        if (composing) {
++        if (composing && allowFreeze) {
+             positionFrozen_ = true;
+             frozenIc_ = inputContext;
+             frozenX_ = x;
+             frozenY_ = y;
+         } else {
+             positionFrozen_ = false;
+             frozenIc_ = nullptr;
+         }
+     }

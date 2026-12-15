@@ -82,6 +82,8 @@ pub struct Options {
     pub associate: bool,
     /// 候选中的 emoji 推荐。
     pub emoji_suggest: bool,
+    /// v 工具栏中的剪贴板历史（默认关，仅内存 20 条）。
+    pub clipboard_history: bool,
 }
 
 impl Default for Options {
@@ -102,6 +104,7 @@ impl Default for Options {
             toolbar: true,
             associate: false,
             emoji_suggest: true,
+            clipboard_history: false,
         }
     }
 }

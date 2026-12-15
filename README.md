@@ -26,6 +26,8 @@ M0 技术验证完成，v0.1 MVP 的"能日用"主干已跑通：**在银河麒�
 | 错键还原、模糊音（16 组）、以词定字 `[ ]`、忘词 `Ctrl+Delete`、日期时间/计算器、emoji 推荐、`v` 工具栏/表情面板、联想（Tab）、状态栏动作 | ✅ 已纳入 v0.1 并实现基础版 |
 | 安装包（deb）、Shift 双击互译、翻译/语音/同步等 | ⏳ 待后续里程碑（见规划文档 §9） |
 
+> 已知环境现象：重启 fcitx5 后，之前已打开的 Electron/Chromium 应用（如 WorkBuddy）可能暂时无法输入中文（客户端缓存了旧的 fcitx4 兼容层连接）；开始菜单等新启动应用正常。完全退出重开该应用即可恢复。
+
 ### 实测指标（本机 Kylin V10 SP1，词库 134 MB / 187 万中文词条 / 400 万词对）
 
 - 词库加载：约 140–200 ms（进程内缓存，整个 fcitx5 只加载一次）
@@ -44,7 +46,7 @@ M0 技术验证完成，v0.1 MVP 的"能日用"主干已跑通：**在银河麒�
   - 语料由 `scripts/fetch-corpus.sh` 获取（维基百科摘要 CC-BY-SA 样本 + SFT 中文语料 CC-BY-SA + LCCC 微博口语对话 base_train 前 128MB/约 8500 万字 + DuConv/NaturalConv/KDConv 多轮对话 + 豆瓣对话第 6–116MB/约 3100 万字 + 本地可选现代小说文本，当前约 1.44 亿汉字），**语料本身不进仓库**，只有统计结果进入 `lexicon.bin`。
   - 口语长句/短语示例（当前词库）：`qingchuli → 请处理`、`qingchuliyixia → 请处理一下`、`mingtiangaishangbanle → 明天该上班了`、`bangwochongyixiadian → 帮我充一下电`、`haimanguiyi → 还蛮诡异`、`qingshuruzhengquedeshoujihaoma → 请输入正确的手机号码`。
   - 回归评测：`scripts/eval-cases.sh` 跑 `tools/eval/cases.tsv`（93 条口语/常用短句，当前首选命中 **93/93**）。
-- **候选组织**：中英混打（拼音前缀 + 英文后缀，`woaigithub` → 我爱GitHub / 我爱github；末尾残留若是合法拼音前缀如 `kais` 的 `s`、`kaishicaid` 的 `d`，则按半成品拼音处理，不切英文）→ 整句候选（最多 3 个，分差 > 3.0 丢弃）→ 首词候选（词/单字按分数混排，冷僻候选低于最佳 9 分即裁剪；末尾半成品匹配单字额外 -2 分，让同前缀多字词优先；**单音节完整输入**如 `hui` 时不再按 16 条节点上限/裁剪逻辑截断，完整列出该音节全部同音字，`hui` 可翻页找到「绘」等 49 个字）→ 英文整词精确匹配（中文整句明显不成立时置顶并隐藏噪声整句）。
+- **候选组织**：中英混打（拼音前缀 + 英文后缀，`woaigithub` → 我爱GitHub / 我爱github；末尾残留若是合法拼音前缀如 `kais` 的 `s`、`kaishicaid` 的 `d`，则按半成品拼音处理，不切英文）→ 整句候选（最多 3 个，分差 > 3.0 丢弃）→ 首词候选（词/单字按分数混排，冷僻**词**低于最佳词候选 9 分裁剪；裁剪基准排除用户学习加成，避免常选词把其他候选整批挤掉；**单字候选不按该阈值裁剪**，输入起点词条上限 48（单音节 512），`nihao` 可翻页看到 30 个候选，`hui` 列出「绘」等 49 个同音字；末尾半成品匹配单字额外 -2 分，让同前缀多字词优先）→ 英文整词精确匹配（中文整句明显不成立时置顶并隐藏噪声整句）。
 - **用户学习**：选词/选句写入 `~/.local/share/rstype/user.tsv`（带时间衰减）；整句会同时学习其构成的词，加成强度足以让选过一次的同音词下次排第一。
 - **上文感知（上下文重排）**：同一输入框上一次上屏内容的最后一个词会作为上文（`Engine::prev_word`），下一次输入时首词/候选/整句用 `bigram(上文, 首词) + 0.15×BOS→首词` 打分（未收录不再整额回退 BOS，否则上下文形同虚设）；整句路径中不再叠加单字用户学习加成（避免「的/好/吗」等单字被选过几次后靠 5–12 分加成压过上下文 bigram），单字候选单独输入时仍保留学习加成；无上文时与原排序完全一致。插件还按应用（`program`）跨输入上下文保留上文最后词，防止 Electron/Chromium 重建 IC 丢上下文。例：先上屏「手机」再输入 `haoma` → 首选「号码」（无上文时 `haoma` 首选「好吗」、「号码」第 3）。
 
@@ -64,13 +66,13 @@ M0 技术验证完成，v0.1 MVP 的"能日用"主干已跑通：**在银河麒�
 - **忘词**：组合中 `Ctrl+Delete` 删除当前候选（及整句分词）的用户学习记录并立即落盘，之后恢复词库默认排序。
 - **日期时间 / 计算器**：`riqi` 首候选 `2026年12月15日`（另有 `2026-12-15`、`2026/12/15`），`shijian` 给出当前时间，`xingqi` 给出星期；输入 `v` 后可直接键入算式（如 `v1+2*3` → `7`，支持 `+ - * / % ( )` 与小数，空格上屏）；`DateTime`/`Calculator` 可分别关闭。
 - **emoji 推荐**：`EmojiSuggest=True`（默认开），多字词候选第三位按关键词推荐一个 emoji（如 `kaixin → 开心 / 😊`），单字不推荐；`Super+.` 直接打开表情面板。
-- **`v` 工具栏**：输入 `v` 显示「符号 / 表情 / 常用语」分类面板（空格/方向键/鼠标选择分类，数字选词上屏），选择「符号」或「表情」可翻页挑选，选「常用语」插入自定义短语；刚输入 `v` 时直接按数字或运算符进入计算器表达式。
+- **`v` 工具栏**：输入 `v` 显示「符号 / 表情 / 常用语」（启用剪贴板历史时还有「剪贴板」）分类面板（空格/方向键/鼠标选择分类，数字选词上屏）；进入「符号/表情」后继续输入字母即可按中文/拼音/英文关键词搜索（如 `vdunhao → 、`、`vxiao → 😄`）；选「常用语」插入自定义短语；`ClipboardHistory=True` 时按 `v` 会读取当前系统剪贴板，保留最近 20 条仅内存的文本历史（默认关）；刚输入 `v` 时直接按数字或运算符进入计算器表达式。
 - **联想**：`Associate=True`（默认关，设置页可开）。上屏一个词后按 `Tab` 显示基于词库词二元语法的后续词（如 `wo` 选「我」后按 `Tab` 给出「爱 / 是 / 觉得」等），数字/空格选择继续上屏，Esc 关闭。
-- **状态栏**：`ShowStatusBar=True`（默认开）。在 fcitx5 classicui 托盘状态区/菜单提供「中 / 英」切换动作并随全局中英文状态更新，托盘右键菜单可见；可在设置页关闭。
+- **状态栏**：`ShowStatusBar=True`（默认开）。在 fcitx5 classicui 托盘状态区/菜单提供「中 / 英」切换动作并随全局中英文状态更新，托盘右键菜单可见；可在设置页关闭。（切换后不再主动刷新状态区，避免 classicui 托盘菜单下次右键立即收起。）
 
 ## 设置窗口
 
-命令行运行 `rstype-settings`（或应用菜单里的「RsType 设置」，或托盘右键「配置」），卡片式简约风格，打开时居中于当前屏幕；无边框窗口 + 自绘透明标题栏（与侧栏/内容背景融为一体，可拖动，右上角最小化/关闭）；滚动区完全隐藏滚动条（滚轮/触控板滚动）；输入页新增「功能」开关（错键还原/表情推荐/日期时间/v 工具栏/计算器/联想/状态栏）与「模糊音」总开关 + 16 组独立开关；四个页面：
+命令行运行 `rstype-settings`（或应用菜单里的「RsType 设置」，或托盘右键「配置」），卡片式简约风格，打开时居中于当前屏幕；无边框窗口 + 自绘透明标题栏（与侧栏/内容背景融为一体，可拖动，右上角最小化/关闭）；滚动区完全隐藏滚动条（滚轮/触控板滚动）；输入页新增「功能」开关（错键还原/表情推荐/日期时间/v 工具栏/计算器/联想/状态栏/剪贴板历史）与「模糊音」总开关 + 16 组独立开关；四个页面：
 
 - **输入**：每页候选个数（3–9）、候选排列（横排 / 竖排）、单按 Shift 切中英（左右 Shift / 仅左 / 仅右 / 关闭）、中文标点样式（全角 / 半角）、自定义切中英快捷键、用户词频学习与「清空学习记录」；
 - **外观**：候选窗浅色 / 暗色主题切换（实时预览，写入 classicui 主题并立即下发）；
@@ -233,7 +235,7 @@ tools/e2e/       sd-bus 端到端测试客户端
 tools/eval/      排序回归评测集（cases.tsv）
 settings/        PyQt5 设置窗口（rstype-settings）
 scripts/         e2e-dbus-test.sh、eval-cases.sh、install-dev.sh、switch-desktop.sh、fetch-lexicon.sh、fetch-corpus.sh、annotate-tencent.py
-patches/         fcitx5 5.1.12 补丁（classicui 菜单指针抓取泄漏、候选窗位置冻结、fcitx4/dbus 前端 commitString 立即 flush）
+patches/         fcitx5 5.1.12 补丁（classicui 菜单指针抓取泄漏、候选窗位置冻结、ukui-menu 不冻结位置、fcitx4/dbus 前端 commitString 立即 flush）
 data/            词库快照输出目录（*.bin 不入库）
 docs/            产品规划、M0 验证报告
 ```
@@ -244,7 +246,7 @@ docs/            产品规划、M0 验证报告
 常用语：`~/.local/share/rstype/phrases.tsv`（`编码<TAB>词[<TAB>权重]`，支持 `\n` 换行、简拼匹配）。
 用户词库：`~/.local/share/rstype/user.tsv`（自动生成，30 天衰减）。
 
-当前生效的配置项：`PageSize`（3–9）、`CandidateLayout`（横排/竖排）、`ShiftToggle`（Both/Left/Right/Off）、`PunctuationStyle`（Fullwidth/Halfwidth）、`ToggleKey`（自定义切中英快捷键，空=仅 Shift）、`ThemeMode`（外观页）、`OfflineMode`（单机模式，默认 `True`）、`TypoCorrection`（错键还原，默认 `True`）、`Fuzzy` + 16 组 `Fuzzy*`（模糊音，默认总开关关）、`DateTime`/`Calculator`/`Toolbar`（默认 `True`）、`EmojiSuggest`（默认 `True`）、`Associate`（联想，默认 `False`）、`ShowStatusBar`（状态栏动作，默认 `True`）。
+当前生效的配置项：`PageSize`（3–9）、`CandidateLayout`（横排/竖排）、`ShiftToggle`（Both/Left/Right/Off）、`PunctuationStyle`（Fullwidth/Halfwidth）、`ToggleKey`（自定义切中英快捷键，空=仅 Shift）、`ThemeMode`（外观页）、`OfflineMode`（单机模式，默认 `True`）、`TypoCorrection`（错键还原，默认 `True`）、`Fuzzy` + 16 组 `Fuzzy*`（模糊音，默认总开关关）、`DateTime`/`Calculator`/`Toolbar`（默认 `True`）、`EmojiSuggest`（默认 `True`）、`Associate`（联想，默认 `False`）、`ShowStatusBar`（状态栏动作，默认 `True`）、`ClipboardHistory`（剪贴板历史，默认 `False`）。
 其余规划中的键已能读写并被保留，随着功能实现逐步生效。用户词库/配置文件均采用「写临时文件 → fsync → 原子 rename」保存，避免异常退出/断电损坏。
 
 ## 许可
