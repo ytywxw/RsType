@@ -1035,6 +1035,9 @@ class SettingsWindow(QtWidgets.QWidget):
                 ([["Shift", "Space"]],
                  "切换全角 / 半角字符模式（未组合时；开启后数字、符号、字母按全角输出）",
                  "shift space 全角 半角 字符 切换 组合键 fullwidth"),
+                ([["Shift", "字母"]],
+                 "中文状态按住 Shift 打字母直接输出大写字母；组合中会先上屏当前候选再插入大写（不切换中英文）",
+                 "shift 大写 字母 英文 组合 上屏 混输"),
             ]),
             ("组合键与功能键", [
                 ([["Ctrl", "Delete"]],

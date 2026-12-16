@@ -91,9 +91,14 @@ int main(int argc, char **argv) {
     const char *keys = argv[1];
     const char *expect[16];
     int expect_n = 0;
-    for (int i = 2; i + 1 < argc; i += 2) {
-        if (strcmp(argv[i], "--expect") == 0 && expect_n < 16) {
-            expect[expect_n++] = argv[i + 1];
+    for (int i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "--expect") == 0) {
+            while (i + 1 < argc && strncmp(argv[i + 1], "--", 2) != 0) {
+                i++;
+                if (expect_n < 16) {
+                    expect[expect_n++] = argv[i];
+                }
+            }
         }
     }
 
@@ -189,10 +194,21 @@ int main(int argc, char **argv) {
     }
 
     for (const char *p = keys; *p; p++) {
-        uint32_t kv = char_to_keysym(*p);
+        uint32_t key_state = 0;
+        char key_ch = *p;
+        if (key_ch == '~' && p[1]) {
+            /* `~x`：以 Shift 状态（KeyState::Shift = 1）发送字母 x 的大写键 */
+            p++;
+            key_ch = *p;
+            key_state = 1u;
+            if (key_ch >= 'a' && key_ch <= 'z') {
+                key_ch = (char)(key_ch - 'a' + 'A');
+            }
+        }
+        uint32_t kv = char_to_keysym(key_ch);
         sd_bus_message *kr = NULL;
         r = sd_bus_call_method(bus, kService, path, kICInterface,
-                               "ProcessKeyEvent", &e2, &kr, "uuubu", kv, 0u, 0u, 0, 0u);
+                               "ProcessKeyEvent", &e2, &kr, "uuubu", kv, 0u, key_state, 0, 0u);
         if (r < 0) {
             fprintf(stderr, "ProcessKeyEvent(%u): %s (%s / %s)\n", kv, strerror(-r), e2.name, e2.message ? e2.message : "");
             sd_bus_error_free(&e2);

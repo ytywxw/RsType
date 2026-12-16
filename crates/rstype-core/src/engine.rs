@@ -973,6 +973,11 @@ impl Engine {
         self.options.toolbar && self.input == "v"
     }
 
+    /// 当前是否处于 v 工具栏任意状态（主菜单 / 计算器 / 符号 / 表情 / 常用语 / 剪贴板面板及关键词搜索）。
+    pub fn is_v_mode(&self) -> bool {
+        self.options.toolbar && self.input.starts_with('v')
+    }
+
     pub fn backspace(&mut self) -> Action {
         if self.assoc_active {
             self.assoc_active = false;

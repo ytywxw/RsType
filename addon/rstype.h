@@ -68,6 +68,7 @@ uint32_t rstype_open_v_panel(RsEngine *e, uint32_t which);
 uint32_t rstype_clipboard_history(RsEngine *e);
 uint32_t rstype_delete_clipboard_current(RsEngine *e);
 uint32_t rstype_is_clipboard_panel(RsEngine *e);
+uint32_t rstype_is_v_mode(RsEngine *e);
 void rstype_add_clipboard_item(RsEngine *e, const char *text);
 uint32_t rstype_clear_clipboard_history(RsEngine *e);
 uint32_t rstype_toggle_pin_current(RsEngine *e);

@@ -1103,6 +1103,17 @@ pub unsafe extern "C" fn rstype_delete_clipboard_current(e: *mut RsEngine) -> u3
     })
 }
 
+/// 当前是否处于 v 工具栏任意状态（主菜单 / 计算器 / 各面板）。
+/// # Safety
+/// 同 `rstype_engine_free`。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_is_v_mode(e: *mut RsEngine) -> u32 {
+    if e.is_null() {
+        return 0;
+    }
+    unsafe { &*e }.engine.is_v_mode() as u32
+}
+
 /// 当前是否处于 v 工具栏剪贴板面板。
 /// # Safety
 /// 同 `rstype_engine_free`。

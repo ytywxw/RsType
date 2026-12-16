@@ -121,5 +121,7 @@ run_case "网格第一行上箭头收起" $'shi\x01\x02 ' --expect "是"
 run_case "全拼加首字母简拼" "haiyousm "         --expect "还有什么"
 run_case "中英夹心混打"     "yongvscodexiedaima " --expect "用vscode写代码"
 run_case "表情最近使用置顶" $'v43v4 ' --expect "😂"
+run_case "中文状态 Shift 直出大写" "~A" --expect "A"
+run_case "组合中 Shift 插入大写" "ni~Hhao " --expect "你" "H" "好"
 echo "== 结果: $pass 通过, $fail 失败 =="
 exit $((fail > 0))

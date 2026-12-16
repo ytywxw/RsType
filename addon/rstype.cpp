@@ -1263,10 +1263,26 @@ public:
         // ---- 字母 ----
         if ((sym >= FcitxKey_a && sym <= FcitxKey_z) ||
             (sym >= FcitxKey_A && sym <= FcitxKey_Z)) {
-            if (!composing && (english_ || shift)) {
-                // 英文模式或按住 Shift：直接上屏大小写字母
+            // fcitx5 的 KeyEvent 会把 Shift + 字母归一化为大写 keysym（并清掉 Shift 状态位），
+            // 所以用「keysym 是大写字母」判断用户按住 Shift（CapsLock 也会得到大写 keysym）。
+            const bool upper = (sym >= FcitxKey_A && sym <= FcitxKey_Z) || shift;
+            // 中文模式组合中按住 Shift + 字母（参考微信输入法「Shift 直出大写」）：
+            // 先把当前候选上屏（若有），再直接输出大写字母，不再折进拼音缓冲；
+            // 例如输入 ni 后按 Shift+H 得到「你H」，接着打 hao 仍可继续组词。
+            // v 工具栏（计算器 / 各面板）保持原有搜索与输入行为，不抢 Shift 字母。
+            if (composing && upper && !english_ && !rstype_is_v_mode(st->engine)) {
+                applyAction(ic, st, rstype_space(st->engine));
+                char buf[2] = {static_cast<char>(std::toupper(static_cast<unsigned char>(sym & 0xff))), '\0'};
+                ic->commitString(fullwidth_ ? fullwidthChar(static_cast<unsigned char>(buf[0]))
+                                            : std::string(buf));
+                st->lastWasDigit = false;
+                keyEvent.accept();
+                return;
+            }
+            if (!composing && (english_ || upper)) {
+                // 英文模式或按住 Shift（含 CapsLock 大写）：直接上屏大小写字母
                 char buf[2] = {static_cast<char>(sym & 0xff), '\0'};
-                if (shift) {
+                if (upper) {
                     buf[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(buf[0])));
                 }
                 ic->commitString(fullwidth_ ? fullwidthChar(static_cast<unsigned char>(buf[0]))

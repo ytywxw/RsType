@@ -634,6 +634,7 @@ fn cmd_shortcuts() -> Result<(), String> {
             ("自定义切中英", "ToggleKey：在设置 → 输入页配置，如 Ctrl+Shift+Space、Alt+A、F9"),
             ("Ctrl+Space", "fcitx5 输入法切换（中英文 / 输入法间切换）"),
             ("Shift+Space", "切换全角 / 半角字符模式（未组合时）"),
+            ("Shift+字母", "中文状态直出大写字母；组合中先上屏当前候选再插入大写（不切中英文）"),
         ]),
         ("组合键与功能键", &[
             ("Ctrl+Delete", "忘词：删除当前候选的学习记录"),
