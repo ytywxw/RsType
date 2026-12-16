@@ -25,7 +25,8 @@ M0 技术验证完成，v0.1 MVP 的"能日用"主干已跑通：**在银河麒�
 | `scripts/e2e-dbus-test.sh`：独立临时 D-Bus 总线上、经 fcitx5 portal 前端的真实端到端测试（隔离用户词库） | ✅ 16/16 通过（`cargo test --workspace` 27+3+2+1 全过、`rstype-cli demo` 16/16） |
 | `rstype-settings` 设置窗口（PyQt5 卡片式：输入 / 快捷键 / 外观 / 常用语 / 高级 / 关于，快捷键速查页可搜索，配置 JSON 导入导出、首次运行向导，保存即时生效） | ✅ 完成，已实测 |
 | 错键还原、模糊音（16 组）、以词定字 `[ ]`、忘词 `Ctrl+Delete`、日期时间/计算器、emoji 推荐、`v` 工具栏/表情面板、联想（Tab）、状态栏动作 | ✅ 已纳入 v0.1 并实现基础版 |
-| 安装包（deb）、Shift 双击互译、翻译/语音/同步等 | ⏳ 待后续里程碑（见规划文档 §9） |
+| `scripts/package-deb.sh` + `packaging/deb/`：自包含 deb（amd64/arm64，内置补丁版 fcitx5 5.1.12 运行时、插件、主题、词库、设置窗口、系统默认配置与自启动；postinst/prerm/postrm；升级保留用户数据） | ✅ 完成，已构建验证 |
+| Shift 双击互译、翻译/语音/同步等 | ⏳ 待后续里程碑（见规划文档 §9） |
 
 > 已知环境现象：重启 fcitx5 后，之前已打开的 Electron/Chromium 应用（如 WorkBuddy）可能暂时无法输入中文（客户端缓存了旧的 fcitx4 兼容层连接）；开始菜单等新启动应用正常。完全退出重开该应用即可恢复。
 
@@ -210,9 +211,47 @@ rstype-config setup
 ./scripts/e2e-dbus-test.sh
 ```
 
-系统级安装（有 root 的普通发行版）：把上面的 `CMAKE_INSTALL_PREFIX` 改为 `/usr`、
-`RSTYPE_FCITX5_ADDON_DIR=/usr/lib/<multiarch>/fcitx5`，并把 `lexicon.bin` 放到 `/usr/share/rstype/`，
-安装后在 fcitx5 配置工具里添加「RsType」即可（fcitx5 ≥ 5.1）。
+## deb 打包与安装（推荐发行/交付方式）
+
+`scripts/package-deb.sh` 生成系统级 `.deb`（`dist/rstype_<version>_<arch>.deb`，Architecture 自动取本机架构；
+arm64 包请在 arm64 机器上执行）。安装包**自包含**：包含 RsType 插件、设置窗口、`rstype-config`/`rstype-cli`、
+浅/暗主题、完整词库，以及应用了 `patches/` 补丁的 fcitx5 5.1.12 运行时（`libFcitx5Core`、classicui、
+notificationitem、dbusfrontend 与必需 addon/数据），适配 Kylin V10 这类只有 fcitx4、apt 没有可用 fcitx5 的系统。
+
+```bash
+# 前置：按上面“开发环境”步骤构建好带补丁的 fcitx5 5.1.12 到 ~/.local（提供开发文件）与词库
+./scripts/package-deb.sh
+sudo dpkg -i dist/rstype_0.1.0_amd64.deb
+# 或：sudo apt install ./dist/rstype_0.1.0_amd64.deb
+
+# 当前会话立即生效（以桌面用户执行；或注销重新登录）
+/usr/libexec/rstype/rstype-session-start
+# 打开设置 / 自检 / 快捷键速查
+rstype-settings
+rstype-config doctor
+rstype-config shortcuts
+```
+
+安装布局：`/usr/bin/{fcitx5,fcitx5-remote,rstype-settings,rstype-config,rstype-cli,fcitx5-config-qt 兼容入口}`、
+`/usr/lib/<multiarch>/fcitx5/librstype.so`、`/usr/lib/<multiarch>/libFcitx5*.so.*`、
+`/usr/share/fcitx5/{addon,inputmethod,themes}`、`/usr/share/rstype/lexicon.bin*`、
+`/usr/share/applications/rstype-settings.desktop`、`/usr/share/icons/hicolor/scalable/apps/rstype.svg`。
+
+系统默认配置（conffiles，升级保留本地修改）：
+- `/etc/xdg/fcitx5/profile`：默认组只含 `rstype`（新用户直接打中文；已有个人 profile 时由
+  `rstype-config setup` / 首次启动自动补齐，不会删除已有输入法）；
+- `/etc/xdg/fcitx5/conf/classicui.conf`：`Theme=rstype`、`DarkTheme=rstype-dark`、`UseDarkTheme=True`（跟随系统）；
+- `/etc/xdg/autostart/rstype-fcitx5.desktop`：登录后运行 `/usr/libexec/rstype/rstype-session-start`，
+  停止 fcitx4 并以内置 fcitx5 + RsType 接管桌面输入法（`RSTYPE_KEEP_FCITX4=1` 可保留 fcitx4 进程）。
+
+维护脚本：`postinst` 刷新 ldconfig / desktop / icon 缓存并打印立即启用说明；`prerm` 不强制结束正在使用的
+fcitx5（避免丢失未上屏输入）；`postrm` 清理缓存并说明用户数据保留策略。**升级/卸载不会覆盖**
+`~/.config/fcitx5`、`~/.local/share/rstype`（配置、常用语、用户词频、剪贴板历史）。卸载后注销重新登录，
+系统原有 fcitx4 自启动会恢复。
+
+> 注意：因候选网格/提示框等改动修改了 fcitx5 的 `CandidateList` ABI，`librstype.so` 必须与包内附带的
+> 补丁版 `libFcitx5Core` / `libclassicui` 搭配使用；因此 deb 声明与系统 `fcitx5` 等包冲突并内置运行时，
+> 不要与发行版 fcitx5 混装。也可用 `scripts/install-dev.sh` 继续用户级（`~/.local`）开发安装。
 
 ## 调试与评测
 
@@ -262,7 +301,8 @@ themes/          候选窗主题：rstype（浅色）/ rstype-dark（暗色）
 tools/e2e/       sd-bus 端到端测试客户端
 tools/eval/      排序回归评测集（cases.tsv）
 settings/        PyQt5 设置窗口（rstype-settings）
-scripts/         e2e-dbus-test.sh、eval-cases.sh、install-dev.sh、switch-desktop.sh、fetch-lexicon.sh、fetch-corpus.sh、annotate-tencent.py
+scripts/         e2e-dbus-test.sh、eval-cases.sh、install-dev.sh、switch-desktop.sh、package-deb.sh、fetch-lexicon.sh、fetch-corpus.sh、annotate-tencent.py
+packaging/deb/   deb 维护脚本与默认配置（postinst/prerm/postrm、profile、classicui.conf、自启动、copyright）
 patches/         fcitx5 5.1.12 补丁（classicui 菜单指针抓取泄漏、候选窗位置冻结、ukui-menu 不冻结位置、classicui 可变列网格展开/序号弱化/候选窗屏幕边界约束、CandidateList::gridColumns 接口、auxDown 多行提示、fcitx4/dbus 前端 commitString 立即 flush、notificationitem 托盘菜单打开期间不发 LayoutUpdated）
 data/            词库快照输出目录（*.bin 不入库）
 docs/            产品规划、M0 验证报告

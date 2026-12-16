@@ -1,0 +1,33 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: RsType
+Source: RsType project (local repository)
+
+Files: *
+Copyright: RsType Contributors
+License: MIT or Apache-2.0
+ Permission is hereby granted, free of charge, to any person obtaining a copy
+ of this software and associated documentation files (the "Software"), to deal
+ in the Software without restriction, including without limitation the rights
+ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ copies of the Software, and to permit persons to whom the Software is
+ furnished to do so, subject to the following conditions...
+ .
+ Licensed under the Apache License, Version 2.0 (the "License"); you may not
+ use this file except in compliance with the License. You may obtain a copy of
+ the License at http://www.apache.org/licenses/LICENSE-2.0 .
+ .
+ 完整许可文本见 /usr/share/doc/rstype/LICENSE 与仓库 LICENSE 文件。
+
+Files: usr/share/rstype/lexicon.bin*
+Copyright: rime-ice contributors and other data sources
+License: GPL-3.0 (rime-ice) and other upstream terms
+ 本包内置的词库快照由雾凇拼音 rime-ice（GPL-3.0）及项目文档列出的语料/
+ 词表构建，数据来源与许可声明见 /usr/share/doc/rstype/README.md 与
+ docs/RsType-产品需求与功能规划.md；分发时请遵守对应上游许可。
+
+Files: usr/bin/fcitx5, usr/bin/fcitx5-remote, usr/lib/*/libFcitx5*, usr/lib/*/fcitx5/*
+Copyright: Fcitx5 contributors
+License: LGPL-2.1-or-later
+ 内置的 fcitx5 5.1.12 运行时来自 fcitx5 上游，并按仓库 patches/ 下的补丁
+ 修改（候选网格接口、classicui 布局、托盘菜单、dbus 前端 flush 等）；
+ 完整许可文本见 fcitx5 上游 LICENSE。

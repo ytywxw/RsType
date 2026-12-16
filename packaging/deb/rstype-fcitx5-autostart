@@ -1,0 +1,20 @@
+#!/bin/sh
+# RsType 桌面会话启动器（由 /etc/xdg/autostart/rstype-fcitx5.desktop 调用）。
+# 以内置 fcitx5 5.1.12 + RsType 接管桌面输入法；注销后若移除本包，系统原有
+# fcitx4 自启动项会重新生效。设置 RSTYPE_KEEP_FCITX4=1 可保留 fcitx4 进程。
+export GTK_IM_MODULE="${GTK_IM_MODULE:-fcitx}"
+export QT_IM_MODULE="${QT_IM_MODULE:-fcitx}"
+export XMODIFIERS="${XMODIFIERS:-@im=fcitx}"
+export SDL_IM_MODULE="${SDL_IM_MODULE:-fcitx}"
+
+# 以当前用户写入/补齐个人 profile（保留已有其他输入法）与 rstype/classicui 配置
+if [ -x /usr/bin/rstype-config ]; then
+    /usr/bin/rstype-config setup --no-restart >/dev/null 2>&1 || true
+fi
+
+if [ "${RSTYPE_KEEP_FCITX4:-0}" != "1" ]; then
+    pkill -x fcitx >/dev/null 2>&1 || true
+fi
+pkill -x fcitx5 >/dev/null 2>&1 || true
+sleep 0.3
+exec /usr/bin/fcitx5 -r -d

@@ -573,7 +573,7 @@ mod tests {
     #[test]
     fn unknown_keys_preserved() {
         let text = "[Hotkey]\nTriggerKey=Control+space\nCustomThing=hello\n";
-        let mut c = Config::parse(text);
+        let c = Config::parse(text);
         let out = c.to_ini();
         assert!(out.contains("CustomThing=hello"));
         assert!(out.contains("[Hotkey]"));

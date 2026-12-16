@@ -1,0 +1,16 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+    remove|deconfigure)
+        # 不强制终止正在运行的 fcitx5，避免丢失用户未上屏的输入；
+        # 已打开进程会在注销/重启后消失，之后系统默认 fcitx4 自启动会恢复。
+        if [ -x /usr/bin/rstype-config ]; then
+            echo "RsType：已移除自启动项；注销重新登录后将恢复系统默认输入法。" >&2
+        fi
+        ;;
+esac
+
+#DEBHELPER#
+
+exit 0

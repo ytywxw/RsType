@@ -268,7 +268,14 @@ pub fn collect() -> (String, usize) {
     }
     // 主题模式与 classicui 配置是否一致（跟随系统依赖 UseDarkTheme=True + DarkTheme=rstype-dark）
     let theme_mode = ini_value(&conf_path, "ThemeMode").unwrap_or_else(|| "System".into());
-    let classic_conf = paths::fcitx5_config_dir().join("conf/classicui.conf");
+    let classic_conf = [
+        paths::fcitx5_config_dir().join("conf/classicui.conf"),
+        PathBuf::from("/etc/xdg/fcitx5/conf/classicui.conf"),
+        PathBuf::from("/usr/share/fcitx5/conf/classicui.conf"),
+    ]
+    .into_iter()
+    .find(|p| p.exists())
+    .unwrap_or_else(|| paths::fcitx5_config_dir().join("conf/classicui.conf"));
     let classic_theme = ini_value(&classic_conf, "Theme").unwrap_or_else(|| "rstype".into());
     let classic_dark = ini_value(&classic_conf, "DarkTheme").unwrap_or_else(|| "default-dark".into());
     let use_dark = ini_value(&classic_conf, "UseDarkTheme").unwrap_or_else(|| "False".into());
@@ -289,18 +296,34 @@ pub fn collect() -> (String, usize) {
 
     // 4) fcitx5 配置与运行状态
     let fcitx_cfg = paths::fcitx5_config_dir();
-    let profile = fcitx_cfg.join("profile");
-    if profile.exists() {
+    let user_profile = fcitx_cfg.join("profile");
+    let system_profile = [
+        PathBuf::from("/etc/xdg/fcitx5/profile"),
+        PathBuf::from("/usr/share/fcitx5/profile"),
+    ]
+    .into_iter()
+    .find(|p| p.exists());
+    let (profile_path, is_system_default) = if user_profile.exists() {
+        (Some(user_profile.clone()), false)
+    } else {
+        (system_profile, true)
+    };
+    if let Some(profile) = profile_path {
         let (has, default) = profile_has_rstype(&profile);
         if !has {
             r.warn("输入法列表", format!("{} 中没有 RsType（可运行 rstype-config setup 加入）", profile.display()));
         } else if !default {
             r.warn("输入法列表", "已包含 RsType，但 DefaultIM 不是 rstype（新窗口会先落到其他输入法）");
+        } else if is_system_default {
+            r.ok("输入法列表", format!("系统默认 profile 已包含 RsType 且为默认输入法（{}）", profile.display()));
         } else {
             r.ok("输入法列表", "profile 已包含 RsType 且为默认输入法");
         }
     } else {
-        r.warn("输入法列表", format!("{} 不存在（可运行 rstype-config setup 生成）", profile.display()));
+        r.warn(
+            "输入法列表",
+            format!("{} 不存在（可运行 rstype-config setup 生成，或检查 /etc/xdg/fcitx5/profile）", user_profile.display()),
+        );
     }
     match busctl_has_fcitx() {
         Some(true) => r.ok("运行状态", "org.fcitx.Fcitx5 已在会话总线运行"),

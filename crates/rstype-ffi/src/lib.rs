@@ -16,7 +16,7 @@ use rstype_core::lexicon::Lexicon;
 use rstype_core::paths;
 use rstype_core::syllable;
 use rstype_core::engine::ClipEntry;
-use rstype_core::{Action, CandidateKind, Engine, Phrases, UserModel};
+use rstype_core::{Action, Engine, Phrases, UserModel};
 
 const ACTION_NOT_HANDLED: u32 = 0;
 const ACTION_UPDATE: u32 = 1;
@@ -824,22 +824,6 @@ pub unsafe extern "C" fn rstype_candidate_text(e: *mut RsEngine, index: u32) -> 
         .unwrap_or(std::ptr::null())
 }
 
-/// 候选类型：0 自定义词、1 整句、2 词、3 单字。
-/// # Safety
-/// 同 `rstype_engine_free`。
-#[no_mangle]
-pub unsafe extern "C" fn rstype_candidate_kind(e: *mut RsEngine, index: u32) -> u32 {
-    if e.is_null() {
-        return 3;
-    }
-    let rs = unsafe { &*e };
-    match rs.engine.candidates().get(index as usize).map(|c| c.kind) {
-        Some(CandidateKind::Phrase) => 0,
-        Some(CandidateKind::Sentence) => 1,
-        Some(CandidateKind::Word) => 2,
-        _ => 3,
-    }
-}
 
 #[no_mangle]
 pub unsafe extern "C" fn rstype_cursor(e: *mut RsEngine) -> u32 {
@@ -1167,20 +1151,6 @@ pub unsafe extern "C" fn rstype_set_punctuation_style(e: *mut RsEngine, style: u
     rs.punctuation_style
 }
 
-/// 保存用户词库。
-/// # Safety
-/// 同 `rstype_engine_free`。
-#[no_mangle]
-pub unsafe extern "C" fn rstype_save_user(e: *mut RsEngine) -> u32 {
-    if e.is_null() {
-        return 0;
-    }
-    ffi_guard!(0, {
-        let rs = unsafe { &mut *e };
-        let ok = rs.engine.user_mut().save(&rs.user_path).is_ok();
-        ok as u32
-    })
-}
 
 #[cfg(test)]
 mod tests {

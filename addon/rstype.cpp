@@ -1064,14 +1064,14 @@ public:
         });
         instance_->userInterfaceManager().registerAction("rstype-toggle-language", &langAction_);
         instance_->userInterfaceManager().registerAction("rstype-toggle-punct", &punctAction_);
-        instance_->watchEvent(
+        (void)instance_->watchEvent(
             EventType::InputContextDestroyed, EventWatcherPhase::Default,
             [this](Event &event) {
                 auto &icEvent = static_cast<InputContextEvent &>(event);
                 states_.erase(icEvent.inputContext());
             });
         // 失焦后光标位置不可知，清空自动配对状态
-        instance_->watchEvent(
+        (void)instance_->watchEvent(
             EventType::InputContextFocusOut, EventWatcherPhase::Default,
             [this](Event &event) {
                 auto &icEvent = static_cast<InputContextEvent &>(event);

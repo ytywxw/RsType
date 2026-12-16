@@ -46,7 +46,6 @@ const char *rstype_preedit(RsEngine *e);
 uint32_t rstype_is_composing(RsEngine *e);
 uint32_t rstype_candidate_count(RsEngine *e);
 const char *rstype_candidate_text(RsEngine *e, uint32_t index);
-uint32_t rstype_candidate_kind(RsEngine *e, uint32_t index); /* 0 常用语 1 整句 2 词 3 单字 */
 uint32_t rstype_cursor(RsEngine *e);
 uint32_t rstype_page(RsEngine *e);
 uint32_t rstype_page_size(RsEngine *e);
@@ -57,7 +56,6 @@ uint32_t rstype_grid_label_index(RsEngine *e, uint32_t local_index);
 int32_t rstype_grid_row_item(RsEngine *e, uint32_t nth);
 uint32_t rstype_grid_first_row(RsEngine *e);
 uint32_t rstype_goto_page(RsEngine *e, uint32_t page);
-uint32_t rstype_save_user(RsEngine *e);
 uint32_t rstype_is_calc_mode(RsEngine *e);
 uint32_t rstype_is_v_toolbar_menu(RsEngine *e);
 uint32_t rstype_show_status_bar(RsEngine *e);

@@ -706,6 +706,10 @@ impl Engine {
             return Action::Update;
         }
         self.expanded = expanded;
+        if expanded {
+            // 网格布局只在展开时计算（常规候选条每键重算不再构造跨列/分页数据）
+            self.refresh_grid_metrics();
+        }
         if !self.candidates.is_empty() {
             self.page = self.page_of_cursor();
         } else {
@@ -1616,6 +1620,16 @@ impl Engine {
             self.normal_pages.push((start, end));
             start = end;
         }
+        if self.expanded {
+            self.refresh_grid_metrics();
+        } else {
+            self.grid_spans.clear();
+            self.grid_pages.clear();
+        }
+    }
+
+    /// 计算展开网格的跨列/分页结构（仅在展开时调用）。
+    fn refresh_grid_metrics(&mut self) {
         self.grid_cols = EXPANDED_COLS;
         self.grid_spans = self
             .candidates
@@ -2044,7 +2058,7 @@ impl Engine {
 
     fn recompute_v_panel(&mut self) {
         let mut items: Vec<String> = Vec::new();
-        let mut push = |text: &str, items: &mut Vec<String>| {
+        let push = |text: &str, items: &mut Vec<String>| {
             if !text.is_empty() && !items.iter().any(|x| x == text) {
                 items.push(text.to_string());
             }

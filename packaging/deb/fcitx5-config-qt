@@ -1,0 +1,3 @@
+#!/bin/sh
+# 托盘右键「配置」入口：直接打开 RsType 设置窗口（替代 fcitx5-configtool）
+exec /usr/bin/rstype-settings "$@"

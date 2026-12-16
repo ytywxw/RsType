@@ -146,7 +146,6 @@ struct Layout {
     node_off: usize,
     node_count: usize,
     child_off: usize,
-    child_count: usize,
     entry_off: usize,
     entry_count: usize,
     blob_off: usize,
@@ -263,7 +262,6 @@ impl Layout {
             node_off,
             node_count,
             child_off,
-            child_count,
             entry_off,
             entry_count,
             blob_off,
@@ -600,40 +598,6 @@ impl Lexicon {
         builtin_en_map().get(&key).map(|&weight| EnWord { text: key.clone(), key, weight })
     }
 
-    /// 英文前缀匹配（按权重降序，最多 limit 个）。
-    pub fn en_prefix(&self, prefix: &str, limit: usize) -> Vec<EnWord> {
-        let key = prefix.to_ascii_lowercase();
-        let kb = key.as_bytes();
-        // 二分找到第一个 key >= prefix 的位置
-        let mut lo = 0usize;
-        let mut hi = self.layout.en_count;
-        while lo < hi {
-            let mid = (lo + hi) / 2;
-            let (off, len, _) = self.en_at(mid);
-            let text = self.en_text(off, len);
-            if cmp_ascii_ci(text.as_bytes(), kb) == Ordering::Less {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        let mut out: Vec<EnWord> = Vec::new();
-        let mut i = lo;
-        while i < self.layout.en_count {
-            let (off, len, weight) = self.en_at(i);
-            let text = self.en_text(off, len);
-            let tb = text.as_bytes();
-            if tb.len() < kb.len() || !eq_ascii_ci(&tb[..kb.len()], kb) {
-                break;
-            }
-            out.push(EnWord { text: text.to_string(), key: text.to_ascii_lowercase(), weight });
-            i += 1;
-        }
-        out.sort_by(|a, b| b.weight.cmp(&a.weight).then_with(|| a.text.cmp(&b.text)));
-        out.truncate(limit);
-        out
-    }
-
     /// 常用词列表（权重最高的 900 个 1–4 字词），供联想候选按 bigram 扫描。
     fn top_words(&self) -> &[String] {
         self.top_words.get_or_init(|| {
@@ -772,9 +736,6 @@ fn cmp_ascii_ci(a: &[u8], b: &[u8]) -> Ordering {
     a.len().cmp(&b.len())
 }
 
-fn eq_ascii_ci(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.eq_ignore_ascii_case(y))
-}
 
 // ---------------------------------------------------------------------------
 // 构建器
