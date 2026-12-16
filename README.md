@@ -6,6 +6,7 @@ RsType 是一款面向 Linux 桌面的拼音输入法：**Rust 引擎**（音节
 
 - 产品规划与竞品功能清单：[`docs/RsType-产品需求与功能规划.md`](docs/RsType-产品需求与功能规划.md)
 - M0 验证报告与当前进展：[`docs/M0-验证报告与进展.md`](docs/M0-验证报告与进展.md)
+- 快捷键速查：[`docs/快捷键.md`](docs/快捷键.md)（设置窗口「快捷键」页可搜索，或终端 `rstype-config shortcuts`）
 
 ## 当前状态（v0.1-dev，2026-12-15）
 
@@ -18,11 +19,11 @@ M0 技术验证完成，v0.1 MVP 的"能日用"主干已跑通：**在银河麒�
 | `crates/rstype-config`：`rstype.conf` INI 读写（默认值 / 越界夹取 / 未知键保留） | ✅ 完成，3 个单测 |
 | `crates/rstype-ffi`：C ABI（按键 / 候选 / 预编辑 / 上屏 / 重载 / 用户词库落盘） | ✅ 完成 |
 | `crates/rstype-cli`：`type` / `demo` / `bench` / `doctor` | ✅ 完成 |
-| `rstype-config`：`doctor` 环境自检、`setup` 一键加入 fcitx5 输入法列表并重启、`reload` 重载配置、`theme` 主题模式、`check-update` 更新检查（仅提示）、`logs` 导出诊断日志（不含输入内容）、`open` 打开设置 | ✅ 完成，已实测（临时 XDG 目录） |
+| `rstype-config`：`doctor` 环境自检、`setup` 一键加入 fcitx5 输入法列表并重启、`reload` 重载配置、`theme` 主题模式、`shortcuts` 快捷键速查、`check-update` 更新检查（仅提示）、`logs` 导出诊断日志（不含输入内容）、`open` 打开设置 | ✅ 完成，已实测（临时 XDG 目录） |
 | `addon/`：fcitx5 插件（按键映射、中文标点/括号引号自动配对/数字内半角/全半角切换、自定义切中英快捷键、单按 Shift 切中英、候选条 UI、鼠标选词） | ✅ 完成，已加载运行 |
 | `themes/rstype` 与 `themes/rstype-dark`：简约浅色 / 暗色候选窗主题 | ✅ 第一版 |
 | `scripts/e2e-dbus-test.sh`：独立临时 D-Bus 总线上、经 fcitx5 portal 前端的真实端到端测试（隔离用户词库） | ✅ 16/16 通过（`cargo test --workspace` 27+3+2+1 全过、`rstype-cli demo` 16/16） |
-| `rstype-settings` 设置窗口（PyQt5 卡片式：输入 / 外观 / 常用语 / 高级 / 关于，配置 JSON 导入导出、首次运行向导，保存即时生效） | ✅ 完成，已实测 |
+| `rstype-settings` 设置窗口（PyQt5 卡片式：输入 / 快捷键 / 外观 / 常用语 / 高级 / 关于，快捷键速查页可搜索，配置 JSON 导入导出、首次运行向导，保存即时生效） | ✅ 完成，已实测 |
 | 错键还原、模糊音（16 组）、以词定字 `[ ]`、忘词 `Ctrl+Delete`、日期时间/计算器、emoji 推荐、`v` 工具栏/表情面板、联想（Tab）、状态栏动作 | ✅ 已纳入 v0.1 并实现基础版 |
 | 安装包（deb）、Shift 双击互译、翻译/语音/同步等 | ⏳ 待后续里程碑（见规划文档 §9） |
 
@@ -82,9 +83,10 @@ M0 技术验证完成，v0.1 MVP 的"能日用"主干已跑通：**在银河麒�
 
 ## 设置窗口
 
-命令行运行 `rstype-settings`（或应用菜单里的「RsType 设置」，或托盘右键「配置」），卡片式简约风格，打开时居中于当前屏幕；无边框窗口 + 自绘透明标题栏（与侧栏/内容背景融为一体，可拖动，右上角最小化/关闭）；滚动区完全隐藏滚动条（滚轮/触控板滚动）；输入页新增「功能」开关（错键还原/表情推荐/日期时间/v 工具栏/计算器/联想/状态栏/剪贴板历史）、剪贴板保留天数与「清空剪贴板历史」按钮（含本地隐私提示）及「模糊音」总开关 + 16 组独立开关；四个页面：
+命令行运行 `rstype-settings`（或应用菜单里的「RsType 设置」，或托盘右键「配置」），卡片式简约风格，打开时居中于当前屏幕；无边框窗口 + 自绘透明标题栏（与侧栏/内容背景融为一体，可拖动，右上角最小化/关闭）；滚动区完全隐藏滚动条（滚轮/触控板滚动）；输入页新增「功能」开关（错键还原/表情推荐/日期时间/v 工具栏/计算器/联想/状态栏/剪贴板历史）、剪贴板保留天数与「清空剪贴板历史」按钮（含本地隐私提示）及「模糊音」总开关 + 16 组独立开关；六个页面：
 
 - **输入**：候选排列（横排 / 竖排）、单按 Shift 切中英（左右 Shift / 仅左 / 仅右 / 关闭）、中文标点样式（全角 / 半角）、自定义切中英快捷键、用户词频学习与「清空学习记录」；（每页候选数量不再手动设置：默认最多 9 个，按候选显示宽度自动减少）
+- **快捷键**：全部可用按键速查（中英文与标点 / 输入与选词 / 候选展开网格 / v 工具栏与面板 / 计算器与快捷转换 / 联想与表情），分组卡片 + 按键徽标，支持关键词实时搜索；动态显示当前单按 Shift 模式与自定义切中英快捷键，顶部「修改按键设置」可跳到输入页；完整列表也见 `docs/快捷键.md` 或 `rstype-config shortcuts`；
 - **外观**：候选窗主题支持「跟随系统 / 浅色主题 / 暗色主题」（实时预览；跟随系统写入 `Theme=rstype`、`DarkTheme=rstype-dark`、`UseDarkTheme=True`，由 classicui 按系统深浅色自动切换）；
 - **常用语**：添加 / 删除自定义词与常用短语（编码 + 内容），保存到 `~/.local/share/rstype/phrases.tsv`，立即生效；
 - **高级**：配置备份与迁移（导出/导入 JSON：设置 + 常用语 + 可选用户词频，覆盖前保留 `.bak`；也可用 `rstype-settings --export-config <file>` / `--import-config <file>`）、重新打开首次运行向导、软件更新检查（`CheckUpdate` + `UpdateUrl`，仅提示不自动安装，方案见 `docs/自动更新方案.md`）、维护工具（环境自检/导出诊断日志/重载输入法/恢复默认设置）；
@@ -237,6 +239,7 @@ rstype-config setup
 ~/.local/bin/rstype-config logs        # 导出诊断日志（不含输入内容）
 ~/.local/bin/rstype-config reload      # 重载 rstype/classicui 配置
 ~/.local/bin/rstype-config theme auto  # 按 ThemeMode/跟随系统写入 classicui 主题配置并重载
+~/.local/bin/rstype-config shortcuts   # 终端查看快捷键速查
 ~/.local/bin/rstype-config check-update # 检查更新（需关闭单机模式并配置 UpdateUrl；仅提示不自动安装）
 ~/.local/bin/rstype-settings --export-config backup.json   # 命令行导出/导入配置备份
 ~/.local/bin/rstype-settings --import-config backup.json

@@ -551,7 +551,7 @@ class CandidatePreview(QtWidgets.QWidget):
 # 主窗口
 # ---------------------------------------------------------------------------
 
-NAV_ITEMS = [("input", "输入"), ("appearance", "外观"),
+NAV_ITEMS = [("input", "输入"), ("shortcuts", "快捷键"), ("appearance", "外观"),
              ("phrases", "常用语"), ("advanced", "高级"), ("about", "关于")]
 
 STYLE_SHEET = """
@@ -573,6 +573,10 @@ QWidget { font-family: "Noto Sans CJK SC"; font-size: 13px; color: #1F2329; }
 #rowTitle { font-size: 13px; font-weight: 500; }
 #rowDesc { font-size: 12px; color: #86909C; }
 #hint { font-size: 12px; color: #86909C; }
+#keycap { background: #F2F3F5; border: 1px solid #E5E6EB; border-radius: 5px;
+          padding: 2px 7px; font-size: 12px; font-weight: 600; color: #1F2329; }
+#keyPlus { color: #86909C; font-size: 11px; }
+#shortcutDesc { font-size: 13px; color: #1F2329; }
 #status { font-size: 12px; color: #07C160; }
 QLineEdit { background: #F7F8FA; border: 1px solid #E5E6EB; border-radius: 8px;
             padding: 7px 10px; font-size: 13px; selection-background-color: #07C160; }
@@ -792,6 +796,7 @@ class SettingsWindow(QtWidgets.QWidget):
         rl.setSpacing(12)
         self.pages = QtWidgets.QStackedWidget()
         self.pages.addWidget(self._build_input_page())
+        self.pages.addWidget(self._build_shortcuts_page())
         self.pages.addWidget(self._build_appearance_page())
         self.pages.addWidget(self._build_phrases_page())
         self.pages.addWidget(self._build_advanced_page())
@@ -909,8 +914,9 @@ class SettingsWindow(QtWidgets.QWidget):
         self._add_row(cl, "自定义切中英快捷键", "", self.edit_toggle_key)
         self._add_separator(cl)
         hint = QtWidgets.QLabel("· 切换中英文：单按 Shift、Ctrl+Space 或自定义快捷键\n"
-                                "· 选词 1–9 · 翻页 - = / ↑ ↓ / Tab · Esc 取消 · [ ] 取首尾字 · Ctrl+Delete 忘词\n"
-                                "· v 工具栏（数字选分类）· v=1+2*3 计算器 · Super+. 表情 · 上屏后 Tab 联想")
+                                "· 选词 1–9 · 翻页 - = / Tab / PgUp PgDn · Esc 取消 · [ ] 取首尾字 · Ctrl+Delete 忘词\n"
+                                "· v 工具栏（数字选分类）· v=1+2*3 计算器 · Super+. 表情 · 上屏后 Tab 联想\n"
+                                "· 完整快捷键列表见左侧「快捷键」页，可搜索")
         hint.setObjectName("hint")
         hint.setWordWrap(True)
         cl.addWidget(hint)
@@ -999,6 +1005,317 @@ class SettingsWindow(QtWidgets.QWidget):
         scroll.setWidget(inner)
         outer.addWidget(scroll)
         return page
+
+    # ---------------- 快捷键页 ----------------
+    def _shortcut_groups(self):
+        shift_map = {"Both": "左右 Shift", "Left": "仅左 Shift", "Right": "仅右 Shift", "Off": "已关闭"}
+        shift_now = shift_map.get(self.cfg.get("ShiftToggle", "Both"), "左右 Shift")
+        toggle = self.cfg.get("ToggleKey", "").strip()
+        if toggle:
+            toggle_keys = [k.strip() for k in toggle.split("+") if k.strip()] or [toggle]
+            toggle_desc = (
+                "自定义切中英快捷键（当前："
+                + " + ".join(toggle_keys)
+                + "；可在“输入”页修改，示例：Ctrl+Shift+Space、Alt+A、F9）"
+            )
+        else:
+            toggle_keys = ["未设置"]
+            toggle_desc = "自定义切中英快捷键（当前未设置；可在“输入”页填写，如 Ctrl+Shift+Space、Alt+A、F9）"
+        return [
+            ("中英文与标点", [
+                ([["Shift"]],
+                 f"单按 Shift 切换中英文（当前：{shift_now}；可在“输入”页设为左右 / 仅左 / 仅右 / 关闭）",
+                 "shift 中英 中英文 切换 英文 english"),
+                ([["Ctrl", "Space"]],
+                 "fcitx5 的输入法切换快捷键（在中英文 / 输入法之间切换）",
+                 "ctrl space fcitx5 输入法 中英 切换"),
+                ([toggle_keys], toggle_desc, "togglekey 自定义 中英 切换 快捷键"),
+                ([["Shift", "Space"]],
+                 "未组合时切换全角 / 半角字符模式（开启时数字、符号、字母按全角输出）",
+                 "shift space 全角 半角 字符 切换 fullwidth"),
+                ([["状态栏"]],
+                 "点击状态栏的「中/英」与「全角标点/半角标点」立即切换（需开启状态栏）",
+                 "状态栏 点击 中英 标点 切换 鼠标"),
+                ([["(", "["], ["{", "<"], ["\"", "'"]],
+                 "中英文模式都自动配对括号与引号（() [] {} <> “” ‘’）；光标自动停在中间，再按对应右半键跳过已补字符",
+                 "括号 引号 配对 自动 光标 居中"),
+                ([["\\"]],
+                 "中文模式输出顿号「、」",
+                 "顿号 反斜杠 backslash"),
+                ([["'"]],
+                 "组合中作隔音符（如 xi'an）；未组合时输出引号并自动配对",
+                 "隔音 隔音符 引号 单引号"),
+                ([["数字后 . , :"]],
+                 "数字后面紧跟的 . , : ; _ 保持半角（如 3.14、12:30）",
+                 "数字 半角 标点 小数点 冒号"),
+            ]),
+            ("输入与选词", [
+                ([["字母"]],
+                 "直接输入拼音：支持全拼、简拼、全拼 + 首字母混合，以及中英混打",
+                 "字母 拼音 输入 全拼 简拼 混打"),
+                ([["1 – 9"]],
+                 "选择当前页对应候选",
+                 "数字 选词 候选 选择"),
+                ([["空格"]],
+                 "上屏当前选中的候选；在 v 主菜单中确认当前分类",
+                 "空格 上屏 选词 space"),
+                ([["回车"]],
+                 "直接上屏当前输入的原始字母（选词请用空格或数字键）",
+                 "回车 enter 原始 字母 上屏"),
+                ([["退格"]],
+                 "删除上一个拼音字母；联想或 v 面板中逐字回退",
+                 "退格 backspace 删除 拼音"),
+                ([["Esc"]],
+                 "取消本次组合并关闭候选框",
+                 "esc 取消 关闭"),
+                ([["←"], ["→"]],
+                 "移动候选光标（常规候选条）",
+                 "左右 方向键 移动 候选 光标"),
+                ([["↑"]],
+                 "上一页（常规候选条）",
+                 "上箭头 上 翻页 上一页"),
+                ([["↓"]],
+                 "未展开时展开候选网格；网格内上下移动（第一行按 ↑ 收起）",
+                 "下箭头 下 展开 网格 翻页"),
+                ([["-"], ["="], ["PgUp"], ["PgDn"], ["Tab"], ["Shift", "Tab"]],
+                 "上一页 / 下一页（- 与 PgUp / Shift+Tab 上一页，= 与 PgDn / Tab 下一页）",
+                 "翻页 上一页 下一页 减号 等号 pageup pagedown tab"),
+                ([["["], ["]"]],
+                 "以词定字：取当前候选的首字 / 尾字上屏（[ 首字，] 尾字）",
+                 "以词定字 首字 尾字 方括号"),
+                ([["Ctrl", "Delete"]],
+                 "忘词：删除当前候选的学习记录并恢复词库默认排序",
+                 "忘词 删除 学习记录 ctrl delete"),
+                ([["标点键"]],
+                 "组合中按标点键：先上屏当前候选，再输出对应中文标点",
+                 "标点 上屏 顿号 逗号 句号"),
+                ([["Super", "."]],
+                 "直接打开表情面板（等同 v → 4 表情）",
+                 "super 表情 emoji 面板"),
+                ([["鼠标左键"]],
+                 "点击候选直接上屏（候选没有悬浮高亮）",
+                 "鼠标 点击 选词 上屏"),
+            ]),
+            ("候选展开网格", [
+                ([["↓"]],
+                 "未展开时按 ↓ 把候选展开为 6 列网格（长候选自动跨列，行内数量随宽度变化）",
+                 "展开 网格 候选 下箭头"),
+                ([["方向键"]],
+                 "在网格内按列位置上下左右移动选中项",
+                 "方向键 移动 网格 上下左右"),
+                ([["1 – 6"]],
+                 "选择当前选中行的第 N 个候选（只有选中行显示 1–N 序号）",
+                 "数字 选词 当前行 序号"),
+                ([["↑"]],
+                 "选中项位于第一行时按 ↑ 收起回普通候选条",
+                 "收起 网格 上箭头 第一行"),
+                ([["PgUp"], ["PgDn"], ["Tab"], ["Shift", "Tab"], ["-"], ["="]],
+                 "网格翻页",
+                 "网格 翻页 pageup pagedown tab"),
+                ([["Esc"]],
+                 "直接关闭候选框并取消本次组合",
+                 "esc 关闭 网格 取消"),
+                ([["滚轮"]],
+                 "鼠标在候选框上滚动翻页",
+                 "鼠标 滚轮 翻页 滚动"),
+            ]),
+            ("v 工具栏与面板", [
+                ([["v"]],
+                 "打开 v 工具栏：1 计算 / 2 剪贴板 / 3 常用语 / 4 表情 / 5 符号",
+                 "v 工具栏 面板 计算 剪贴板 常用语 表情 符号"),
+                ([["1 – 5"]],
+                 "在 v 主菜单选择分类（v1 进入计算器；v 后直接输入运算符也可进入计算器）",
+                 "v 分类 数字 选择 计算器"),
+                ([["字母关键词"]],
+                 "进入表情 / 符号 / 常用语 / 剪贴板面板后直接输入拼音、英文或编码搜索；v 主菜单直接输入关键词同时搜表情和符号",
+                 "搜索 关键词 面板 表情 符号 常用语 剪贴板"),
+                ([["Ctrl", "P"]],
+                 "剪贴板面板：置顶 / 取消置顶当前条目（显示 ★）",
+                 "剪贴板 置顶 取消 ctrl p"),
+                ([["Delete"]],
+                 "剪贴板面板：删除当前条目",
+                 "剪贴板 删除 当前"),
+                ([["Shift", "Delete"]],
+                 "剪贴板面板：清空全部剪贴板历史",
+                 "剪贴板 清空 全部 shift delete"),
+                ([["鼠标左键"]],
+                 "点击剪贴板 / 常用语 / 表情 / 符号条目直接上屏；图片剪贴板会自动写回并粘贴",
+                 "鼠标 点击 上屏 图片 粘贴"),
+                ([["Esc"]],
+                 "关闭面板并取消本次组合",
+                 "esc 关闭 面板"),
+            ]),
+            ("计算器与快捷转换", [
+                ([["v", "1"], ["v", "="]],
+                 "进入计算器；空表达式时显示多行使用提示框",
+                 "计算器 v1 v= 计算"),
+                ([["数字与运算符"]],
+                 "输入 + - * / % ( ) 与小数算式；Shift+= 输入加号，小键盘运算符可用",
+                 "计算 算式 运算符 加号 减号 乘除 小数"),
+                ([["sj"]],
+                 "当前日期时间候选（日期 / 时间 / 完整时间）",
+                 "时间 当前 日期 sj"),
+                ([["12.19"]],
+                 "日期转换候选（十二月十九日 / 12月19日）",
+                 "日期 转换 月 日"),
+                ([["123"]],
+                 "整数金额大小写转换（壹佰贰拾叁元整 / 一百二十三元整）",
+                 "金额 大写 小写 人民币 转换"),
+                ([["空格"], ["1 – 9"]],
+                 "上屏计算结果或转换结果",
+                 "上屏 结果 计算"),
+            ]),
+            ("联想与表情", [
+                ([["Tab"]],
+                 "上屏一个词后按 Tab 显示后续联想词（需开启联想，如选「我」后按 Tab）",
+                 "联想 tab 后续词 推荐"),
+                ([["1 – 9"], ["方向键"], ["鼠标左键"]],
+                 "在联想行中选择后续词继续上屏",
+                 "联想 选择 选词"),
+                ([["Esc"], ["退格"]],
+                 "关闭联想",
+                 "联想 关闭 esc 退格"),
+                ([["Super", "."]],
+                 "直接打开表情面板；v 表情 / 符号面板同样支持最近使用置顶与关键词搜索",
+                 "表情 符号 最近使用 搜索 super"),
+                ([["鼠标左键"]],
+                 "点击状态栏「中/英」「全/半角标点」动作立即切换",
+                 "状态栏 切换 鼠标 点击 中英 标点"),
+            ]),
+        ]
+
+    def _make_keycaps(self, keys):
+        box = QtWidgets.QWidget()
+        lay = QtWidgets.QHBoxLayout(box)
+        lay.setContentsMargins(0, 1, 0, 0)
+        lay.setSpacing(4)
+        lay.setAlignment(QtCore.Qt.AlignLeft | QtCore.Qt.AlignTop)
+        for ai, combo in enumerate(keys):
+            if ai > 0:
+                sep = QtWidgets.QLabel("/")
+                sep.setObjectName("keyPlus")
+                lay.addWidget(sep, 0, QtCore.Qt.AlignVCenter)
+            for ki, part in enumerate(combo):
+                if ki > 0:
+                    plus = QtWidgets.QLabel("+")
+                    plus.setObjectName("keyPlus")
+                    lay.addWidget(plus, 0, QtCore.Qt.AlignVCenter)
+                cap = QtWidgets.QLabel(part)
+                cap.setObjectName("keycap")
+                cap.setAlignment(QtCore.Qt.AlignCenter)
+                lay.addWidget(cap, 0, QtCore.Qt.AlignVCenter)
+        return box
+
+    def _build_shortcuts_page(self):
+        page = QtWidgets.QWidget()
+        outer = QtWidgets.QVBoxLayout(page)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        scroll = HiddenScrollArea()
+        scroll.setWidgetResizable(True)
+        inner = QtWidgets.QWidget()
+        inner.setObjectName("scrollHost")
+        lay = QtWidgets.QVBoxLayout(inner)
+        lay.setContentsMargins(0, 0, 6, 0)
+        lay.setSpacing(14)
+        header, _hl = self._page_header("快捷键", "所有可用按键速查，支持搜索；部分按键可在「输入」页自定义")
+        lay.addWidget(header)
+
+        bar = QtWidgets.QHBoxLayout()
+        bar.setSpacing(10)
+        self.edit_shortcut_search = QtWidgets.QLineEdit()
+        self.edit_shortcut_search.setPlaceholderText("搜索快捷键或功能，例如：Ctrl、翻页、剪贴板、表情")
+        self.edit_shortcut_search.setClearButtonEnabled(True)
+        self.edit_shortcut_search.textChanged.connect(self._filter_shortcuts)
+        bar.addWidget(self.edit_shortcut_search, 1)
+        btn_input = QtWidgets.QPushButton("修改按键设置")
+        btn_input.setObjectName("ghost")
+        btn_input.setCursor(QtCore.Qt.PointingHandCursor)
+        btn_input.clicked.connect(lambda: self._switch_page(0))
+        bar.addWidget(btn_input)
+        lay.addLayout(bar)
+
+        self.shortcut_container = QtWidgets.QWidget()
+        self.shortcut_layout = QtWidgets.QVBoxLayout(self.shortcut_container)
+        self.shortcut_layout.setContentsMargins(0, 0, 0, 0)
+        self.shortcut_layout.setSpacing(14)
+        lay.addWidget(self.shortcut_container)
+
+        self.shortcut_empty = QtWidgets.QLabel("没有匹配的快捷键，换个关键词试试。")
+        self.shortcut_empty.setObjectName("hint")
+        self.shortcut_empty.setAlignment(QtCore.Qt.AlignCenter)
+        self.shortcut_empty.setVisible(False)
+        lay.addWidget(self.shortcut_empty)
+
+        lay.addStretch(1)
+        scroll.setWidget(inner)
+        outer.addWidget(scroll)
+        self._shortcut_rows = []
+        self._shortcut_cards = []
+        self._populate_shortcuts()
+        return page
+
+    def _populate_shortcuts(self):
+        while self.shortcut_layout.count():
+            item = self.shortcut_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+        self._shortcut_rows = []
+        self._shortcut_cards = []
+        self.cfg = load_settings()
+        for title, entries in self._shortcut_groups():
+            card = QtWidgets.QFrame()
+            card.setObjectName("card")
+            cl = QtWidgets.QVBoxLayout(card)
+            cl.setContentsMargins(20, 16, 20, 16)
+            cl.setSpacing(10)
+            ct = QtWidgets.QLabel(title)
+            ct.setObjectName("cardTitle")
+            cl.addWidget(ct)
+            rows = []
+            for keys, desc, keywords in entries:
+                row = QtWidgets.QWidget()
+                rl = QtWidgets.QHBoxLayout(row)
+                rl.setContentsMargins(0, 0, 0, 0)
+                rl.setSpacing(14)
+                key_box = self._make_keycaps(keys)
+                key_box.setFixedWidth(214)
+                desc_lbl = QtWidgets.QLabel(desc)
+                desc_lbl.setObjectName("shortcutDesc")
+                desc_lbl.setWordWrap(True)
+                desc_lbl.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Preferred)
+                rl.addWidget(key_box, 0, QtCore.Qt.AlignTop)
+                rl.addWidget(desc_lbl, 1)
+                cl.addWidget(row)
+                combo_text = " ".join("+".join(c) for c in keys)
+                hay = f"{combo_text} {desc} {keywords}".lower()
+                self._shortcut_rows.append((row, card, hay))
+                rows.append(row)
+            self.shortcut_layout.addWidget(card)
+            self._shortcut_cards.append((card, rows))
+
+    def _refresh_shortcuts(self):
+        if not hasattr(self, "shortcut_layout"):
+            return
+        self._populate_shortcuts()
+        self._filter_shortcuts()
+
+    def _filter_shortcuts(self):
+        if not hasattr(self, "edit_shortcut_search"):
+            return
+        q = self.edit_shortcut_search.text().strip().lower()
+        terms = [t for t in q.split() if t]
+        visible = 0
+        for row, _card, hay in self._shortcut_rows:
+            ok = all(t in hay for t in terms)
+            row.setVisible(ok)
+            if ok:
+                visible += 1
+        for card, rows in self._shortcut_cards:
+            card.setVisible(any(not r.isHidden() for r in rows))
+        self.shortcut_empty.setVisible(visible == 0)
 
     # ---------------- 外观页 ----------------
     def _build_appearance_page(self):
@@ -1297,11 +1614,13 @@ class SettingsWindow(QtWidgets.QWidget):
             b.setChecked(i == idx)
         if idx == 0:
             self._refresh_learn_count()
-        elif idx == 2:
-            self._refresh_phrase_list()
+        elif idx == 1:
+            self._refresh_shortcuts()
         elif idx == 3:
-            self._refresh_advanced()
+            self._refresh_phrase_list()
         elif idx == 4:
+            self._refresh_advanced()
+        elif idx == 5:
             self._refresh_about()
 
     def _toast(self, msg):
@@ -1318,6 +1637,8 @@ class SettingsWindow(QtWidgets.QWidget):
         self.seg_shift.set_current(shift_map.get(self.cfg.get("ShiftToggle", "Both"), 0))
         self.seg_punct.set_current(1 if self.cfg.get("PunctuationStyle", "Fullwidth") == "Halfwidth" else 0)
         self.edit_toggle_key.setText(self.cfg.get("ToggleKey", ""))
+        if hasattr(self, "shortcut_layout"):
+            self._refresh_shortcuts()
 
         mode = self.cfg.get("ThemeMode", "System")
         if mode not in ("System", "Light", "Dark"):

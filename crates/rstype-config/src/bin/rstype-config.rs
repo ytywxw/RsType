@@ -4,6 +4,7 @@
 //!   rstype-config doctor
 //!   rstype-config setup [--no-restart]
 //!   rstype-config reload
+//!   rstype-config shortcuts
 //!   rstype-config logs
 //!   rstype-config open
 
@@ -613,6 +614,99 @@ fn cmd_check_update(url_arg: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_shortcuts() -> Result<(), String> {
+    let conf = paths::fcitx5_config_dir().join("conf/rstype.conf");
+    let cfg = Config::load(&conf);
+    let shift = match cfg.shift_toggle {
+        rstype_config::ShiftToggle::Both => "左右 Shift",
+        rstype_config::ShiftToggle::Left => "仅左 Shift",
+        rstype_config::ShiftToggle::Right => "仅右 Shift",
+        rstype_config::ShiftToggle::Off => "已关闭",
+    };
+    let toggle = if cfg.toggle_key.trim().is_empty() {
+        "未设置（在设置 → 输入页填写，如 Ctrl+Shift+Space、Alt+A、F9）".to_string()
+    } else {
+        cfg.toggle_key.trim().to_string()
+    };
+    let sections: &[(&str, &[(&str, &str)])] = &[
+        ("中英文与标点", &[
+            ("单按 Shift", "切换中英文"),
+            ("Ctrl+Space", "fcitx5 输入法切换（中英文 / 输入法间切换）"),
+            ("自定义切中英", "在设置 → 输入页配置 ToggleKey"),
+            ("Shift+Space", "切换全角 / 半角字符模式（未组合时）"),
+            ("状态栏「中/英」「全/半角标点」", "鼠标点击立即切换（需开启状态栏）"),
+            ("( [ { < \" '", "中英文自动配对括号引号，光标停在中间；再按右半键跳过"),
+            ("\\", "中文模式输出顿号「、」"),
+            ("'", "组合中作隔音符（xi'an）；未组合时输出引号并配对"),
+            ("数字后 . , : ; _", "保持半角（3.14、12:30）"),
+        ]),
+        ("输入与选词", &[
+            ("字母", "全拼 / 简拼 / 全拼+首字母 / 中英混打"),
+            ("1 – 9", "选择当前页对应候选"),
+            ("空格", "上屏当前选中候选（v 主菜单中确认分类）"),
+            ("回车", "直接上屏原始输入字母（不选词）"),
+            ("退格", "删除上一个拼音字母 / 回退联想"),
+            ("Esc", "取消本次组合并关闭候选框"),
+            ("← / →", "移动候选光标"),
+            ("↑", "上一页（常规候选条）"),
+            ("↓", "展开候选网格（未展开时）；网格内上下移动"),
+            ("- = / PgUp PgDn / Tab Shift+Tab", "上一页 / 下一页"),
+            ("[ / ]", "以词定字：当前候选首字 / 尾字上屏"),
+            ("Ctrl+Delete", "忘词：删除当前候选学习记录"),
+            ("标点键", "组合中先上屏当前候选，再输出中文标点"),
+            ("Super+.", "直接打开表情面板"),
+            ("鼠标左键", "点击候选直接上屏（无悬浮高亮）"),
+        ]),
+        ("候选展开网格", &[
+            ("↓", "展开为 6 列网格（长候选自动跨列）"),
+            ("方向键", "在网格内上下左右移动"),
+            ("1 – 6", "选择当前选中行第 N 个候选（仅选中行显示序号）"),
+            ("↑（第一行）", "收起网格回普通候选条"),
+            ("PgUp PgDn / Tab / - =", "网格翻页"),
+            ("Esc", "直接关闭候选框并取消组合"),
+            ("滚轮", "在候选框上滚动翻页"),
+        ]),
+        ("v 工具栏与面板", &[
+            ("v", "打开 v 工具栏：1 计算 / 2 剪贴板 / 3 常用语 / 4 表情 / 5 符号"),
+            ("1 – 5", "在 v 主菜单选择分类（v1 进入计算器）"),
+            ("字母关键词", "进入面板后直接输入拼音 / 英文 / 编码搜索；v 主菜单直接输入关键词搜表情和符号"),
+            ("Ctrl+P", "剪贴板面板：置顶 / 取消置顶（★）"),
+            ("Delete", "剪贴板面板：删除当前条目"),
+            ("Shift+Delete", "剪贴板面板：清空全部历史"),
+            ("Esc", "关闭面板并取消本次组合"),
+        ]),
+        ("计算器与快捷转换（v 工具栏）", &[
+            ("v1 / v=", "进入计算器，空表达式显示提示框"),
+            ("数字与 + - * / % ( ) .", "输入算式；Shift+= 输入加号，小键盘运算符可用"),
+            ("sj", "当前日期时间"),
+            ("12.19", "日期转换（十二月十九日 / 12月19日）"),
+            ("123", "金额大小写（壹佰贰拾叁元整 / 一百二十三元整）"),
+            ("空格 / 1 – 9", "上屏计算结果或转换结果"),
+        ]),
+        ("联想与表情", &[
+            ("Tab（上屏后）", "显示后续联想词（需开启联想）"),
+            ("1 – 9 / 方向键 / 鼠标左键", "选择联想词继续上屏"),
+            ("Esc / 退格", "关闭联想"),
+            ("Super+.", "直接打开表情面板；v 表情 / 符号面板支持最近使用置顶与搜索"),
+        ]),
+    ];
+    fn display_width(s: &str) -> usize {
+        s.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum()
+    }
+    println!("RsType 快捷键速查（设置窗口左侧「快捷键」页支持搜索）\n");
+    for (title, entries) in sections {
+        println!("【{title}】");
+        for (keys, desc) in *entries {
+            let pad = 34usize.saturating_sub(display_width(keys)).max(1);
+            println!("  {keys}{}{desc}", " ".repeat(pad));
+        }
+        println!();
+    }
+    println!("当前配置：单按 Shift = {shift}；自定义切中英 = {toggle}");
+    println!("更多设置：rstype-settings（或运行 rstype-config open）");
+    Ok(())
+}
+
 fn cmd_open() -> Result<(), String> {
     let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from));
     if let Some(dir) = exe_dir {
@@ -638,6 +732,7 @@ fn main() -> ExitCode {
         "setup" => cmd_setup(args.iter().any(|a| a == "--no-restart")),
         "reload" => cmd_reload(),
         "theme" => cmd_theme(args.get(1).map(|s| s.as_str())),
+        "shortcuts" | "keys" => cmd_shortcuts(),
         "check-update" => {
             let url = args.iter().position(|a| a == "--url").and_then(|i| args.get(i + 1));
             cmd_check_update(url.map(|s| s.as_str()))
@@ -649,7 +744,7 @@ fn main() -> ExitCode {
             Ok(())
         }
         _ => {
-            eprintln!("用法:\n  rstype-config doctor\n  rstype-config setup [--no-restart]\n  rstype-config reload\n  rstype-config theme [auto|light|dark]\n  rstype-config check-update [--url URL]\n  rstype-config logs\n  rstype-config open");
+            eprintln!("用法:\n  rstype-config doctor\n  rstype-config setup [--no-restart]\n  rstype-config reload\n  rstype-config theme [auto|light|dark]\n  rstype-config shortcuts\n  rstype-config check-update [--url URL]\n  rstype-config logs\n  rstype-config open");
             return ExitCode::FAILURE;
         }
     };
