@@ -2,7 +2,7 @@
 
 > 像微信输入法一样顺手、安静的 Linux 中文输入法（fcitx5 + Rust）
 
-RsType 是一款面向 Linux 桌面的拼音输入法：**Rust 引擎**（音节切分 / 词库 / 整句解码 / 候选组织 / 用户学习）+ **fcitx5 薄插件**（C++）+ **简约候选窗主题**。本地优先、默认不联网、无账号、无广告。
+RsType 是一款面向 Linux 桌面的拼音输入法：**Rust 引擎**（音节切分 / 词库 / 整句解码 / 候选组织 / 用户学习）+ **fcitx5 薄插件**（C++）+ **简约候选窗主题**。本地优先、无账号、无广告；仅自动更新检查会按更新源联网（可在设置中关闭）。
 
 - 产品规划与竞品功能清单：[`docs/RsType-产品需求与功能规划.md`](docs/RsType-产品需求与功能规划.md)
 - M0 验证报告与当前进展：[`docs/M0-验证报告与进展.md`](docs/M0-验证报告与进展.md)
@@ -19,8 +19,8 @@ M0 技术验证完成，v0.1 MVP 的"能日用"主干已跑通：**在银河麒�
 | `crates/rstype-config`：`rstype.conf` INI 读写（默认值 / 越界夹取 / 未知键保留） | ✅ 完成，3 个单测 |
 | `crates/rstype-ffi`：C ABI（按键 / 候选 / 预编辑 / 上屏 / 重载 / 用户词库落盘） | ✅ 完成 |
 | `crates/rstype-cli`：`type` / `demo` / `bench` / `doctor` | ✅ 完成 |
-| `rstype-config`：`doctor` 环境自检、`setup` 一键加入 fcitx5 输入法列表并重启、`reload` 重载配置、`theme` 主题模式、`shortcuts` 快捷键速查、`check-update` 更新检查（仅提示）、`logs` 导出诊断日志（不含输入内容）、`open` 打开设置 | ✅ 完成，已实测（临时 XDG 目录） |
-| `addon/`：fcitx5 插件（按键映射、中文标点/括号引号自动配对/数字内半角/全半角切换、自定义切中英快捷键、单按 Shift 切中英、候选条 UI、鼠标选词） | ✅ 完成，已加载运行 |
+| `rstype-config`：`doctor` 环境自检、`setup` 一键加入 fcitx5 输入法列表并重启、`reload` 重载配置、`theme` 主题模式、`shortcuts` 快捷键速查、`check-update` 检查更新（支持 `--auto` 后台每日一次/`--notify` 桌面提醒/`--json`）、`update [--install]` 下载校验 SHA256 并授权安装、`logs` 导出诊断日志（不含输入内容）、`open` 打开设置 | ✅ 完成，已实测（临时 XDG 目录） |
+| `addon/`：fcitx5 插件（按键映射、中文标点/括号引号自动配对/数字内半角/全半角切换、单按 Shift 切中英、候选条 UI、鼠标选词） | ✅ 完成，已加载运行 |
 | `themes/rstype` 与 `themes/rstype-dark`：简约浅色 / 暗色候选窗主题 | ✅ 第一版 |
 | `scripts/e2e-dbus-test.sh`：独立临时 D-Bus 总线上、经 fcitx5 portal 前端的真实端到端测试（隔离用户词库） | ✅ 16/16 通过（`cargo test --workspace` 27+3+2+1 全过、`rstype-cli demo` 16/16） |
 | `rstype-settings` 设置窗口（PyQt5 卡片式：输入 / 快捷键 / 外观 / 常用语 / 高级 / 关于，快捷键速查页可搜索，配置 JSON 导入导出、首次运行向导，保存即时生效） | ✅ 完成，已实测 |
@@ -40,6 +40,10 @@ M0 技术验证完成，v0.1 MVP 的"能日用"主干已跑通：**在银河麒�
 - 2026-12-15 中英混打/半成品修复：末尾残留是未打完的拼音前缀时不再切成英文后缀（`kais → 开始` 不再变「咯is」，`kaishicaid → 开始菜单` 不再变「开始才ID」）；末尾半成品匹配单字加额外惩罚，让同前缀的双字词优先（`开始菜单` 优于 `开始才打`）。
 - 2026-12-16 持续调优：支持「拼音 + 英文 + 拼音」夹心混打（`yongvscodexiedaima → 用vscode写代码`、`dakaigithubkanxiangmu → 打开GitHub看项目`），补充内置缺失常见英文词（vscode/chatgpt 等）；v 面板空剪贴板/空常用语改为 auxDown 提示框（不再生成不可提交占位），常用语按权重排序、剪贴板支持 `Delete` 删除当前条目与 `Shift+Delete` 清空、表情/符号记录最近使用并置顶、面板去重；联想改为按 Tab 时延迟计算，并新增 `lexicon.bin.topwords` 旁路缓存使首次联想由约 120ms 降至约 10ms（`rstype-cli top-words` 可预生成）；设置窗口新增高级页、JSON 配置导入导出与首次运行向导；新增更新检查 `rstype-config check-update` 与 `docs/自动更新方案.md`。
 - 2026-12-16 准确率与性能：评测集扩到 189 条（新增长句、全拼+首字母简拼、中英混打、品牌/多音词与缩写；孤立同音/缩写歧义允许可接受候选集合），首选命中 186/189；修复中英混打优先取最长已知英文后缀（`fasongemail→发送email`、`chongqinginx→重启Nginx`）、错键还原不再误伤缩写/半成品（`sj/dn/hd` 不再被还原成「死/嗯/和」，`wzaikaihui→我在开会`、`woxuyaobz→我需要帮助`）、混拼+尾部声母单字过滤（`xianzaichufb→现在出发吧`）与末尾半成品单字的上下文加权（`womashangd→我马上到`）。词库改为 `mmap` 零拷贝加载。
+- 2026-12-17 更新机制：固定设置窗口尺寸（按可用工作区/缩放率自适应，不随页面内容变化）；更新源内置为 GitHub Releases `update-<arch>.json`，设置界面移除用户填写更新源；移除「单机模式」（`OfflineMode`）配置与界面；自动更新对齐微信输入法/WowType：插件在 fcitx5 启动约 8 秒后后台执行 `rstype-config check-update --auto --notify`（每天最多一次，失败约 1 小时后重试，同一版本只桌面通知一次；`RSTYPE_NO_UPDATE_CHECK=1` 可禁用），状态缓存到 `~/.cache/rstype/update-state.json`；设置窗口「高级 → 自动更新」显示当前版本/检查结果/更新说明，发现新版本可确认后一键「下载并安装」（`update --install`：下载到 `~/.cache/rstype/updates/`、强制校验 SHA256、`pkexec apt-get install` 授权安装并重启 fcitx5）；手动「检查更新」不受自动关闭与频率限制；
+- 2026-12-17 界面与词库弹窗：移除自造「自定义切中英快捷键」（`ToggleKey`）及 FFI/插件拦截，切中英统一用单按 Shift 与 fcitx5 全局快捷键，减少与系统组合键冲突（C ABI 升至 v3）；个人词库弹窗改为自绘圆角窗口 + 模型/视图 + 搜索防抖（948 条全量刷新 2.4s → 约 10ms，删除不再卡顿，重载插件改为后台不阻塞）；个人词库与清空/导入/恢复默认/清空学习等确认弹窗全部改为自绘圆角弹窗（仅系统文件选择器保留原生对话框）；设置窗口右侧底部不再常驻空白条；
+- 2026-12-17 自学习与候选窗：`UserModel` 支持两次确认、停用词过滤、首字母缩写召回、跳过降权与跨天衰减，设置窗口新增「管理个人词库…」（搜索/逐条删除/清空）；classicui 横排候选条恢复微信式固定宽度（约 22 个行高）并均匀分布候选，仅单候选页收缩至内容宽避免大片空白；环境自检/诊断日志/检查更新改用与设置窗口一致的自绘圆角结果窗口；设置窗口页头固定、收紧顶部留白（后改为固定 920×640 基准并按可用屏幕等比缩放）。
+- 2026-12-17 设置界面组件化与排版：抽取自绘通用组件 `apply_round_mask` / `make_title_close` / `make_button` / `make_card` / `FramedDialog`，`ResultDialog`、`ConfirmDialog`、`UserLexiconDialog`、`FirstRunWizard` 全部复用同一圆角遮罩、标题关闭按钮与拖动逻辑；修复打开设置误显示「下载并安装」——更新缓存需来自 http/https 更新源且版本严格高于当前版本才展示，Rust `UpdateState` 新增 `source` 字段记录清单来源，本地测试残留自动忽略；各页统一页头副标题/卡片间距，输入页功能与模糊音复选分列等宽、用户词频按钮独立成行，高级页重排自动更新卡片（状态与操作分行），关于页目录按钮移入文件卡片。
 - 2026-12-15 按键与标点细节：中文括号/引号自动配对（按左半自动补右半并居中光标，再按右半跳过已补字符，支持嵌套）、数字内 `.,:` 保持半角、`PunctuationStyle=Halfwidth` 半角标点、Shift+Space 全半角字符切换、翻页扩展（`- =`、`↑ ↓`、`PgUp/PgDn`、`Tab/Shift+Tab`）、自定义切中英快捷键（`ToggleKey`）、选前缀候选保留剩余拼音继续选词（分段上屏）；设置窗口居中打开并新增标点样式/快捷键配置，托盘右键「配置」通过同目录 `fcitx5-config-qt` 包装打开 RsType 设置。
 
 ## 候选排序与语言模型
@@ -50,13 +54,13 @@ M0 技术验证完成，v0.1 MVP 的"能日用"主干已跑通：**在银河麒�
   - 语料由 `scripts/fetch-corpus.sh` 获取（维基百科摘要 CC-BY-SA 样本 + SFT 中文语料 CC-BY-SA + LCCC 微博口语对话 base_train 前 128MB/约 8500 万字 + DuConv/NaturalConv/KDConv 多轮对话 + 豆瓣对话第 6–116MB/约 3100 万字 + 本地可选现代小说文本，当前约 1.44 亿汉字），**语料本身不进仓库**，只有统计结果进入 `lexicon.bin`。
   - 口语长句/短语示例（当前词库）：`qingchuli → 请处理`、`qingchuliyixia → 请处理一下`、`mingtiangaishangbanle → 明天该上班了`、`bangwochongyixiadian → 帮我充一下电`、`haimanguiyi → 还蛮诡异`、`qingshuruzhengquedeshoujihaoma → 请输入正确的手机号码`。
   - 回归评测：`scripts/eval-cases.sh` 跑 `tools/eval/cases.tsv`（189 条：口语/长句/简拼/中英混打/多音词/品牌；当前首选命中 **186/189**，剩余 3 条为孤立同音/词频与长句上下文个例：`登录/登陆`、`会议/回忆`、`在/再`）。
-- **候选组织**：中英混打（拼音前缀 + 英文后缀，`woaigithub` → 我爱GitHub / 我爱github；末尾残留若是合法拼音前缀如 `kais` 的 `s`、`kaishicaid` 的 `d`，则按半成品拼音处理，不切英文）→ 整句候选（最多 3 个，分差 > 3.0 丢弃）→ 首词候选（词/单字按分数混排，冷僻**词**低于最佳词候选 9 分裁剪；裁剪基准排除用户学习加成，避免常选词把其他候选整批挤掉；**单字候选不按该阈值裁剪**，输入起点词条上限 48（单音节 512），`nihao` 可翻页看到 30 个候选；**每页默认最多显示 9 个候选**，按候选显示宽度（中文=1、ASCII≈0.55）自动减少每页数量（如长句/长剪贴板 1–4 个），候选框最大宽度约 30 个汉字宽，不再提供候选数量设置项；`hui` 列出「绘」等 49 个同音字；末尾半成品匹配单字额外 -2 分，让同前缀多字词优先）→ 英文整词精确匹配（中文整句明显不成立时置顶并隐藏噪声整句；但输入能完整解释为拼音或末尾是半成品拼音时禁止英文置顶，如 `rug = ru + g → 如果` 不会让英文词 `rug` 排第一）。
-- **用户学习**：选词/选句写入 `~/.local/share/rstype/user.tsv`（带时间衰减）；整句会同时学习其构成的词，加成强度足以让选过一次的同音词下次排第一。
+- **候选组织**：中英混打（拼音前缀 + 英文后缀，`woaigithub` → 我爱GitHub / 我爱github；末尾残留若是合法拼音前缀如 `kais` 的 `s`、`hais` 的 `s`、`kaishicaid` 的 `d`，则按半成品拼音处理，不切英文，且两字母英文词如 `is` 不会抢走拼音候选）；单音节输入（如 `nei`）在单字之后补充以该音节开头的常用多字词（`nei` → 内/馁/哪/内容/内部/内心…）→ 整句候选（最多 3 个，分差 > 3.0 丢弃）→ 首词候选（词/单字按分数混排，冷僻**词**低于最佳词候选 9 分裁剪；裁剪基准排除用户学习加成，避免常选词把其他候选整批挤掉；**单字候选不按该阈值裁剪**，输入起点词条上限 48（单音节 512），`nihao` 可翻页看到 30 个候选；**每页默认最多显示 9 个候选**，按候选显示宽度（中文=1、ASCII≈0.55）自动减少每页数量（如长句/长剪贴板 1–4 个），候选框最大宽度约 30 个汉字宽，不再提供候选数量设置项；`hui` 列出「绘」等 49 个同音字；末尾半成品匹配单字额外 -2 分，让同前缀多字词优先）→ 英文整词精确匹配（中文整句明显不成立时置顶并隐藏噪声整句；但输入能完整解释为拼音或末尾是半成品拼音时禁止英文置顶，如 `rug = ru + g → 如果` 不会让英文词 `rug` 排第一）。
+- **用户学习**：选词/选句写入 `~/.local/share/rstype/user.tsv`（30 天半衰期时间衰减，并记录拼音列）；整句会同时学习其构成的词，加成强度足以让选过一次的同音词下次排第一。支持**自动成词与自学新词**：同一次组合里分段上屏的片段（如 `chandao` 先选「禅」再选「道」）或短时间内连续选两个单字，会合成 2–8 字新词并记住拼音；词库外的新词采用**两次确认**（首次进入待确认缓冲，`user.tsv` 以 `pN` 列保存，重复出现两次才转为正式用户词），并过滤纯虚词/纯叠字组合。已确认新词支持**完整拼音精确召回**与**首字母缩写召回**（如 `cd → 禅道`）；完整拼音/缩写命中时若用户跳过了已学候选会触发**负反馈降权**。设置窗口「输入 → 用户词频学习 → 管理个人词库…」可搜索、查看、逐条删除或清空个人词库；自定义词/新词也可在常用语页手动添加。
 - **上文感知（上下文重排）**：同一输入框上一次上屏内容的最后一个词会作为上文（`Engine::prev_word`），下一次输入时首词/候选/整句用 `bigram(上文, 首词) + 0.15×BOS→首词` 打分（未收录不再整额回退 BOS，否则上下文形同虚设）；整句路径中不再叠加单字用户学习加成（避免「的/好/吗」等单字被选过几次后靠 5–12 分加成压过上下文 bigram），单字候选单独输入时仍保留学习加成；无上文时与原排序完全一致。插件还按应用（`program`）跨输入上下文保留上文最后词，防止 Electron/Chromium 重建 IC 丢上下文。例：先上屏「手机」再输入 `haoma` → 首选「号码」（无上文时 `haoma` 首选「好吗」、「号码」第 3）。
 
 ## 按键与标点
 
-- **中英文**：**中英文状态是全局的**（所有应用/输入框共享，任一应用单按 Shift 或自定义快捷键切换后，其他应用包括开始菜单立即同步）。切换方式可配：单按 Shift（左右 / 仅左 / 仅右 / 关闭，设置窗口输入页）；`ToggleKey` 自定义快捷键（如 `Ctrl+Shift+Space`、`Alt+A`、`F9`）；fcitx5 全局 `Ctrl+Space` 仍可用。中文状态按住 **Shift + 字母** 直接输出大写字母（对齐微信输入法 Shift 直出大写）：未组合时直接上屏大写；组合中先上屏当前候选再插入大写字母，不切到英文状态，随后仍可继续打拼音（如 `shi` + Shift+H + `hao` 空格 → `是H好`）。
+- **中英文**：**中英文状态是全局的**（所有应用/输入框共享，任一应用单按 Shift 切换后，其他应用包括开始菜单立即同步）。切换方式可配：单按 Shift（左右 / 仅左 / 仅右 / 关闭，设置窗口输入页）；fcitx5 全局快捷键（默认 `Ctrl+Space`，可在 fcitx5 配置中修改）。RsType 不再自造组合键，避免与系统快捷键冲突。中文状态按住 **Shift + 字母** 直接输出大写字母（对齐微信输入法 Shift 直出大写）：未组合时直接上屏大写；组合中先上屏当前候选再插入大写字母，不切到英文状态，随后仍可继续打拼音（如 `shi` + Shift+H + `hao` 空格 → `是H好`）。**组合中单按 Shift**（不带字母）会先把已输入的原始字母上屏再切换中英文（如输入 `nihao` 后单按 Shift → 上屏 `nihao` 并切英文），不再丢弃已输入内容。
 - **选词/翻页/编辑**：数字键 `1`–`9` 选词；空格/回车上屏；退格删拼音；Esc 取消；`←/→` 移动候选光标；`- / =`、`↑ / ↓`、`PgUp / PgDn`、`Tab / Shift+Tab` 翻页；`[` / `]` 以词定字（取当前候选首字/尾字）；组合中 `Ctrl+Delete` 忘词（删除当前候选的学习记录）。
 - **分段上屏**：输入长句时选中只覆盖前半段的候选（如 `juzhongdakai` 选「居中」），上屏后剩余拼音 `dakai` 留在组合中可继续选「打开」。
 - **标点**：中文模式自动输出全角标点（`，。？！；：、（）【】「」《》`；`\` 键输出顿号 `、`）；**自动配对**（参考微信输入法）：按 `(` `[` `{` `<` `"` `'` 时先上屏左半，再补上屏右半，再补右半后用 X11 XTest 注入 Left 方向键把光标移到两个符号中间（`（）` `【】` `「」` `《》` `“”` `‘’`；注入前等待 Shift/Ctrl/Alt 等修饰键松开，避免变成 Shift+Left 选中字符；注入的 Left/Right 回到插件时不会清空配对状态）；**英文模式与半角标点模式同样自动配对**（ASCII `()` `[]` `{}` `<>` `""` `''` 并居中光标）；再按对应右半键会跳过已补的右字符不重复输出（支持嵌套，如 `（（））`、`“‘你好’”`；组合中按左括号会先上屏候选再配对）；`PunctuationStyle=Halfwidth` 可切为 ASCII 半角标点；组合中 `'` 仍是隔音符；数字后面紧跟的 `.` `,` `:` `;` `_` 始终保持半角（`3.14`、`12:30`）；Shift+Space 切换全角/半角字符模式（全角时直接输出的数字/符号转全角）。
@@ -86,12 +90,12 @@ M0 技术验证完成，v0.1 MVP 的"能日用"主干已跑通：**在银河麒�
 
 命令行运行 `rstype-settings`（或应用菜单里的「RsType 设置」，或托盘右键「配置」），卡片式简约风格，打开时居中于当前屏幕；无边框窗口 + 自绘透明标题栏（与侧栏/内容背景融为一体，可拖动，右上角最小化/关闭）；滚动区完全隐藏滚动条（滚轮/触控板滚动）；输入页新增「功能」开关（错键还原/表情推荐/日期时间/v 工具栏/计算器/联想/状态栏/剪贴板历史）、剪贴板保留天数与「清空剪贴板历史」按钮（含本地隐私提示）及「模糊音」总开关 + 16 组独立开关；六个页面：
 
-- **输入**：候选排列（横排 / 竖排）、单按 Shift 切中英（左右 Shift / 仅左 / 仅右 / 关闭）、中文标点样式（全角 / 半角）、自定义切中英快捷键、用户词频学习与「清空学习记录」；（每页候选数量不再手动设置：默认最多 9 个，按候选显示宽度自动减少）
-- **快捷键**：组合键与特色功能速查（中英文与输入模式 / 组合键与功能键 / v 工具栏与面板 / 计算器与快捷转换 / 表情与符号，常规打字选词按键不逐条罗列），分组卡片 + 按键徽标，支持关键词实时搜索；动态显示当前单按 Shift 模式与自定义切中英快捷键，顶部「修改按键设置」可跳到输入页；完整列表也见 `docs/快捷键.md` 或 `rstype-config shortcuts`；
+- **输入**：候选排列（横排 / 竖排）、单按 Shift 切中英（左右 Shift / 仅左 / 仅右 / 关闭）、中文标点样式（全角 / 半角）、用户词频学习（管理个人词库 / 清空学习记录）；（每页候选数量不再手动设置：默认最多 9 个，按候选显示宽度自动减少）
+- **快捷键**：组合键与特色功能速查（中英文与输入模式 / 组合键与功能键 / v 工具栏与面板 / 计算器与快捷转换 / 表情与符号，常规打字选词按键不逐条罗列），分组卡片 + 按键徽标，支持关键词实时搜索；动态显示当前单按 Shift 模式，顶部「修改按键设置」可跳到输入页；完整列表也见 `docs/快捷键.md` 或 `rstype-config shortcuts`；
 - **外观**：候选窗主题支持「跟随系统 / 浅色主题 / 暗色主题」（实时预览；跟随系统写入 `Theme=rstype`、`DarkTheme=rstype-dark`、`UseDarkTheme=True`，由 classicui 按系统深浅色自动切换）；
 - **常用语**：添加 / 删除自定义词与常用短语（编码 + 内容），保存到 `~/.local/share/rstype/phrases.tsv`，立即生效；
-- **高级**：配置备份与迁移（导出/导入 JSON：设置 + 常用语 + 可选用户词频，覆盖前保留 `.bak`；也可用 `rstype-settings --export-config <file>` / `--import-config <file>`）、重新打开首次运行向导、软件更新检查（`CheckUpdate` + `UpdateUrl`，仅提示不自动安装，方案见 `docs/自动更新方案.md`）、维护工具（环境自检/导出诊断日志/重载输入法/恢复默认设置）；
-- **关于**：版本、引擎 ABI、配置/词库/常用语/用户词频路径与统计、打开目录按钮、开源许可说明。
+- **高级**：配置备份与迁移（导出/导入 JSON：设置 + 常用语 + 可选用户词频，覆盖前保留 `.bak`；也可用 `rstype-settings --export-config <file>` / `--import-config <file>`）、重新打开首次运行向导、自动更新（默认开启 `CheckUpdate=True`；更新源内置为 GitHub Releases 的 `releases/latest/download/update-<arch>.json`，用户无需配置；fcitx5 启动后与打开设置窗口时后台检查、每天最多一次、失败 1 小时后重试，发现新版本桌面提醒一次；确认后一键「下载并安装」：按清单地址下载 `.deb`、校验 SHA256 后经系统授权安装并重启输入法；方案见 `docs/自动更新方案.md`）、维护工具（环境自检/导出诊断日志/重载输入法/恢复默认设置）；
+- **关于**：版本、引擎 ABI、配置/词库/常用语/用户词频路径与统计、打开目录按钮、隐私说明、开源许可说明。
 
 首次启动且尚无配置时会自动弹出**首次运行向导**：环境检查（词库/fcitx5/主题）→ 基础偏好（主题、候选排列、标点、Shift 切换）→ 完成并可选加入 fcitx5 输入法列表；之后可在「高级」页重新打开。
 
@@ -253,6 +257,12 @@ fcitx5（避免丢失未上屏输入）；`postrm` 清理缓存并说明用户�
 > 补丁版 `libFcitx5Core` / `libclassicui` 搭配使用；因此 deb 声明与系统 `fcitx5` 等包冲突并内置运行时，
 > 不要与发行版 fcitx5 混装。也可用 `scripts/install-dev.sh` 继续用户级（`~/.local`）开发安装。
 
+## GitHub 仓库与发布
+
+远程仓库 <https://github.com/ytywxw/RsType>：`develop` 存放全部开发提交，`main` 只在发版时合并并打 `v<version>` 标签；
+`.deb` 与 `update-<arch>.json` 上传到 GitHub Releases，由 `scripts/release.sh` 自动完成（需 `GITHUB_TOKEN` 或 git 凭据）。
+详细步骤见 [`docs/GitHub协作与发布流程.md`](docs/GitHub协作与发布流程.md)。
+
 ## 调试与评测
 
 ```bash
@@ -279,7 +289,8 @@ fcitx5（避免丢失未上屏输入）；`postrm` 清理缓存并说明用户�
 ~/.local/bin/rstype-config reload      # 重载 rstype/classicui 配置
 ~/.local/bin/rstype-config theme auto  # 按 ThemeMode/跟随系统写入 classicui 主题配置并重载
 ~/.local/bin/rstype-config shortcuts   # 终端查看快捷键速查
-~/.local/bin/rstype-config check-update # 检查更新（需关闭单机模式并配置 UpdateUrl；仅提示不自动安装）
+~/.local/bin/rstype-config check-update # 检查更新（默认开启；使用内置 GitHub Releases 更新源；加 --auto 遵守每日一次，--json 输出结果）
+~/.local/bin/rstype-config update --install # 下载并校验 SHA256，授权安装更新（.deb）并重启 fcitx5
 ~/.local/bin/rstype-settings --export-config backup.json   # 命令行导出/导入配置备份
 ~/.local/bin/rstype-settings --import-config backup.json
 
@@ -312,9 +323,9 @@ docs/            产品规划、M0 验证报告
 
 配置文件：`~/.config/fcitx5/conf/rstype.conf`（字段见规划文档 §6.8，`rstype-cli doctor` 可查看路径）。
 常用语：`~/.local/share/rstype/phrases.tsv`（`编码<TAB>词[<TAB>权重]`，支持 `\n` 换行、简拼匹配）。
-用户词库：`~/.local/share/rstype/user.tsv`（自动生成，30 天衰减）。
+用户词库：`~/.local/share/rstype/user.tsv`（自动生成，30 天半衰期衰减；第 4 列为拼音，第 5 列 `pN` 表示待确认新词）。
 
-当前生效的配置项：`CandidateLayout`（横排/竖排）、`ShiftToggle`（Both/Left/Right/Off）、`PunctuationStyle`（Fullwidth/Halfwidth）、`ToggleKey`（自定义切中英快捷键，空=仅 Shift）、`ThemeMode`（外观页）、`OfflineMode`（单机模式，默认 `True`）、`TypoCorrection`（错键还原，默认 `True`）、`Fuzzy` + 16 组 `Fuzzy*`（模糊音默认开启，默认组与微信一致：平翘舌 3 组 + 前后鼻音 5 组开，其余关）、`DateTime`/`Calculator`/`Toolbar`/`EmojiSuggest`/`Associate`（联想）/`ShowStatusBar`（状态栏动作）/`ClipboardHistory`（剪贴板历史，默认 `True`）、`ClipboardRetentionDays`（剪贴板保留天数，默认 7，1–90）。
+当前生效的配置项：`CandidateLayout`（横排/竖排）、`ShiftToggle`（Both/Left/Right/Off）、`PunctuationStyle`（Fullwidth/Halfwidth）、`ThemeMode`（外观页）、`CheckUpdate`（有新版本时自动更新，默认 `True`；更新源内置 GitHub Releases，无需配置）、`TypoCorrection`（错键还原，默认 `True`）、`Fuzzy` + 16 组 `Fuzzy*`（模糊音默认开启，默认组与微信一致：平翘舌 3 组 + 前后鼻音 5 组开，其余关）、`DateTime`/`Calculator`/`Toolbar`/`EmojiSuggest`/`Associate`（联想）/`ShowStatusBar`（状态栏动作）/`ClipboardHistory`（剪贴板历史，默认 `True`）、`ClipboardRetentionDays`（剪贴板保留天数，默认 7，1–90）。
 其余规划中的键已能读写并被保留，随着功能实现逐步生效。用户词库/配置文件均采用「写临时文件 → fsync → 原子 rename」保存，避免异常退出/断电损坏。
 
 ## 许可

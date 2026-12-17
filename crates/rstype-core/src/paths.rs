@@ -24,6 +24,13 @@ pub fn fcitx5_config_dir() -> PathBuf {
         .join("fcitx5")
 }
 
+/// 缓存目录：`$XDG_CACHE_HOME/rstype` 或 `~/.cache/rstype`。
+pub fn cache_dir() -> PathBuf {
+    env_dir("XDG_CACHE_HOME")
+        .unwrap_or_else(|| home().join(".cache"))
+        .join("rstype")
+}
+
 /// 状态/日志目录：`$XDG_STATE_HOME/rstype` 或 `~/.local/state/rstype`。
 pub fn state_dir() -> PathBuf {
     env_dir("XDG_STATE_HOME")

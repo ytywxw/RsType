@@ -123,5 +123,8 @@ run_case "中英夹心混打"     "yongvscodexiedaima " --expect "用vscode写�
 run_case "表情最近使用置顶" $'v43v4 ' --expect "😂"
 run_case "中文状态 Shift 直出大写" "~A" --expect "A"
 run_case "组合中 Shift 插入大写" "ni~Hhao " --expect "你" "H" "好"
+run_case "半成品拼音优先于短英文" "hais " --expect "还是"
+run_case "单音节补充多字词" "nei " --expect "内"
+run_case "组合中单按 Shift 上屏字母" $'nihao\x03\x04' --expect "nihao"
 echo "== 结果: $pass 通过, $fail 失败 =="
 exit $((fail > 0))

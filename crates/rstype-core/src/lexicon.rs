@@ -558,6 +558,49 @@ impl Lexicon {
         out
     }
 
+    /// 收集拼音以 `syl_prefix` 开头的多字词（如 nei → 内容/内部/内心；a → 爱情/安排…）。
+    /// 用于单音节输入时在单字之后补充常用词候选；按词频降序取前 `max_words` 个。
+    pub fn words_with_syllable_prefix(&self, syl_prefix: &str, max_words: usize) -> Vec<(String, u32)> {
+        if max_words == 0 || syl_prefix.is_empty() {
+            return Vec::new();
+        }
+        let roots = self.children_with_prefix(0, syl_prefix);
+        if roots.is_empty() {
+            return Vec::new();
+        }
+        let mut out: Vec<(String, u32)> = Vec::new();
+        let mut stack: Vec<(u32, usize)> = roots.into_iter().map(|(_, n)| (n, 1)).collect();
+        let collect_limit = (max_words * 40).max(256);
+        let mut budget = 12_000usize;
+        while let Some((node, depth)) = stack.pop() {
+            if budget == 0 || out.len() >= collect_limit {
+                break;
+            }
+            budget -= 1;
+            let take = self.node_entry_count(node).min(64);
+            for i in 0..take {
+                let e = self.node_entry(node, i);
+                let text = self.entry_text(e);
+                if text.chars().count() >= 2 {
+                    out.push((text.to_string(), e.weight));
+                    if out.len() >= collect_limit {
+                        break;
+                    }
+                }
+            }
+            if depth < 4 {
+                let span = self.node_span(node);
+                let start = span.child_start as usize;
+                for j in 0..span.child_len as usize {
+                    stack.push((self.child_at(start + j).node, depth + 1));
+                }
+            }
+        }
+        out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        out.truncate(max_words);
+        out
+    }
+
     #[inline]
     fn en_at(&self, i: usize) -> (u32, u16, u32) {
         let base = self.layout.en_off + i * EN_SIZE;

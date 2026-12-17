@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <sys/select.h>
+#include <sys/wait.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -149,18 +150,6 @@ std::string fullwidthChar(unsigned char c) {
         return utf8Encode(0xfee0 + c);
     }
     return std::string(1, static_cast<char>(c));
-}
-
-std::string trimAscii(const std::string &s) {
-    size_t a = 0;
-    while (a < s.size() && std::isspace(static_cast<unsigned char>(s[a]))) {
-        ++a;
-    }
-    size_t b = s.size();
-    while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) {
-        --b;
-    }
-    return s.substr(a, b - a);
 }
 
 // ---- 原生 X11 剪贴板读取（不再为每次按 v 启动 xclip 子进程）----
@@ -591,104 +580,6 @@ std::string lowerAscii(std::string s) {
     return s;
 }
 
-struct ToggleKeySpec {
-    bool ctrl = false;
-    bool alt = false;
-    bool shift = false;
-    bool super = false;
-    KeySym sym = static_cast<KeySym>(0);
-    bool valid = false;
-};
-
-KeySym keySymFromName(const std::string &rawName) {
-    const std::string name = lowerAscii(trimAscii(rawName));
-    if (name.empty()) {
-        return static_cast<KeySym>(0);
-    }
-    if (name.size() == 1) {
-        char c = name[0];
-        return static_cast<KeySym>(static_cast<unsigned char>(c));
-    }
-    if (name == "space") return FcitxKey_space;
-    if (name == "enter" || name == "return") return FcitxKey_Return;
-    if (name == "tab") return FcitxKey_Tab;
-    if (name == "esc" || name == "escape") return FcitxKey_Escape;
-    if (name == "backspace") return FcitxKey_BackSpace;
-    if (name == "delete" || name == "del") return FcitxKey_Delete;
-    if (name == "insert" || name == "ins") return FcitxKey_Insert;
-    if (name == "home") return FcitxKey_Home;
-    if (name == "end") return FcitxKey_End;
-    if (name == "pageup" || name == "prior") return FcitxKey_Page_Up;
-    if (name == "pagedown" || name == "next") return FcitxKey_Page_Down;
-    if (name == "up") return FcitxKey_Up;
-    if (name == "down") return FcitxKey_Down;
-    if (name == "left") return FcitxKey_Left;
-    if (name == "right") return FcitxKey_Right;
-    if (name.size() >= 2 && name[0] == 'f') {
-        char *end = nullptr;
-        long n = std::strtol(name.c_str() + 1, &end, 10);
-        if (end && *end == '\0' && n >= 1 && n <= 12) {
-            return static_cast<KeySym>(FcitxKey_F1 + (n - 1));
-        }
-    }
-    return static_cast<KeySym>(0);
-}
-
-// 解析 ToggleKey 配置，如 "Ctrl+Shift+Space"、"Alt+A"、"F9"、"Ctrl+grave"
-ToggleKeySpec parseToggleKey(const char *spec) {
-    ToggleKeySpec out;
-    if (!spec || !*spec) {
-        return out;
-    }
-    std::vector<std::string> parts;
-    std::string cur;
-    for (const char *p = spec; *p; ++p) {
-        if (*p == '+') {
-            parts.push_back(cur);
-            cur.clear();
-        } else {
-            cur.push_back(*p);
-        }
-    }
-    parts.push_back(cur);
-    if (parts.empty()) {
-        return out;
-    }
-    for (size_t i = 0; i + 1 < parts.size(); ++i) {
-        const std::string m = lowerAscii(trimAscii(parts[i]));
-        if (m.empty()) {
-            continue;
-        }
-        if (m == "ctrl" || m == "control") {
-            out.ctrl = true;
-        } else if (m == "alt") {
-            out.alt = true;
-        } else if (m == "shift") {
-            out.shift = true;
-        } else if (m == "super" || m == "meta" || m == "win" || m == "cmd") {
-            out.super = true;
-        } else {
-            return out;
-        }
-    }
-    out.sym = keySymFromName(parts.back());
-    out.valid = out.sym != static_cast<KeySym>(0);
-    return out;
-}
-
-bool toggleKeyMatches(const ToggleKeySpec &ks, KeySym sym, bool ctrl, bool alt, bool shift, bool super) {
-    if (!ks.valid) {
-        return false;
-    }
-    if (ks.ctrl != ctrl || ks.alt != alt || ks.shift != shift || ks.super != super) {
-        return false;
-    }
-    if (sym >= FcitxKey_A && sym <= FcitxKey_Z) {
-        sym = static_cast<KeySym>(sym + 32);
-    }
-    return sym == ks.sym;
-}
-
 bool isUkuiMenuProgram(InputContext *ic) {
     if (!ic) {
         return false;
@@ -1031,6 +922,43 @@ private:
     std::vector<int> gridSpans_;
 };
 
+// 后台自动检查更新：fcitx5 启动约 8 秒后调用一次 `rstype-config check-update --auto --notify`。
+// 是否联网、每天最多一次、失败 1 小时后重试、同一版本只提醒一次都由命令行按配置/状态文件控制，
+// 子进程独立运行，不阻塞打字；RSTYPE_NO_UPDATE_CHECK=1 或 CheckUpdate=False 时直接跳过。
+void startBackgroundUpdateCheck() {
+    static std::atomic<bool> started{false};
+    if (started.exchange(true)) {
+        return;
+    }
+    std::thread([] {
+        std::this_thread::sleep_for(std::chrono::seconds(8));
+        const char *home = std::getenv("HOME");
+        std::vector<std::string> candidates;
+        if (home && *home) {
+            candidates.push_back(std::string(home) + "/.local/bin/rstype-config");
+        }
+        candidates.push_back("/usr/local/bin/rstype-config");
+        candidates.push_back("/usr/bin/rstype-config");
+        for (const auto &exe : candidates) {
+            if (access(exe.c_str(), X_OK) != 0) {
+                continue;
+            }
+            pid_t pid = fork();
+            if (pid == 0) {
+                setsid();
+                execl(exe.c_str(), "rstype-config", "check-update", "--auto", "--notify",
+                      static_cast<char *>(nullptr));
+                _exit(127);
+            }
+            if (pid > 0) {
+                int status = 0;
+                waitpid(pid, &status, 0);
+            }
+            break;
+        }
+    }).detach();
+}
+
 class RsTypeEngine : public InputMethodEngine {
 public:
     explicit RsTypeEngine(Instance *instance) : instance_(instance) {
@@ -1081,6 +1009,7 @@ public:
                     it->second->ukuiMenuFocused = false;
                 }
             });
+        startBackgroundUpdateCheck();
     }
 
     ~RsTypeEngine() override {
@@ -1143,11 +1072,12 @@ public:
             }
             if (release) {
                 if (st->shiftPressed && !st->shiftUsed) {
-                    english_ = !english_;
+                    // 组合中单按 Shift（参考微信输入法）：先把已经输入的字母原样上屏，
+                    // 再切换中英文；不能直接 reset 把输入内容静默丢掉。
                     if (rstype_is_composing(st->engine)) {
-                        rstype_reset(st->engine);
-                        updateUI(ic);
+                        applyAction(ic, st, rstype_enter(st->engine));
                     }
+                    english_ = !english_;
                     syncStatusAction(ic);
                 }
                 st->shiftPressed = false;
@@ -1171,23 +1101,6 @@ public:
             std::fprintf(stderr, "[rstype-trace] key sym=0x%x composing=%d english=%d fullwidth=%d input=%s\n",
                          (unsigned)sym, composing ? 1 : 0, english_ ? 1 : 0, fullwidth_ ? 1 : 0,
                          rstype_preedit(st->engine));
-        }
-
-        // ---- 自定义切中英快捷键（rstype.conf 的 ToggleKey，如 Ctrl+Shift+Space）----
-        if (const char *toggleSpec = rstype_toggle_key(st->engine)) {
-            if (*toggleSpec) {
-                const ToggleKeySpec ks = parseToggleKey(toggleSpec);
-                if (toggleKeyMatches(ks, sym, ctrl, alt, shift, super)) {
-                    if (composing) {
-                        rstype_reset(st->engine);
-                        updateUI(ic);
-                    }
-                    english_ = !english_;
-                    syncStatusAction(ic);
-                    keyEvent.accept();
-                    return;
-                }
-            }
         }
 
         // 剪贴板面板：Ctrl+P 切换当前条目的置顶状态
@@ -1813,7 +1726,7 @@ private:
     std::unordered_map<InputContext *, std::unique_ptr<RsTypeState>> states_;
     // 按应用（program）记住最后一次上屏的上文词，跨输入上下文重建保留
     std::unordered_map<std::string, std::string> lastContextByProgram_;
-    // 全局中英文状态：所有应用/输入框共享（任一应用单按 Shift 或 ToggleKey 切换后全局生效）
+    // 全局中英文状态：所有应用/输入框共享（任一应用单按 Shift 切换后全局生效）
     bool english_ = false;
     // 状态栏（托盘菜单）中的中/英切换与标点全半角动作
     SimpleAction langAction_;

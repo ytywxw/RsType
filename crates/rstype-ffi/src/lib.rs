@@ -31,8 +31,6 @@ pub struct RsEngine {
     punctuation_style: u32,
     /// 是否显示状态栏（中/英）动作。
     show_status_bar: bool,
-    /// 自定义切中英快捷键（rstype.conf 的 ToggleKey，如 "Ctrl+Shift+Space"；空=只用 Shift）。
-    toggle_key: CString,
     user_path: PathBuf,
     clipboard_path: PathBuf,
     recent_path: PathBuf,
@@ -351,7 +349,6 @@ impl RsEngine {
         let cfg = Config::load(&path);
         self.shift_toggle = shift_toggle_mode(&cfg);
         self.punctuation_style = punctuation_style_mode(&cfg);
-        self.toggle_key = cstring(&cfg.toggle_key);
         self.show_status_bar = cfg.show_status_bar;
         self.engine.set_options(cfg.to_options());
         let phrases = Phrases::load(&paths::phrases_path());
@@ -427,7 +424,6 @@ pub unsafe extern "C" fn rstype_engine_new(
         engine.set_recent_emojis(load_recent_emojis(&recent_path));
         let shift_toggle = shift_toggle_mode(&cfg);
         let punctuation_style = punctuation_style_mode(&cfg);
-        let toggle_key = cstring(&cfg.toggle_key);
         let show_status_bar = cfg.show_status_bar;
         let mut rs = RsEngine {
             engine,
@@ -435,7 +431,6 @@ pub unsafe extern "C" fn rstype_engine_new(
             shift_toggle,
             punctuation_style,
             show_status_bar,
-            toggle_key,
             user_path,
             clipboard_path,
             recent_path,
@@ -488,18 +483,6 @@ pub unsafe extern "C" fn rstype_punctuation_style(e: *mut RsEngine) -> u32 {
         return 0;
     }
     unsafe { (*e).punctuation_style }
-}
-
-/// 自定义切中英快捷键（如 "Ctrl+Shift+Space"，空串表示仅用 Shift）。
-/// 返回内部缓存字符串，生命周期到下一次 reload 为止。
-/// # Safety
-/// 同 `rstype_engine_free`。
-#[no_mangle]
-pub unsafe extern "C" fn rstype_toggle_key(e: *mut RsEngine) -> *const c_char {
-    if e.is_null() {
-        return c"".as_ptr();
-    }
-    unsafe { (*e).toggle_key.as_ptr() }
 }
 
 /// 上文最后词（候选重排用）；无上文时返回空串。
@@ -1167,7 +1150,7 @@ mod tests {
         unsafe {
             let e = rstype_engine_new(std::ptr::null(), std::ptr::null());
             assert!(!e.is_null());
-            assert_eq!(rstype_abi_version(), 2);
+            assert_eq!(rstype_abi_version(), 3);
             for ch in "nihao".chars() {
                 assert_eq!(rstype_process_char(e, ch as u32), ACTION_UPDATE);
             }

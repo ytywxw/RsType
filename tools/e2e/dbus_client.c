@@ -205,10 +205,18 @@ int main(int argc, char **argv) {
                 key_ch = (char)(key_ch - 'a' + 'A');
             }
         }
-        uint32_t kv = char_to_keysym(key_ch);
+        uint32_t kv;
+        int is_release = 0;
+        if (key_ch == '\x03' || key_ch == '\x04') {
+            /* \x03 / \x04：Shift_L 按下 / 松开（测试组合中单按 Shift 上屏原始字母） */
+            kv = 0xffe1;
+            is_release = (key_ch == '\x04');
+        } else {
+            kv = char_to_keysym(key_ch);
+        }
         sd_bus_message *kr = NULL;
         r = sd_bus_call_method(bus, kService, path, kICInterface,
-                               "ProcessKeyEvent", &e2, &kr, "uuubu", kv, 0u, key_state, 0, 0u);
+                               "ProcessKeyEvent", &e2, &kr, "uuubu", kv, 0u, key_state, (uint32_t)is_release, 0u);
         if (r < 0) {
             fprintf(stderr, "ProcessKeyEvent(%u): %s (%s / %s)\n", kv, strerror(-r), e2.name, e2.message ? e2.message : "");
             sd_bus_error_free(&e2);

@@ -2,6 +2,8 @@
 /.cache
 /.Trash-*/
 Cargo.lock
+__pycache__/
+*.pyc
 *.swp
 *.tmp
 build/

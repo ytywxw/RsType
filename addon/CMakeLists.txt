@@ -41,6 +41,7 @@ install(FILES "${RSTYPE_ROOT}/addon/data/rstype-inputmethod.conf"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/fcitx5/inputmethod"
         RENAME "rstype.conf")
 install(DIRECTORY "${RSTYPE_ROOT}/themes/rstype" "${RSTYPE_ROOT}/themes/rstype-dark"
+        "${RSTYPE_ROOT}/themes/rstype-1x" "${RSTYPE_ROOT}/themes/rstype-dark-1x"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/fcitx5/themes")
 install(FILES "${RSTYPE_ROOT}/addon/data/rstype.svg"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps")

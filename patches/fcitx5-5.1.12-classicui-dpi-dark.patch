@@ -1,0 +1,319 @@
+--- a/src/ui/classic/classicui.h
++++ b/src/ui/classic/classicui.h
+@@ -15,6 +15,7 @@
+ #include <unordered_map>
+ #include <utility>
+ #include <vector>
++#include <gio/gio.h>
+ #include "fcitx-config/configuration.h"
+ #include "fcitx-config/iniparser.h"
+ #include "fcitx-config/option.h"
+@@ -262,7 +263,21 @@
+     std::unique_ptr<PortalSettingMonitor> settingMonitor_;
+     std::unique_ptr<PortalSettingEntry> darkModeEntry_;
+     std::unique_ptr<PortalSettingEntry> accentColorEntry_;
++    bool portalDarkKnown_ = false;
++    bool portalDark_ = false;
+ #endif
++    // UKUI (Kylin V10/V11) 的深色模式不通过 xdg-desktop-portal 的 color-scheme 暴露，
++    // 需要直接读取 GSettings 作为回退，并随系统主题变化实时切换候选窗主题。
++    GMainContext *gctx_ = nullptr;
++    GSettings *ukuiStyleSettings_ = nullptr;
++    GSettings *ukuiColorSettings_ = nullptr;
++    std::unique_ptr<EventSourceTime> darkCheckTimer_;
++    int displayDpi_ = 96;
++    bool lowDpi_ = true;
++
++    void syncSystemDark();
++    bool fallbackSystemDark() const;
++    std::string_view resolveThemeName(std::string_view name) const;
+ 
+     std::vector<std::unique_ptr<HandlerTableEntry<EventHandler>>>
+         eventHandlers_;
+--- a/src/ui/classic/classicui.cpp
++++ b/src/ui/classic/classicui.cpp
+@@ -9,6 +9,8 @@
+ #include <fcntl.h>
+ #include <cstddef>
+ #include <cstdint>
++#include <cstdlib>
++#include <cstring>
+ #include <functional>
+ #include <map>
+ #include <memory>
+@@ -64,6 +66,83 @@
+ 
+ using AccentColorDBusType = FCITX_STRING_TO_DBUS_TYPE("(ddd)");
+ 
++namespace {
++#ifdef ENABLE_X11
++// 从根窗口 RESOURCE_MANAGER 的 Xft.dpi 读取当前显示器缩放 DPI。
++int queryXftDpi(xcb_connection_t *conn, int screenIndex) {
++    auto iter = xcb_setup_roots_iterator(xcb_get_setup(conn));
++    for (int i = 0; i < screenIndex && iter.rem; i++) {
++        xcb_screen_next(&iter);
++    }
++    if (!iter.rem) {
++        return 0;
++    }
++    xcb_screen_t *screen = iter.data;
++    std::vector<char> resources;
++    int offset = 0;
++    bool more = true;
++    do {
++        auto cookie = xcb_get_property(conn, false, screen->root,
++                                       XCB_ATOM_RESOURCE_MANAGER,
++                                       XCB_ATOM_STRING, offset / 4, 8192);
++        auto *reply = xcb_get_property_reply(conn, cookie, nullptr);
++        more = false;
++        if (reply) {
++            if (reply->format == 8 && reply->type == XCB_ATOM_STRING) {
++                const auto *start = static_cast<const char *>(
++                    xcb_get_property_value(reply));
++                const int len = xcb_get_property_value_length(reply);
++                resources.insert(resources.end(), start, start + len);
++                offset += len;
++                more = reply->bytes_after != 0;
++            }
++            free(reply);
++        }
++    } while (more);
++    std::string_view all(resources.data(), resources.size());
++    size_t pos = 0;
++    while (pos < all.size()) {
++        size_t end = all.find('\n', pos);
++        if (end == std::string_view::npos) {
++            end = all.size();
++        }
++        auto line = all.substr(pos, end - pos);
++        constexpr std::string_view key = "Xft.dpi:";
++        if (line.size() > key.size() && line.substr(0, key.size()) == key) {
++            size_t i = key.size();
++            while (i < line.size() &&
++                   (line[i] == ' ' || line[i] == '\t' || line[i] == ':')) {
++                i++;
++            }
++            int dpi = 0;
++            while (i < line.size() && line[i] >= '0' && line[i] <= '9') {
++                dpi = dpi * 10 + (line[i] - '0');
++                i++;
++            }
++            if (dpi > 0) {
++                return dpi;
++            }
++        }
++        pos = end + 1;
++    }
++    return 0;
++}
++#endif
++
++GSettings *openSettingsIfAvailable(const char *schema) {
++    auto *source = g_settings_schema_source_get_default();
++    if (!source) {
++        return nullptr;
++    }
++    auto *schemaObj = g_settings_schema_source_lookup(source, schema, TRUE);
++    if (!schemaObj) {
++        return nullptr;
++    }
++    g_settings_schema_unref(schemaObj);
++    return g_settings_new(schema);
++}
++} // namespace
++
+ ClassicUI::ClassicUI(Instance *instance) : instance_(instance) {
+ #ifdef ENABLE_DBUS
+     if (auto *dbusAddon = dbus()) {
+@@ -74,6 +153,22 @@
+     }
+ #endif
+ 
++    gctx_ = g_main_context_new();
++    {
++        g_main_context_push_thread_default(gctx_);
++        ukuiStyleSettings_ = openSettingsIfAvailable("org.ukui.style");
++        ukuiColorSettings_ =
++            openSettingsIfAvailable("org.ukui.SettingsDaemon.plugins.color");
++        g_main_context_pop_thread_default(gctx_);
++    }
++
++    deferedReloadTheme_ =
++        instance_->eventLoop().addDeferEvent([this](EventSource *) {
++            reloadTheme();
++            return true;
++        });
++    deferedReloadTheme_->setEnabled(false);
++
+     reloadConfig();
+ 
+ #ifdef ENABLE_X11
+@@ -87,6 +182,20 @@
+                     uis_[xcbui->name()] = std::move(xcbui);
+                     CLASSICUI_INFO()
+                         << "Created classicui for x11 display:" << name;
++                    int dpi = queryXftDpi(conn, screen);
++                    if (dpi > 0) {
++                        displayDpi_ = dpi;
++                        bool low = dpi < 144;
++                        if (low != lowDpi_) {
++                            lowDpi_ = low;
++                            CLASSICUI_INFO()
++                                << "Display DPI " << dpi << ", use "
++                                << (low ? "1x" : "2x") << " theme assets";
++                            if (deferedReloadTheme_) {
++                                deferedReloadTheme_->setOneShot();
++                            }
++                        }
++                    }
+                 });
+         xcbClosedCallback_ =
+             xcbAddon->call<IXCBModule::addConnectionClosedCallback>(
+@@ -118,12 +227,21 @@
+                 });
+     }
+ #endif
+-    deferedReloadTheme_ =
+-        instance_->eventLoop().addDeferEvent([this](EventSource *) {
+-            reloadTheme();
++
++    // GSettings 变化通过线程默认 GMainContext 异步送达；在 fcitx 事件循环里定期
++    // 派发并检查 UKUI 深色模式，做到系统切换深色后候选窗立即跟随。
++    darkCheckTimer_ = instance_->eventLoop().addTimeEvent(
++        CLOCK_MONOTONIC, now(CLOCK_MONOTONIC) + 500000, 0,
++        [this](EventSourceTime *event, uint64_t) {
++            if (gctx_) {
++                while (g_main_context_iteration(gctx_, FALSE)) {
++                }
++            }
++            syncSystemDark();
++            event->setNextInterval(1000000);
++            event->setOneShot();
+             return true;
+         });
+-    deferedReloadTheme_->setEnabled(false);
+ 
+     // Since kimpanel may call classicui
+     persistentEventHandlers_.emplace_back(instance_->watchEvent(
+@@ -147,20 +265,101 @@
+         }));
+ }
+ 
+-ClassicUI::~ClassicUI() {}
++ClassicUI::~ClassicUI() {
++    darkCheckTimer_.reset();
++    if (ukuiStyleSettings_) {
++        g_object_unref(ukuiStyleSettings_);
++        ukuiStyleSettings_ = nullptr;
++    }
++    if (ukuiColorSettings_) {
++        g_object_unref(ukuiColorSettings_);
++        ukuiColorSettings_ = nullptr;
++    }
++    if (gctx_) {
++        g_main_context_unref(gctx_);
++        gctx_ = nullptr;
++    }
++}
+ 
+ void ClassicUI::reloadConfig() {
+     readAsIni(config_, "conf/classicui.conf");
+     reloadTheme();
+ }
+ 
++bool ClassicUI::fallbackSystemDark() const {
++    if (ukuiColorSettings_ &&
++        g_settings_get_boolean(ukuiColorSettings_, "dark-mode")) {
++        return true;
++    }
++    if (ukuiStyleSettings_) {
++        gchar *style = g_settings_get_string(ukuiStyleSettings_, "style-name");
++        bool dark =
++            style && (std::strstr(style, "dark") || std::strstr(style, "night") ||
++                      std::strstr(style, "暗"));
++        g_free(style);
++        if (dark) {
++            return true;
++        }
++    }
++    return false;
++}
++
++void ClassicUI::syncSystemDark() {
++    if (!*config_.useDarkTheme) {
++        return;
++    }
++    bool dark = false;
++#ifdef ENABLE_DBUS
++    if (portalDarkKnown_) {
++        dark = portalDark_;
++    } else {
++        dark = fallbackSystemDark();
++    }
++#else
++    dark = fallbackSystemDark();
++#endif
++    if (dark != isDark_) {
++        isDark_ = dark;
++        CLASSICUI_INFO() << "System dark mode changed, isDark=" << isDark_;
++        if (deferedReloadTheme_) {
++            deferedReloadTheme_->setOneShot();
++        }
++    }
++}
++
++std::string_view ClassicUI::resolveThemeName(std::string_view name) const {
++    // RsType 主题原始资源按 2x（192dpi）绘制；普通 96dpi 屏幕改用 1x 缩放版本，
++    // 避免候选框文字/边距按 2x 像素渲染显得过大。
++    if (!lowDpi_) {
++        return name;
++    }
++    std::string_view oneX;
++    if (name == "rstype") {
++        oneX = "rstype-1x";
++    } else if (name == "rstype-dark") {
++        oneX = "rstype-dark-1x";
++    } else {
++        return name;
++    }
++    auto file = StandardPath::global().open(
++        StandardPath::Type::PkgData,
++        stringutils::joinPath("themes", std::string(oneX), "theme.conf"),
++        O_RDONLY);
++    if (file.fd() >= 0) {
++        return oneX;
++    }
++    return name;
++}
++
+ void ClassicUI::reloadTheme() {
+ #ifdef ENABLE_DBUS
+     auto parseMessage = [this](const dbus::Variant &variant) {
+         if (variant.signature() == "u") {
+             auto color = variant.dataAs<uint32_t>();
++            portalDarkKnown_ = true;
++            portalDark_ = (color == 1);
+             auto oldIsDark = isDark_;
+-            isDark_ = (color == 1);
++            isDark_ = portalDark_;
+             if (oldIsDark != isDark_) {
+                 CLASSICUI_DEBUG() << "XDG Portal AppearanceChanged "
+                                      "isDark"
+@@ -182,6 +381,9 @@
+     }
+ #endif
+ 
++    // portal 不可用或未提供 color-scheme（如 Kylin V11）时回退到 UKUI GSettings
++    syncSystemDark();
++
+     bool hasPlasmaTheme =
+         instance_->currentUI() == "kimpanel" ||
+         (*config_.theme == PlasmaThemeName) ||
+@@ -212,6 +414,7 @@
+         }
+     }
+ 
++    themeName = resolveThemeName(themeName);
+     theme_.load(themeName);
+ 
+ #ifdef ENABLE_DBUS

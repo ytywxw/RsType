@@ -208,7 +208,7 @@
          nCandidates_ = 0;
          candidateIndex_ = -1;
          hasPrev_ = false;
-@@ -397,6 +410,86 @@
+@@ -397,6 +410,90 @@
      return {width, height};
  }
  
@@ -237,10 +237,14 @@
 +                     : 0;
 +        natural += lw + cw + extraW;
 +    }
++    if (nCandidates_ == 1) {
++        // 只有一个候选（多为整句或长词）时收缩到内容宽，避免固定宽度右侧出现大片空白。
++        info.fixedTotal = std::min(info.fixedTotal, natural + arrowW);
++        return info;
++    }
 +    if (nCandidates_ > 0) {
 +        int extra = avail - natural;
-+        // 参考微信输入法候选条：固定宽度内把剩余空间平均分给所有候选，
-+        // 使候选从左到右均匀铺满整条面板，右侧不留下大片空白。
++        // 固定宽度内把剩余空间平均分给所有候选，使候选从左到右均匀铺满整条面板。
 +        info.extraGap =
 +            extra > 0 ? extra / static_cast<int>(nCandidates_) : 0;
 +    }

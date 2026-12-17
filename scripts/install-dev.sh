@@ -83,6 +83,9 @@ cat > "$PREFIX/bin/fcitx5-config-qt" <<'WRAP'
 exec "$(dirname "$0")/rstype-settings" "$@"
 WRAP
 chmod 755 "$PREFIX/bin/fcitx5-config-qt"
+# classicui 托盘右键实际调用 fcitx5-configtool，也指到设置窗口
+cp -f "$PREFIX/bin/fcitx5-config-qt" "$PREFIX/bin/fcitx5-configtool"
+chmod 755 "$PREFIX/bin/fcitx5-configtool"
 
 echo "==> 3/3 写入 fcitx5 配置"
 CFG="${XDG_CONFIG_HOME:-$HOME/.config}/fcitx5"

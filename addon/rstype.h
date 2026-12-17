@@ -24,7 +24,6 @@ uint32_t rstype_lexicon_size(const RsEngine *e);
 uint32_t rstype_candidate_layout(RsEngine *e); /* 0 横排 1 竖排 */
 uint32_t rstype_shift_toggle(RsEngine *e);     /* 0 左右 1 仅左 2 仅右 3 关闭 */
 uint32_t rstype_punctuation_style(RsEngine *e);/* 0 全角 1 半角 */
-const char *rstype_toggle_key(RsEngine *e);    /* 自定义切中英快捷键，空串=仅用 Shift */
 const char *rstype_context_word(RsEngine *e);  /* 上文最后词（候选重排用），空串=无上文 */
 void rstype_set_context_word(RsEngine *e, const char *word); /* 恢复同一应用的上文 */
 

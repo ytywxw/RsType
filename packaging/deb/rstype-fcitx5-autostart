@@ -14,6 +14,19 @@ fi
 
 if [ "${RSTYPE_KEEP_FCITX4:-0}" != "1" ]; then
     pkill -x fcitx >/dev/null 2>&1 || true
+    # 部分系统在 /etc/xdg/autostart 里还有延迟拉起 fcitx4 的自启动项
+    # （如预装讯飞输入法的 Kylin V11：com.iflytek.iflyime.watchdog.desktop，
+    #  X-GNOME-Autostart-Delay=3，Exec=/usr/bin/fcitx -d），会在本脚本之后
+    # 再次启动 fcitx4 并与内置 fcitx5 抢占输入法。启动后 30 秒内用短命后台
+    # 子进程把重新冒出来的 fcitx4 清掉（不常驻，30 秒后自行退出）。
+    (
+        i=0
+        while [ "$i" -lt 60 ]; do
+            sleep 0.5
+            pgrep -x fcitx >/dev/null 2>&1 && pkill -x fcitx >/dev/null 2>&1
+            i=$((i + 1))
+        done
+    ) </dev/null >/dev/null 2>&1 &
 fi
 pkill -x fcitx5 >/dev/null 2>&1 || true
 sleep 0.3

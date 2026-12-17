@@ -96,16 +96,14 @@ pub struct Config {
     pub input_scheme: InputScheme,
     pub shuangpin_scheme: ShuangpinScheme,
     pub shift_toggle: ShiftToggle,
-    pub toggle_key: String,
     pub emoji_suggest: bool,
     pub associate: bool,
     pub theme_mode: ThemeMode,
     pub accent_color: AccentColor,
     pub candidate_font_size: u8,
     pub show_status_bar: bool,
-    pub offline_mode: bool,
     pub check_update: bool,
-    /// 更新清单地址（update.json；留空则禁用在线检查）。
+    /// 可选：覆盖更新清单地址（内部/镜像调试用；默认走内置 GitHub Releases 更新源，普通用户无需配置）。
     pub update_url: String,
     pub typing_stats: bool,
     pub developer_mode: bool,
@@ -133,15 +131,13 @@ impl Default for Config {
             input_scheme: InputScheme::Quanpin,
             shuangpin_scheme: ShuangpinScheme::Ziranma,
             shift_toggle: ShiftToggle::Both,
-            toggle_key: String::new(),
             emoji_suggest: true,
             associate: true,
             theme_mode: ThemeMode::System,
             accent_color: AccentColor::Green,
             candidate_font_size: 16,
             show_status_bar: true,
-            offline_mode: true,
-            check_update: false,
+            check_update: true,
             update_url: String::new(),
             typing_stats: false,
             developer_mode: false,
@@ -325,7 +321,6 @@ impl Config {
                     _ => d.shift_toggle,
                 };
             }
-            "ToggleKey" => self.toggle_key = val.to_string(),
             "EmojiSuggest" => b!(emoji_suggest),
             "Associate" => b!(associate),
             "ThemeMode" => {
@@ -352,7 +347,6 @@ impl Config {
                     .unwrap_or(d.candidate_font_size);
             }
             "ShowStatusBar" => b!(show_status_bar),
-            "OfflineMode" => b!(offline_mode),
             "CheckUpdate" => b!(check_update),
             "UpdateUrl" => self.update_url = val.trim().to_string(),
             "TypingStats" => b!(typing_stats),
@@ -451,7 +445,6 @@ impl Config {
                 ShiftToggle::Off => "Off",
             }
         ));
-        s.push_str(&format!("ToggleKey={}\n", self.toggle_key));
         s.push_str(&format!("EmojiSuggest={}\n", b(self.emoji_suggest)));
         s.push_str(&format!("Associate={}\n", b(self.associate)));
         s.push_str(&format!(
@@ -473,7 +466,6 @@ impl Config {
         ));
         s.push_str(&format!("CandidateFontSize={}\n", self.candidate_font_size));
         s.push_str(&format!("ShowStatusBar={}\n", b(self.show_status_bar)));
-        s.push_str(&format!("OfflineMode={}\n", b(self.offline_mode)));
         s.push_str(&format!("CheckUpdate={}\n", b(self.check_update)));
         s.push_str(&format!("UpdateUrl={}\n", self.update_url));
         s.push_str(&format!("TypingStats={}\n", b(self.typing_stats)));
@@ -552,7 +544,7 @@ mod tests {
     #[test]
     fn defaults_and_roundtrip() {
         let d = Config::default();
-        assert!(d.offline_mode, "MVP 默认单机模式开启");
+        assert!(d.check_update, "默认开启自动检查更新");
         assert!(d.fuzzy, "模糊音默认开启");
         assert!(d.associate, "联想默认开启");
         assert!(d.clipboard_history, "剪贴板历史默认开启");

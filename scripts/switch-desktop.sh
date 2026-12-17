@@ -25,6 +25,8 @@ AUTOSTART_DIR="$CONFIG_HOME/autostart"
 FCITX4_AUTOSTART_SRC="/etc/xdg/autostart/fcitx-autostart.desktop"
 FCITX4_AUTOSTART_OVERRIDE="$AUTOSTART_DIR/fcitx-autostart.desktop"
 FCITX5_AUTOSTART="$AUTOSTART_DIR/rstype-fcitx5.desktop"
+DBUS_SERVICES_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/dbus-1/services"
+FCITX4_DBUS_SERVICE="$DBUS_SERVICES_DIR/org.fcitx.Fcitx.service"
 
 write_launcher() {
     cat > "$LAUNCHER" <<EOF
@@ -64,6 +66,14 @@ EOF
             sed -i 's/^Hidden=.*/Hidden=true/' "$FCITX4_AUTOSTART_OVERRIDE"
         fi
     fi
+    # 用户级覆盖：禁止 D-Bus 自动激活 fcitx4（否则调用 org.fcitx.Fcitx 会把 fcitx4 拉起来，
+    # 任务栏重新出现第二个输入法图标，并与 fcitx5 抢 org.fcitx.Fcitx-0）
+    mkdir -p "$DBUS_SERVICES_DIR"
+    cat > "$FCITX4_DBUS_SERVICE" <<'EOF'
+[D-BUS Service]
+Name=org.fcitx.Fcitx
+Exec=/bin/false
+EOF
 }
 
 write_profile() {
@@ -131,7 +141,7 @@ cmd_enable() {
 cmd_disable() {
     pkill -x fcitx5 2>/dev/null || true
     sleep 0.4
-    rm -f "$FCITX5_AUTOSTART" "$FCITX4_AUTOSTART_OVERRIDE"
+    rm -f "$FCITX5_AUTOSTART" "$FCITX4_AUTOSTART_OVERRIDE" "$FCITX4_DBUS_SERVICE"
     echo "已移除 RsType 自启并恢复 fcitx4 自启覆盖。"
     if command -v fcitx-autostart >/dev/null 2>&1; then
         fcitx-autostart >/dev/null 2>&1 || true
@@ -152,6 +162,7 @@ cmd_status() {
     echo "== 自启配置 =="
     echo "  RsType 自启: $([ -f "$FCITX5_AUTOSTART" ] && echo 已启用 || echo 未启用)"
     echo "  fcitx4 自启覆盖: $([ -f "$FCITX4_AUTOSTART_OVERRIDE" ] && echo 已禁用 || echo 未禁用)"
+    echo "  fcitx4 D-Bus 激活: $([ -f "$FCITX4_DBUS_SERVICE" ] && echo 已禁用 || echo 未禁用)"
     echo "== 环境变量 =="
     echo "  GTK_IM_MODULE=${GTK_IM_MODULE:-<unset>} QT_IM_MODULE=${QT_IM_MODULE:-<unset>} XMODIFIERS=${XMODIFIERS:-<unset>}"
     echo "== RsType 插件与词库 =="

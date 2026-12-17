@@ -9,7 +9,7 @@ use std::sync::Arc;
 use crate::lexicon::{Entry, Lexicon, BOS_SENTINEL};
 use crate::options::{FuzzyOptions, Options};
 use crate::syllable;
-use crate::user::{syllables_match, Phrases, UserModel};
+use crate::user::{initials_match, parse_pinyin_code, syllables_match, Phrases, UserModel};
 
 /// 词频归一化常数：ln(1e8)。每多切一个词就多减一次，等价于 unigram 语言模型。
 const LN_TOTAL: f64 = 18.420_680_743_952_367;
@@ -265,6 +265,12 @@ fn mixed_split<'a>(norm: &'a str, lex: &Lexicon) -> Option<(&'a str, &'a str)> {
             continue;
         }
         if lex.en_exact(suffix).is_some() {
+            // 如 hais = hai+s、kais = kai+s：整串本身是「完整音节 + 末尾半成品/声母」时，
+            // 两字母英文词（is/it/in…）不能抢走拼音候选（否则出「哈is/咯is」）；
+            // log 等 3 字母词仍按英文后缀混合（chakanlog → 查看log）。
+            if suffix.len() <= 2 && has_partial_tail(norm) {
+                continue;
+            }
             return Some((prefix, suffix));
         }
     }
@@ -451,6 +457,10 @@ pub struct Engine {
     /// 最近使用的表情/符号（v 面板顶部展示；持久化由 FFI 负责）。
     recent_emojis: Vec<String>,
     recent_dirty: bool,
+    /// 自动成词：本次组合中已分段上屏的「文本 + 拼音」前缀（如 chandao 先选「禅」再选「道」）。
+    pending_segments: Vec<(String, String)>,
+    /// 自动成词：最近一次上屏的单个汉字及其拼音（跨两次组合连续选两个单字时合成新词）。
+    last_single_commit: Option<(String, String, std::time::Instant)>,
 }
 
 fn now_unix() -> u64 {
@@ -458,6 +468,40 @@ fn now_unix() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// 是否为汉字（用于自动成词时排除符号/英文等候选）。
+fn is_han(c: char) -> bool {
+    let u = c as u32;
+    (0x3400..=0x4dbf).contains(&u)
+        || (0x4e00..=0x9fff).contains(&u)
+        || (0xf900..=0xfaff).contains(&u)
+        || (0x20000..=0x3134f).contains(&u)
+}
+
+/// 词库里是否已存在该词（精准音节的精确文本匹配）；已有词不再走新词确认流程。
+fn lexicon_has_word(lexicon: &Lexicon, text: &str, py: &str) -> bool {
+    let Some(ids) = parse_pinyin_code(py) else {
+        return false;
+    };
+    lexicon.lookup_exact(&ids).iter().any(|(t, _)| *t == text)
+}
+
+/// 新词过滤：由高频虚词/代词/语气词拼成的组合、纯叠字不学习，避免污染用户词库。
+fn is_learnable_word(text: &str) -> bool {
+    const STOP_CHARS: &str =
+        "的地得了着过吗呢吧啊呀哦嗯哇喔哪嘛么们是我你他她它这那在有不也就都还又很太更最和与及或而但把被给让对从到向于之其为以等个上下里中一";
+    let chars: Vec<char> = text.chars().collect();
+    if !(2..=8).contains(&chars.len()) || !chars.iter().all(|&c| is_han(c)) {
+        return false;
+    }
+    if chars.iter().all(|&c| c == chars[0]) {
+        return false;
+    }
+    if chars.iter().all(|c| STOP_CHARS.contains(*c)) {
+        return false;
+    }
+    true
 }
 
 fn char_display_units(c: char) -> f64 {
@@ -571,6 +615,8 @@ impl Engine {
             last_commit_image: None,
             recent_emojis: Vec::new(),
             recent_dirty: false,
+            pending_segments: Vec::new(),
+            last_single_commit: None,
         }
     }
 
@@ -1072,6 +1118,12 @@ impl Engine {
     /// 提交一个候选：整句/完整词清空组合；只覆盖输入前缀的词/单字（如 juzhongdakai 选「居中」）
     /// 上屏后把剩余拼音（dakai）留在组合里继续选词（长句分段上屏基础行为）。
     fn finish_candidate(&mut self, c: Candidate) -> Action {
+        let norm = normalize(&self.input);
+        if self.options.user_learning && !self.input.starts_with('v') {
+            // 长驻进程跨天时也按天衰减；并把本次被跳过的已学候选降权（负反馈）。
+            self.user.apply_daily_decay();
+            self.penalize_skipped(&c.text, &norm);
+        }
         let commit_image = self.clipboard_entry_image(&c.text).map(|s| s.to_string());
         if commit_image.is_none() {
             self.learn(&c);
@@ -1080,7 +1132,10 @@ impl Engine {
         if self.input.starts_with('v') {
             self.record_recent_symbol(&text);
         }
-        let norm = normalize(&self.input);
+        let full_cover = !(c.consumed > 0 && c.consumed < norm.len());
+        if self.options.user_learning && !self.input.starts_with('v') {
+            self.auto_learn_commit(&c, &norm, full_cover);
+        }
         // 记录上文最后词（整句用分词结果最后一个词；词/单字用候选本身；长短语取末尾两字近似）
         let words = self.sentence_words.get(&c.text).cloned();
         self.remember_context(&text, words.as_deref());
@@ -1116,6 +1171,8 @@ impl Engine {
         self.prev_word.clear();
         self.next_suggestions.clear();
         self.assoc_pending = false;
+        self.pending_segments.clear();
+        self.last_single_commit = None;
         self.clear_state();
         Action::Commit(text)
     }
@@ -1133,6 +1190,8 @@ impl Engine {
         if self.input.is_empty() {
             return Action::NotHandled;
         }
+        self.pending_segments.clear();
+        self.last_single_commit = None;
         self.clear_state();
         self.candidates.clear();
         self.breaks.clear();
@@ -1549,6 +1608,31 @@ impl Engine {
         Action::Update
     }
 
+    /// 负反馈：输入完整拼音/首字母缩写时，候选里出现的已学词若这次被用户跳过，降低它的权重。
+    fn penalize_skipped(&mut self, chosen: &str, norm: &str) {
+        if norm.is_empty() {
+            return;
+        }
+        let mut skipped: Vec<String> = Vec::new();
+        for cand in &self.candidates {
+            if cand.text == chosen
+                || cand.kind != CandidateKind::Word
+                || cand.consumed != norm.len()
+            {
+                continue;
+            }
+            let Some(py) = self.user.pinyin_of(&cand.text) else {
+                continue;
+            };
+            if py == norm || initials_match(py, norm) {
+                skipped.push(cand.text.clone());
+            }
+        }
+        for word in skipped {
+            self.user.demote(&word);
+        }
+    }
+
     fn learn(&mut self, c: &Candidate) {
         if !self.options.user_learning || c.kind == CandidateKind::Phrase {
             return;
@@ -1565,6 +1649,91 @@ impl Engine {
                 }
             }
         }
+    }
+
+    /// 自动学习：记录选中候选的拼音；把同一次组合里分段上屏的片段（如 禅+道），
+    /// 或短时间内连续选择的两个单字自动合成新词并记住拼音。
+    /// 词库外的新词先进入待确认缓冲，需重复出现两次才转为正式用户词（对齐主流输入法）。
+    fn auto_learn_commit(&mut self, c: &Candidate, norm: &str, full_cover: bool) {
+        if !matches!(c.kind, CandidateKind::Word | CandidateKind::Char | CandidateKind::Sentence) {
+            return;
+        }
+        let text = c.text.as_str();
+        if text.is_empty() || !text.chars().all(is_han) {
+            if full_cover {
+                self.pending_segments.clear();
+                self.last_single_commit = None;
+            }
+            return;
+        }
+        let consumed_len = if full_cover { norm.len() } else { c.consumed.min(norm.len()) };
+        let py = &norm[..consumed_len];
+        if py.is_empty() || !py.bytes().all(|b| b.is_ascii_lowercase()) {
+            return;
+        }
+        if !full_cover {
+            self.pending_segments.push((text.to_string(), py.to_string()));
+            let total: usize = self.pending_segments.iter().map(|(t, _)| t.chars().count()).sum();
+            if total > 8 {
+                self.pending_segments.clear();
+            }
+            self.last_single_commit = None;
+            return;
+        }
+        if !self.pending_segments.is_empty() {
+            let mut combined_text = String::new();
+            let mut combined_py = String::new();
+            for (t, p) in self.pending_segments.drain(..) {
+                combined_text.push_str(&t);
+                combined_py.push_str(&p);
+            }
+            combined_text.push_str(text);
+            combined_py.push_str(py);
+            self.learn_committed_word(&combined_text, &combined_py);
+            self.last_single_commit = None;
+            return;
+        }
+        let n = text.chars().count();
+        if n == 1 {
+            let now = std::time::Instant::now();
+            if let Some((prev_text, prev_py, at)) = self.last_single_commit.take() {
+                if now.duration_since(at).as_secs() <= 8 && prev_text.chars().count() < 4 {
+                    let combined = format!("{prev_text}{text}");
+                    let combined_py = format!("{prev_py}{py}");
+                    self.learn_committed_word(&combined, &combined_py);
+                    // 两个单字已组成一个词后结束本次串联合成，避免下一次连续单字把
+                    // “禅道”继续拼成“禅道禅/禅道禅道”而无法重复确认同一个新词。
+                    self.last_single_commit = None;
+                    return;
+                }
+            }
+            self.last_single_commit = Some((text.to_string(), py.to_string(), now));
+        } else {
+            self.learn_committed_word(text, py);
+            self.last_single_commit = None;
+        }
+    }
+
+    /// 记录一个上屏词/片段：词库已有词直接记拼音与词频；词库外新词先过滤停用词，
+    /// 再进入两次确认缓冲或累加权重。
+    fn learn_committed_word(&mut self, text: &str, py: &str) {
+        let n = text.chars().count();
+        if !(2..=8).contains(&n) {
+            return;
+        }
+        // 简拼缩写（如 cd）不是合法拼音序列，不能作为新词拼音记录；已有拼音的词只由
+        // 候选选择路径累加词频，这里直接跳过，避免把缩写写进个人词库。
+        if parse_pinyin_code(py).is_none() {
+            return;
+        }
+        if lexicon_has_word(&self.lexicon, text, py) {
+            self.user.record_with_pinyin(text, py);
+            return;
+        }
+        if !is_learnable_word(text) {
+            return;
+        }
+        self.user.observe_new_word(text, py);
     }
 
     fn clear_state(&mut self) {
@@ -1737,6 +1906,48 @@ impl Engine {
         }
         phrase_cands.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
         self.candidates.extend(phrase_cands);
+
+        // 1.2) 用户自学的新词：词库里没有、但已确认并记住拼音的组合（如「禅道」）。
+        // 支持完整拼音精确召回（优先）与首字母缩写召回（如 cd → 禅道）。
+        if self.options.user_learning && norm.bytes().all(|b| b.is_ascii_lowercase()) {
+            let mut learned: Vec<(String, f64, bool)> = Vec::new();
+            for (word, py, w) in self.user.learned_entries() {
+                if w <= 0.0 || word.chars().count() < 2 {
+                    continue;
+                }
+                let (score_base, exact) = if py == norm {
+                    (20.0, true)
+                } else if initials_match(py, &norm) {
+                    (11.0, false)
+                } else {
+                    continue;
+                };
+                learned.push((
+                    word.to_string(),
+                    score_base + self.user.boost(word, self.options.user_boost),
+                    exact,
+                ));
+            }
+            learned.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            let mut abbrev_emitted = 0usize;
+            for (word, score, exact) in learned {
+                if !exact {
+                    if abbrev_emitted >= 12 {
+                        continue;
+                    }
+                    abbrev_emitted += 1;
+                }
+                if seen.insert(word.clone()) {
+                    self.candidates.push(Candidate {
+                        text: word,
+                        kind: CandidateKind::Word,
+                        comment: None,
+                        score,
+                        consumed: norm.len(),
+                    });
+                }
+            }
+        }
 
         // 1.5) 中英混打：先看「拼音 + 已知英文词后缀」是否成立（yongvscode → 用vscode）；
         // 若整个后缀不是已知英文词，再尝试「拼音 + 英文 + 拼音」夹心混打
@@ -2018,6 +2229,26 @@ impl Engine {
                         consumed: norm.len(),
                     });
                 }
+            }
+            // beyond 单字：继续补充以该音节（或其更长音节）开头的常用多字词，
+            // 如 nei → 内容/内部/内心，a → 爱情/安排/安全，避免单音节只有两三个候选项。
+            for (text, weight) in self.lexicon.words_with_syllable_prefix(&norm, 60) {
+                if !seen.insert(text.clone()) {
+                    continue;
+                }
+                let score = (weight as f64 + 1.0).ln() - LN_TOTAL
+                    + if self.options.user_learning {
+                        self.user.boost(&text, self.options.user_boost)
+                    } else {
+                        0.0
+                    };
+                self.candidates.push(Candidate {
+                    text,
+                    kind: CandidateKind::Word,
+                    comment: None,
+                    score,
+                    consumed: norm.len(),
+                });
             }
         }
 
@@ -3860,6 +4091,144 @@ mod tests {
         let texts: Vec<String> = e.candidates().iter().take(3).map(|c| c.text.clone()).collect();
         assert_eq!(texts[0], "我爱GitHub", "{texts:?}");
         assert!(texts.contains(&"我爱github".to_string()), "{texts:?}");
+    }
+
+    #[test]
+    fn partial_pinyin_tail_beats_short_english_word() {
+        let mut b = crate::lexicon::Builder::new();
+        b.insert("还是", &s("hai shi"), 500_000);
+        b.insert("还", &s("hai"), 400_000);
+        b.insert("哈", &s("ha"), 300_000);
+        b.insert("开始", &s("kai shi"), 500_000);
+        b.insert("开", &s("kai"), 400_000);
+        b.insert_en("is", 100);
+        let lex = std::sync::Arc::new(b.finish());
+        let mut e = Engine::new(lex, Options::default());
+        type_str(&mut e, "hais");
+        assert_eq!(e.candidates()[0].text, "还是", "{:?}", top(&e));
+        assert!(!e.candidates().iter().any(|c| c.text == "哈is"));
+        e.cancel();
+        type_str(&mut e, "kais");
+        assert_eq!(e.candidates()[0].text, "开始", "{:?}", top(&e));
+        assert!(!e.candidates().iter().any(|c| c.text == "开is"));
+    }
+
+    #[test]
+    fn single_syllable_includes_words_starting_with_syllable() {
+        let mut b = crate::lexicon::Builder::new();
+        b.insert("内", &s("nei"), 500_000);
+        b.insert("内容", &s("nei rong"), 400_000);
+        b.insert("内部", &s("nei bu"), 300_000);
+        b.insert("内心", &s("nei xin"), 200_000);
+        let lex = std::sync::Arc::new(b.finish());
+        let mut e = Engine::new(lex, Options::default());
+        type_str(&mut e, "nei");
+        let texts: Vec<&str> = e.candidates().iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts[0], "内");
+        assert!(texts.contains(&"内容"), "{texts:?}");
+        assert!(texts.contains(&"内部"), "{texts:?}");
+        assert!(texts.contains(&"内心"), "{texts:?}");
+    }
+
+    #[test]
+    fn auto_learns_new_word_after_two_hits_and_recalls_by_abbrev() {
+        let mut b = crate::lexicon::Builder::new();
+        b.insert("产", &s("chan"), 5000);
+        b.insert("产道", &s("chan dao"), 9000);
+        b.insert("禅", &s("chan"), 1000);
+        b.insert("道", &s("dao"), 2000);
+        let lex = std::sync::Arc::new(b.finish());
+        let mut e = Engine::new(lex, Options::default());
+        // 第一次：只进入待确认，不立即成词。
+        type_str(&mut e, "chandao");
+        let idx = e.candidates().iter().position(|c| c.text == "禅").expect("禅");
+        e.select_global(idx);
+        let idx = e.candidates().iter().position(|c| c.text == "道").expect("道");
+        e.select_global(idx);
+        assert_eq!(e.user().pinyin_of("禅道"), None);
+        assert_eq!(e.user().pending_hits("禅道"), 1);
+        // 第二次同样分段选择：确认成词并记住拼音。
+        type_str(&mut e, "chandao");
+        let idx = e.candidates().iter().position(|c| c.text == "禅").expect("禅");
+        e.select_global(idx);
+        let idx = e.candidates().iter().position(|c| c.text == "道").expect("道");
+        e.select_global(idx);
+        assert_eq!(e.user().pinyin_of("禅道"), Some("chandao"));
+        assert_eq!(e.user().pending_hits("禅道"), 0);
+        e.cancel();
+        type_str(&mut e, "chandao");
+        assert_eq!(e.candidates()[0].text, "禅道", "{:?}", top(&e));
+        // 首字母缩写召回：cd → 禅道。
+        e.cancel();
+        type_str(&mut e, "cd");
+        assert_eq!(e.candidates()[0].text, "禅道", "{:?}", top(&e));
+    }
+
+    #[test]
+    fn auto_learns_new_word_from_consecutive_single_chars() {
+        let mut b = crate::lexicon::Builder::new();
+        b.insert("产", &s("chan"), 5000);
+        b.insert("产道", &s("chan dao"), 9000);
+        b.insert("禅", &s("chan"), 1000);
+        b.insert("道", &s("dao"), 2000);
+        let lex = std::sync::Arc::new(b.finish());
+        let mut e = Engine::new(lex, Options::default());
+        for round in 0..2 {
+            type_str(&mut e, "chan");
+            let idx = e.candidates().iter().position(|c| c.text == "禅").expect("禅");
+            e.select_global(idx);
+            type_str(&mut e, "dao");
+            let idx = e.candidates().iter().position(|c| c.text == "道").expect("道");
+            e.select_global(idx);
+            if round == 0 {
+                assert_eq!(e.user().pending_hits("禅道"), 1);
+                assert_eq!(e.user().pinyin_of("禅道"), None);
+            }
+        }
+        assert_eq!(e.user().pinyin_of("禅道"), Some("chandao"));
+        type_str(&mut e, "chandao");
+        assert_eq!(e.candidates()[0].text, "禅道", "{:?}", top(&e));
+    }
+
+    #[test]
+    fn new_word_learning_filters_stopword_combinations() {
+        let mut b = crate::lexicon::Builder::new();
+        b.insert("的", &s("de"), 5000);
+        b.insert("了", &s("le"), 4000);
+        let lex = std::sync::Arc::new(b.finish());
+        let mut e = Engine::new(lex, Options::default());
+        for _ in 0..2 {
+            type_str(&mut e, "de");
+            let idx = e.candidates().iter().position(|c| c.text == "的").expect("的");
+            e.select_global(idx);
+            type_str(&mut e, "le");
+            let idx = e.candidates().iter().position(|c| c.text == "了").expect("了");
+            e.select_global(idx);
+        }
+        assert_eq!(e.user().pending_hits("的了"), 0);
+        assert_eq!(e.user().pinyin_of("的了"), None);
+        assert!(!is_learnable_word("的了"));
+        assert!(!is_learnable_word("哈哈哈"));
+        assert!(is_learnable_word("禅道"));
+    }
+
+    #[test]
+    fn skipped_learned_word_is_demoted() {
+        let mut b = crate::lexicon::Builder::new();
+        b.insert("产", &s("chan"), 5000);
+        b.insert("产道", &s("chan dao"), 9000);
+        b.insert("禅", &s("chan"), 1000);
+        b.insert("道", &s("dao"), 2000);
+        let lex = std::sync::Arc::new(b.finish());
+        let mut e = Engine::new(lex, Options::default());
+        e.user_mut().record_with_pinyin("禅道", "chandao");
+        let before = e.user().boost("禅道", 7.0);
+        type_str(&mut e, "chandao");
+        assert_eq!(e.candidates()[0].text, "禅道");
+        let idx = e.candidates().iter().position(|c| c.text == "产道").expect("产道");
+        e.select_global(idx);
+        let after = e.user().boost("禅道", 7.0);
+        assert!(after < before, "跳过后应降权: {before} -> {after}");
     }
 
     #[test]
