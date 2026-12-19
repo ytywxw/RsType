@@ -343,7 +343,7 @@ fn decay(count: f64, days: u32) -> f64 {
 
 /// 自定义词 / 常用语。
 ///
-/// 文件格式同 WowType：`编码<TAB>词[<TAB>频次]`，编码一般是拼音（可带空格）或纯字母编码；
+/// 文件格式：`编码<TAB>词[<TAB>频次]`，编码一般是拼音（可带空格）或纯字母编码；
 /// 词里支持 `\n`、`\t` 转义。
 #[derive(Debug, Clone)]
 pub struct Phrase {

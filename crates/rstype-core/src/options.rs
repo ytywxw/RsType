@@ -1,6 +1,6 @@
 //! 引擎运行时选项（与持久化配置解耦：rstype-config 负责 INI，这里只放引擎关心的部分）。
 
-/// 模糊音分组（与 WowType / 常见拼音输入法一致，共 16 组）。
+/// 模糊音分组（与常见拼音输入法一致，共 16 组）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FuzzyOptions {
     pub zh_z: bool,
