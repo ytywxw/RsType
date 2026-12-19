@@ -15,8 +15,8 @@
 #     常用语、剪贴板历史与学习记录。
 #
 # 前置条件（与 scripts/install-dev.sh 相同）：
-#   1) 已按 M0 流程从源码构建并安装带补丁的 fcitx5 5.1.12 到 ~/.local（提供
-#      pkg-config Fcitx5Core 与修改后的 candidatelist.h 等开发文件）；
+#   1) 已运行 scripts/build-fcitx5-dev.sh 从源码构建并安装带补丁的 fcitx5 5.1.12 到 ~/.local
+#      （提供 pkg-config Fcitx5Core 与修改后的 candidatelist.h 等开发文件）；
 #   2) 本机已安装 rust/cargo、cmake、ninja、dpkg-deb、patchelf、python3。
 #      arm64 包请在 arm64 机器上执行本脚本（Architecture 自动取本机架构）。
 #

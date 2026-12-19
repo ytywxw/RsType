@@ -199,9 +199,15 @@ Kylin V10 默认用 fcitx4 并已设置 `GTK_IM_MODULE=fcitx`、`QT_IM_MODULE=fc
 
 ## 快速开始（开发环境 / 用户目录安装）
 
-当前开发机把 fcitx5 5.1.12 与 RsType 都装在 `~/.local`（系统 apt 源里的 fcitx5 是 2020 年的 0.0 快照，不可用；原因与过程见 M0 报告）。
+当前开发机把 fcitx5 5.1.12 与 RsType 都装在 `~/.local`（系统 apt 源里的 fcitx5 是 2020 年的 0.0 快照，不可用）。
 
 ```bash
+# 0) 准备带补丁的 fcitx5 5.1.12 开发环境到 ~/.local（无需 root；其它发行版已有 fcitx5 5.1.x 开发包可跳过）
+#    首次执行会下载 fcitx5 5.1.12 / xcb-imdkit 1.0.9 源码、应用 patches/ 补丁，
+#    并用 apt-get download 把缺失的 dev 头文件解包到 .cache/sysroot（不改系统目录）；
+#    已安装且带补丁时自动跳过，加 --force 可重新编译安装。
+./scripts/build-fcitx5-dev.sh
+
 # 1) 构建 Rust 引擎 / CLI / 静态库
 export PATH="$HOME/.cargo/bin:$PATH"
 cargo build --release -p rstype-ffi -p rstype-cli -p rstype-dict
@@ -329,7 +335,7 @@ crates/
 addon/           fcitx5 C++ 薄适配层、rstype.h、注册配置、图标
 themes/          配色中心 palette.json + 候选窗主题：rstype（浅色）/ rstype-dark（暗色）及 1x 版本
 settings/        PyQt5 设置窗口（rstype-settings）
-scripts/         install-dev.sh、package-deb.sh、release.sh、make-update-manifest.sh、switch-desktop.sh、fetch-lexicon.sh、fetch-corpus.sh、annotate-tencent.py
+scripts/         build-fcitx5-dev.sh、install-dev.sh、package-deb.sh、release.sh、make-update-manifest.sh、switch-desktop.sh、fetch-lexicon.sh、fetch-corpus.sh、annotate-tencent.py
 packaging/deb/   deb 维护脚本与默认配置（postinst/prerm/postrm、profile、classicui.conf、自启动、copyright）
 patches/         fcitx5 5.1.12 补丁（classicui-grid / classicui-menu-grab / frontend-commit-flush / notificationitem-menu-update / classicui-dpi-dark / tray-menu-clean 等）
 data/            词库快照输出目录（*.bin 不入库）

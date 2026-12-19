@@ -6,7 +6,7 @@
 #   3) 写入 fcitx5 测试配置（profile 默认输入法=rstype，主题=rstype）
 #
 # 依赖：fcitx5 已安装到 $PREFIX 且带开发文件（pkg-config 能找到 Fcitx5Core；
-#       本机 Kylin V10 的 fcitx5 5.1.12 即安装在 ~/.local，见 docs/M0-验证报告与进展.md）
+#       可先运行 scripts/build-fcitx5-dev.sh 从源码构建带补丁的 fcitx5 5.1.12 到 ~/.local）
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PREFIX="${PREFIX:-$HOME/.local}"
