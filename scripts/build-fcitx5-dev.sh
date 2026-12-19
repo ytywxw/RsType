@@ -196,6 +196,17 @@ else
     log "fcitx5 源码已包含补丁（复用 $FCITX_SRC）"
 fi
 
+# gettext 0.19.8 的 appdata ITS 规则只匹配 *.appdata.xml，不匹配 *.metainfo.xml.in，
+# 会让 fcitx5 构建中的 msgfmt --xml 失败；改为直接复制桌面/元数据模板（不做 XML 翻译）。
+if grep -q 'fcitx5_translate_desktop_file(org.fcitx.Fcitx5.metainfo.xml.in' \
+        "$FCITX_SRC/data/CMakeLists.txt" 2>/dev/null; then
+    pf="$ROOT/patches/fcitx5-$FCITX_VERSION-skip-msgfmt-xml.patch"
+    [ -f "$pf" ] || die "缺少补丁文件 $pf"
+    log "应用补丁 skip-msgfmt-xml"
+    patch -d "$FCITX_SRC" -p1 --batch < "$pf" || \
+        die "补丁 skip-msgfmt-xml 应用失败（请检查 $FCITX_SRC/data/CMakeLists.txt）"
+fi
+
 # 构建 xcb-imdkit / fcitx5 时统一：sysroot 的 .pc 配合 PKG_CONFIG_SYSROOT_DIR 解析，
 # xcb-imdkit 1.0.9 通过 XCBImdkit_DIR 指向 $PREFIX 的 CMake 配置（不受 sysroot 影响）。
 export PKG_CONFIG_SYSROOT_DIR="$SYSROOT"

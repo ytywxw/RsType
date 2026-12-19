@@ -90,6 +90,16 @@ if [ ! -d "$FCITX5_SRC/src/lib/fcitx" ]; then
     done
 fi
 
+# gettext 0.19.8 的 appdata ITS 规则只匹配 *.appdata.xml，不匹配 *.metainfo.xml.in；
+# 改为直接复制桌面/元数据模板，避免构建期 msgfmt --xml 失败（与 build-fcitx5-dev.sh 一致）。
+if grep -q 'fcitx5_translate_desktop_file(org.fcitx.Fcitx5.metainfo.xml.in' \
+        "$FCITX5_SRC/data/CMakeLists.txt" 2>/dev/null; then
+    pf="$ROOT/patches/fcitx5-5.1.12-skip-msgfmt-xml.patch"
+    [ -f "$pf" ] || die "缺少补丁文件 $pf"
+    log "应用补丁 skip-msgfmt-xml"
+    patch -d "$FCITX5_SRC" -p1 --batch < "$pf" || die "补丁 skip-msgfmt-xml 应用失败"
+fi
+
 if [ ! -f "$FCITX5_BUILD/build.ninja" ] || [ "${RSTYPE_DEB_RECONFIGURE_FCITX5:-0}" = "1" ]; then
     SYSROOT="$ROOT/.cache/sysroot"
     # 本机开发镜像中部分头文件在 .cache/sysroot/usr/include，而 glib/uuid 等由系统提供
