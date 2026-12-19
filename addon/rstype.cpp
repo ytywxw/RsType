@@ -4,32 +4,30 @@
  *
  * 设计约定见 docs/RsType-产品需求与功能规划.md §6.5：
  *  - 本文件不写业务逻辑（切分、解码、候选组织、学习都在 Rust 侧）；
- *  - 只做：按键映射、中文标点转换、中/英切换、UI 更新、生命周期管理。
+ *  - 只做：按键映射、中/英切换、UI 更新、生命周期管理，以及执行引擎返回的动作
+ *    （标点/配对/全角决策在 rstype-core，经 FFI 返回结构化动作，addon 不写业务分支）。
  */
 #include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <chrono>
-#include <filesystem>
-#include <fstream>
-#include <sys/select.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <dlfcn.h>
+#include <cstdint>
+#include <fcntl.h>
+#include <cerrno>
 #include <memory>
 #include <mutex>
-#include <string>
 #include <thread>
+#include <string>
 #include <unordered_map>
 #include <unistd.h>
 #include <vector>
 
-#include <X11/Xatom.h>
-#include <X11/Xlib.h>
-#include <X11/Xutil.h>
-#include <X11/keysym.h>
 
 #include <fcitx/addonfactory.h>
 #include <fcitx/addoninstance.h>
@@ -57,115 +55,78 @@ namespace fcitx {
 
 namespace {
 
-struct PunctMapping {
-    KeySym sym;
-    const char *zh;
-};
-
-// 中文标点（全角）映射；数字写法里的符号由引擎/后续版本处理。
-const PunctMapping kPunctMap[] = {
-    {FcitxKey_comma, "，"},        {FcitxKey_period, "。"},
-    {FcitxKey_question, "？"},     {FcitxKey_exclam, "！"},
-    {FcitxKey_colon, "："},        {FcitxKey_semicolon, "；"},
-    {FcitxKey_parenleft, "（"},    {FcitxKey_parenright, "）"},
-    {FcitxKey_bracketleft, "【"},  {FcitxKey_bracketright, "】"},
-    {FcitxKey_braceleft, "「"},    {FcitxKey_braceright, "」"},
-    {FcitxKey_less, "《"},         {FcitxKey_greater, "》"},
-    {FcitxKey_asciitilde, "～"},   {FcitxKey_grave, "·"},
-    {FcitxKey_underscore, "——"},  {FcitxKey_dollar, "￥"},
-    {FcitxKey_backslash, "、"},
-};
-
-const char *mapPunct(KeySym sym) {
-    for (const auto &m : kPunctMap) {
-        if (m.sym == sym) {
-            return m.zh;
-        }
-    }
-    return nullptr;
-}
-
-// 半角标点（对应 kPunctMap 的 ASCII 写法）
-const char *mapPunctHalf(KeySym sym) {
+// 把 fcitx5 KeySym 归一成与平台无关的 ASCII 码（标点决策在 rstype-core::punct）。
+// 返回 0 表示不是标点/括号键（引号单独由 rstype_punct_quote 处理）。
+uint32_t punctCode(KeySym sym) {
     switch (sym) {
-    case FcitxKey_comma: return ",";
-    case FcitxKey_period: return ".";
-    case FcitxKey_question: return "?";
-    case FcitxKey_exclam: return "!";
-    case FcitxKey_colon: return ":";
-    case FcitxKey_semicolon: return ";";
-    case FcitxKey_parenleft: return "(";
-    case FcitxKey_parenright: return ")";
-    case FcitxKey_bracketleft: return "[";
-    case FcitxKey_bracketright: return "]";
-    case FcitxKey_braceleft: return "{";
-    case FcitxKey_braceright: return "}";
-    case FcitxKey_less: return "<";
-    case FcitxKey_greater: return ">";
-    case FcitxKey_asciitilde: return "~";
-    case FcitxKey_grave: return "`";
-    case FcitxKey_underscore: return "_";
-    case FcitxKey_dollar: return "$";
-    case FcitxKey_backslash: return "\\";
-    default: return nullptr;
+    case FcitxKey_comma: return ',';
+    case FcitxKey_period: return '.';
+    case FcitxKey_question: return '?';
+    case FcitxKey_exclam: return '!';
+    case FcitxKey_colon: return ':';
+    case FcitxKey_semicolon: return ';';
+    case FcitxKey_parenleft: return '(';
+    case FcitxKey_parenright: return ')';
+    case FcitxKey_bracketleft: return '[';
+    case FcitxKey_bracketright: return ']';
+    case FcitxKey_braceleft: return '{';
+    case FcitxKey_braceright: return '}';
+    case FcitxKey_less: return '<';
+    case FcitxKey_greater: return '>';
+    case FcitxKey_asciitilde: return '~';
+    case FcitxKey_grave: return '`';
+    case FcitxKey_underscore: return '_';
+    case FcitxKey_dollar: return '$';
+    case FcitxKey_backslash: return '\\';
+    default: return 0;
     }
 }
 
-// 数字内需要保持半角的标点（如 3.14 / 12:30 / 1,000）
-bool isNumericPunct(KeySym sym) {
-    return sym == FcitxKey_period || sym == FcitxKey_comma || sym == FcitxKey_colon ||
-           sym == FcitxKey_semicolon || sym == FcitxKey_underscore;
+bool isPunctKeySym(KeySym sym) {
+    return punctCode(sym) != 0;
 }
 
-bool continuesNumber(KeySym sym) {
-    return sym == FcitxKey_period || sym == FcitxKey_comma || sym == FcitxKey_colon;
-}
-
-std::string utf8Encode(char32_t cp) {
-    std::string out;
-    if (cp <= 0x7f) {
-        out.push_back(static_cast<char>(cp));
-    } else if (cp <= 0x7ff) {
-        out.push_back(static_cast<char>(0xc0 | (cp >> 6)));
-        out.push_back(static_cast<char>(0x80 | (cp & 0x3f)));
-    } else if (cp <= 0xffff) {
-        out.push_back(static_cast<char>(0xe0 | (cp >> 12)));
-        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3f)));
-        out.push_back(static_cast<char>(0x80 | (cp & 0x3f)));
-    } else {
-        out.push_back(static_cast<char>(0xf0 | (cp >> 18)));
-        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3f)));
-        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3f)));
-        out.push_back(static_cast<char>(0x80 | (cp & 0x3f)));
+// 把 fcitx5 KeySym 翻译成平台无关的统计键码（可见 ASCII 原样，其余映射到固定功能键码；
+// 具体计数与落盘都在 Rust 侧，addon 只做转发）。
+uint32_t statsKeyCode(KeySym sym) {
+    if (sym >= 0x20 && sym <= 0x7e) {
+        return static_cast<uint32_t>(sym);
     }
-    return out;
+    switch (sym) {
+    case FcitxKey_Return:
+    case FcitxKey_KP_Enter:
+        return RSTYPE_STAT_KEY_ENTER;
+    case FcitxKey_BackSpace:
+        return RSTYPE_STAT_KEY_BACKSPACE;
+    case FcitxKey_Delete:
+        return RSTYPE_STAT_KEY_DELETE;
+    case FcitxKey_Tab:
+    case FcitxKey_ISO_Left_Tab:
+        return RSTYPE_STAT_KEY_TAB;
+    case FcitxKey_Escape:
+        return RSTYPE_STAT_KEY_ESC;
+    case FcitxKey_Left:
+        return RSTYPE_STAT_KEY_LEFT;
+    case FcitxKey_Right:
+        return RSTYPE_STAT_KEY_RIGHT;
+    case FcitxKey_Up:
+        return RSTYPE_STAT_KEY_UP;
+    case FcitxKey_Down:
+        return RSTYPE_STAT_KEY_DOWN;
+    case FcitxKey_Shift_L:
+    case FcitxKey_Shift_R:
+        return RSTYPE_STAT_KEY_SHIFT;
+    default:
+        return 0xffffffffu;
+    }
 }
 
-// 全角字符转换（ASCII 可见字符 0x21–0x7E → U+FF01–U+FF5E，空格 → U+3000）
-std::string fullwidthChar(unsigned char c) {
-    if (c == ' ') {
-        return utf8Encode(0x3000);
-    }
-    if (c >= 0x21 && c <= 0x7e) {
-        return utf8Encode(0xfee0 + c);
-    }
-    return std::string(1, static_cast<char>(c));
-}
-
-// ---- 原生 X11 剪贴板读取（不再为每次按 v 启动 xclip 子进程）----
+// ---- 剪贴板服务 IPC 客户端（RF-05）----
 //
-// 直接通过 Xlib 向 CLIPBOARD 选择所有者请求 UTF8_STRING / STRING / image/png，
-// 支持 INCR 大数据块（截图 PNG 等），文本与图片都走同一套实现。
-
-using XTestFakeKeyEventFn = int (*)(Display *, unsigned int, int, unsigned long);
-static XTestFakeKeyEventFn xTestFakeKeyEventFn();
-static void waitModifiersReleased(Display *d, int timeoutMs);
-
-struct ClipboardContent {
-    bool isImage = false;
-    std::string text;
-    std::string imagePath;
-};
+// X11 剪贴板读取、PNG 落盘、图片写回/粘贴与历史持久化已外移到独立进程
+// rstype-clipboardd；addon 只通过 Unix socket 请求它（短连接、u32 大端长度前缀帧）。
+// 服务不可用时引擎显示降级提示「剪贴板历史不可用」，不影响正常打字；
+// 并按 30 秒节流尝试异步拉起服务（autostart 之外的兜底）。
 
 static long long steadyNowMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -173,340 +134,348 @@ static long long steadyNowMs() {
         .count();
 }
 
-static bool fetchX11Selection(Display *d, Window win, Atom clipboard, Atom target,
-                              Atom property, std::string &out, size_t maxBytes,
-                              int timeoutMs) {
-    out.clear();
-    XDeleteProperty(d, win, property);
-    XConvertSelection(d, clipboard, target, property, win, CurrentTime);
-    XFlush(d);
-    const int fd = ConnectionNumber(d);
-    const long long deadline = steadyNowMs() + timeoutMs;
-    bool incr = false;
-    for (;;) {
-        while (XPending(d)) {
-            XEvent ev;
-            XNextEvent(d, &ev);
-            if (ev.type == SelectionNotify && ev.xselection.requestor == win &&
-                ev.xselection.selection == clipboard && ev.xselection.target == target) {
-                if (ev.xselection.property == None) {
-                    return false;
-                }
-                Atom type = None;
-                int fmt = 0;
-                unsigned long n = 0, after = 0;
-                unsigned char *data = nullptr;
-                if (XGetWindowProperty(d, win, property, 0, 262144, False, AnyPropertyType, &type,
-                                       &fmt, &n, &after, &data) != Success) {
-                    return false;
-                }
-                Atom incrAtom = XInternAtom(d, "INCR", False);
-                if (type == incrAtom) {
-                    if (data) XFree(data);
-                    // 启动 INCR：删除属性，随后从 PropertyNotify 逐块接收
-                    XDeleteProperty(d, win, property);
-                    XFlush(d);
-                    incr = true;
-                    continue;
-                }
-                if (type == None) {
-                    if (data) XFree(data);
-                    return false;
-                }
-                const size_t unit = fmt == 32 ? 4 : fmt == 16 ? 2 : 1;
-                if (data) {
-                    out.assign(reinterpret_cast<const char *>(data), n * unit);
-                    XFree(data);
-                }
-                return true;
-            }
-            if (ev.type == PropertyNotify && incr && ev.xproperty.window == win &&
-                ev.xproperty.atom == property && ev.xproperty.state == PropertyNewValue) {
-                Atom type = None;
-                int fmt = 0;
-                unsigned long n = 0, after = 0;
-                unsigned char *data = nullptr;
-                if (XGetWindowProperty(d, win, property, 0, 262144, True, AnyPropertyType, &type,
-                                       &fmt, &n, &after, &data) == Success) {
-                    const size_t unit = fmt == 32 ? 4 : fmt == 16 ? 2 : 1;
-                    if (data) {
-                        if (out.size() + n * unit <= maxBytes) {
-                            out.append(reinterpret_cast<const char *>(data), n * unit);
-                        }
-                        XFree(data);
-                    }
-                    if (n == 0) {
-                        return !out.empty();
-                    }
-                }
-            }
-        }
-        long long remain = deadline - steadyNowMs();
-        if (remain <= 0) {
-            return false;
-        }
-        fd_set fds;
-        FD_ZERO(&fds);
-        FD_SET(fd, &fds);
-        timeval tv{static_cast<long>(remain / 1000), static_cast<long>((remain % 1000) * 1000)};
-        select(fd + 1, &fds, nullptr, nullptr, &tv);
+static std::string clipboarddSocketPath() {
+    const char *env = std::getenv("RSTYPE_CLIPBOARDD_SOCK");
+    if (env && *env) {
+        return env;
     }
-}
-
-static uint64_t fnv1aHash(const std::string &data) {
-    uint64_t h = 1469598103934665603ULL;
-    for (unsigned char c : data) {
-        h ^= c;
-        h *= 1099511628211ULL;
-    }
-    return h;
-}
-
-static std::string clipboardImageDir() {
-    const char *xdg = std::getenv("XDG_DATA_HOME");
+    const char *cache = std::getenv("XDG_CACHE_HOME");
     std::string base;
-    if (xdg && *xdg) {
-        base = xdg;
+    if (cache && *cache) {
+        base = cache;
     } else {
         const char *home = std::getenv("HOME");
-        base = home && *home ? std::string(home) + "/.local/share" : "/tmp";
+        base = (home && *home) ? std::string(home) + "/.cache" : "/tmp";
     }
-    return base + "/rstype/clipboard-images";
+    return base + "/rstype/clipboardd.sock";
 }
 
-// 解析 PNG IHDR 尺寸；不是 PNG 返回 false。
-static bool pngSize(const std::string &data, uint32_t &w, uint32_t &h) {
-    static const unsigned char sig[8] = {0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a};
-    if (data.size() < 24 || std::memcmp(data.data(), sig, 8) != 0) {
+static std::string hexEncode(const std::string &s) {
+    static const char *kHex = "0123456789abcdef";
+    std::string out;
+    out.reserve(s.size() * 2);
+    for (unsigned char c : s) {
+        out.push_back(kHex[c >> 4]);
+        out.push_back(kHex[c & 0x0f]);
+    }
+    return out;
+}
+
+static bool hexDecode(const std::string &s, std::string &out) {
+    if (s.size() % 2 != 0) {
         return false;
     }
-    auto be32 = [&](size_t off) -> uint32_t {
-        return (static_cast<unsigned char>(data[off]) << 24) |
-               (static_cast<unsigned char>(data[off + 1]) << 16) |
-               (static_cast<unsigned char>(data[off + 2]) << 8) |
-               static_cast<unsigned char>(data[off + 3]);
+    auto val = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
     };
-    w = be32(16);
-    h = be32(20);
-    return w > 0 && h > 0 && w < 100000 && h < 100000;
+    out.clear();
+    out.reserve(s.size() / 2);
+    for (size_t i = 0; i < s.size(); i += 2) {
+        int hi = val(s[i]);
+        int lo = val(s[i + 1]);
+        if (hi < 0 || lo < 0) {
+            return false;
+        }
+        out.push_back(static_cast<char>((hi << 4) | lo));
+    }
+    return true;
 }
 
-static std::string saveClipboardImagePng(const std::string &data) {
-    uint32_t w = 0, h = 0;
-    if (!pngSize(data, w, h) || data.size() > 16 * 1024 * 1024) {
-        return {};
+static void clipboarddTrySpawn() {
+    static std::atomic<long long> lastAttemptMs{0};
+    const long long now = steadyNowMs();
+    long long prev = lastAttemptMs.load();
+    if (now - prev < 30000) {
+        return;
     }
-    const std::string dir = clipboardImageDir();
-    std::error_code ec;
-    std::filesystem::create_directories(dir, ec);
-    if (ec) {
-        return {};
+    if (!lastAttemptMs.compare_exchange_strong(prev, now)) {
+        return;
     }
-    char nameBuf[128];
-    std::snprintf(nameBuf, sizeof(nameBuf), "img-%ux%u-%016llx.png", w, h,
-                  static_cast<unsigned long long>(fnv1aHash(data)));
-    const std::string path = dir + "/" + nameBuf;
-    if (!std::filesystem::exists(path, ec)) {
-        std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
-        if (!ofs) {
-            return {};
+    const pid_t pid = fork();
+    if (pid == 0) {
+        setsid();
+        if (fork() != 0) {
+            _exit(0);
         }
-        ofs.write(data.data(), static_cast<std::streamsize>(data.size()));
-        if (!ofs) {
-            return {};
-        }
-    }
-    return path;
-}
-
-static ClipboardContent readClipboardNative() {
-    ClipboardContent result;
-    Display *d = XOpenDisplay(nullptr);
-    if (!d) {
-        d = XOpenDisplay(":0");
-    }
-    if (!d) {
-        return result;
-    }
-    const Window root = DefaultRootWindow(d);
-    Window win = XCreateSimpleWindow(d, root, 0, 0, 1, 1, 0, 0, 0);
-    XSelectInput(d, win, PropertyChangeMask);
-    Atom clipboard = XInternAtom(d, "CLIPBOARD", False);
-    Atom utf8 = XInternAtom(d, "UTF8_STRING", False);
-    Atom property = XInternAtom(d, "RSTYPE_CLIP_READ", False);
-    std::string data;
-    bool ok = fetchX11Selection(d, win, clipboard, utf8, property, data, 65536, 250);
-    if (!ok || data.empty()) {
-        ok = fetchX11Selection(d, win, clipboard, XA_STRING, property, data, 65536, 250);
-    }
-    if (ok && !data.empty()) {
-        result.text = data;
-        // 过滤明显的二进制（例如某些程序把图片放在 STRING 下）
-        bool printable = true;
-        for (unsigned char c : data) {
-            if (c == 0) {
-                printable = false;
-                break;
+        const int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, 0);
+            dup2(devnull, 1);
+            dup2(devnull, 2);
+            if (devnull > 2) {
+                close(devnull);
             }
         }
-        if (!printable) {
-            result.text.clear();
+        const char *envBin = std::getenv("RSTYPE_CLIPBOARDD_BIN");
+        if (envBin && *envBin) {
+            execl(envBin, "rstype-clipboardd", "serve", static_cast<char *>(nullptr));
+        }
+        const char *home = std::getenv("HOME");
+        if (home && *home) {
+            const std::string p = std::string(home) + "/.local/bin/rstype-clipboardd";
+            execl(p.c_str(), "rstype-clipboardd", "serve", static_cast<char *>(nullptr));
+        }
+        execl("/usr/bin/rstype-clipboardd", "rstype-clipboardd", "serve",
+              static_cast<char *>(nullptr));
+        execlp("rstype-clipboardd", "rstype-clipboardd", "serve", static_cast<char *>(nullptr));
+        _exit(127);
+    }
+    if (pid > 0) {
+        int status = 0;
+        waitpid(pid, &status, 0);
+    }
+}
+
+static bool clipboarddRequest(const std::string &cmd, std::string &reply, int timeoutMs = 600) {
+    const std::string sockPath = clipboarddSocketPath();
+    const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        return false;
+    }
+    struct timeval tv;
+    tv.tv_sec = timeoutMs / 1000;
+    tv.tv_usec = (timeoutMs % 1000) * 1000;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    struct sockaddr_un addr;
+    std::memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    if (sockPath.size() >= sizeof(addr.sun_path)) {
+        close(fd);
+        return false;
+    }
+    std::strncpy(addr.sun_path, sockPath.c_str(), sizeof(addr.sun_path) - 1);
+    if (connect(fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) != 0) {
+        close(fd);
+        clipboarddTrySpawn();
+        return false;
+    }
+    auto writeAll = [&](const char *buf, size_t n) {
+        size_t off = 0;
+        while (off < n) {
+            const ssize_t w = ::send(fd, buf + off, n - off, MSG_NOSIGNAL);
+            if (w <= 0) {
+                return false;
+            }
+            off += static_cast<size_t>(w);
+        }
+        return true;
+    };
+    auto readAll = [&](char *buf, size_t n) {
+        size_t off = 0;
+        while (off < n) {
+            const ssize_t r = ::recv(fd, buf + off, n - off, 0);
+            if (r <= 0) {
+                return false;
+            }
+            off += static_cast<size_t>(r);
+        }
+        return true;
+    };
+    const uint32_t len = static_cast<uint32_t>(cmd.size());
+    const unsigned char hdr[4] = {
+        static_cast<unsigned char>(len >> 24),
+        static_cast<unsigned char>(len >> 16),
+        static_cast<unsigned char>(len >> 8),
+        static_cast<unsigned char>(len),
+    };
+    bool ok = writeAll(reinterpret_cast<const char *>(hdr), 4) &&
+              writeAll(cmd.data(), cmd.size());
+    std::string out;
+    unsigned char rh[4];
+    if (ok && readAll(reinterpret_cast<char *>(rh), 4)) {
+        const uint32_t rlen = (static_cast<uint32_t>(rh[0]) << 24) |
+                              (static_cast<uint32_t>(rh[1]) << 16) |
+                              (static_cast<uint32_t>(rh[2]) << 8) |
+                              static_cast<uint32_t>(rh[3]);
+        if (rlen <= 8u * 1024 * 1024) {
+            out.resize(rlen);
+            if (rlen == 0 || readAll(&out[0], rlen)) {
+                reply = std::move(out);
+            } else {
+                ok = false;
+            }
+        } else {
             ok = false;
         }
+    } else {
+        ok = false;
     }
-    if (result.text.empty()) {
-        Atom png = XInternAtom(d, "image/png", False);
-        std::string img;
-        if (fetchX11Selection(d, win, clipboard, png, property, img, 16 * 1024 * 1024, 700) &&
-            !img.empty()) {
-            std::string path = saveClipboardImagePng(img);
-            if (!path.empty()) {
-                result.isImage = true;
-                result.imagePath = path;
-            }
-        }
-    }
-    XDestroyWindow(d, win);
-    XCloseDisplay(d);
-    return result;
+    close(fd);
+    return ok;
 }
 
-// ---- 原生 X11 图片剪贴板写回（选择所有者线程，支持 INCR）----
-static std::atomic<uint64_t> gImageClipboardGen{0};
-
-static void pasteClipboardShortcutAsync() {
-    std::thread([] {
-        usleep(120000);
-        Display *d = XOpenDisplay(nullptr);
-        if (!d) d = XOpenDisplay(":0");
-        if (!d) return;
-        auto fn = xTestFakeKeyEventFn();
-        if (fn) {
-            waitModifiersReleased(d, 300);
-            KeyCode ctrl = XKeysymToKeycode(d, XK_Control_L);
-            KeyCode v = XKeysymToKeycode(d, XK_v);
-            if (ctrl && v) {
-                fn(d, ctrl, 1, 0);
-                usleep(15000);
-                fn(d, v, 1, 0);
-                usleep(15000);
-                fn(d, v, 0, 0);
-                fn(d, ctrl, 0, 0);
-                XSync(d, False);
-            }
-        }
-        XCloseDisplay(d);
-    }).detach();
+static void clipboarddNotify(const std::string &cmd) {
+    std::string reply;
+    clipboarddRequest(cmd, reply, 120);
 }
 
-static void copyImageToClipboard(const std::string &path) {
-    std::ifstream ifs(path, std::ios::binary);
-    if (!ifs) return;
-    std::string data((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-    if (data.empty()) return;
-    static std::once_flag xinitOnce;
-    std::call_once(xinitOnce, [] { XInitThreads(); });
-    const uint64_t gen = ++gImageClipboardGen;
-    std::thread([gen, data] {
-        Display *d = XOpenDisplay(nullptr);
-        if (!d) d = XOpenDisplay(":0");
-        if (!d) return;
-        const Window root = DefaultRootWindow(d);
-        Window win = XCreateSimpleWindow(d, root, 0, 0, 1, 1, 0, 0, 0);
-        Atom clipboard = XInternAtom(d, "CLIPBOARD", False);
-        Atom targets = XInternAtom(d, "TARGETS", False);
-        Atom png = XInternAtom(d, "image/png", False);
-        Atom incrAtom = XInternAtom(d, "INCR", False);
-        XSetSelectionOwner(d, clipboard, win, CurrentTime);
-        XFlush(d);
-        if (XGetSelectionOwner(d, clipboard) != win) {
-            XDestroyWindow(d, win);
-            XCloseDisplay(d);
-            return;
-        }
-        struct Pending {
-            Window req = 0;
-            Atom prop = 0;
-            size_t off = 0;
-            bool active = false;
-        } pending;
-        auto sendChunk = [&] {
-            if (!pending.active) return;
-            if (pending.off < data.size()) {
-                const size_t n = std::min<size_t>(100000, data.size() - pending.off);
-                XChangeProperty(d, pending.req, pending.prop, png, 8, PropModeReplace,
-                                reinterpret_cast<const unsigned char *>(data.data() + pending.off),
-                                static_cast<int>(n));
-                pending.off += n;
-            } else {
-                XChangeProperty(d, pending.req, pending.prop, png, 8, PropModeReplace, nullptr, 0);
-                pending.active = false;
+// 当前剪贴板面板选中的条目 key（文本内容或图片路径）；不在面板中返回 false。
+static bool currentClipboardKey(RsEngine *engine, std::string &key) {
+    if (!engine || !rstype_is_clipboard_panel(engine)) {
+        return false;
+    }
+    const char *t = rstype_candidate_text(engine, rstype_cursor(engine));
+    if (!t || !*t) {
+        return false;
+    }
+    key = t;
+    return true;
+}
+
+// 打开 v 面板前向服务发一次 SYNC（读取系统剪贴板 + 取回完整历史）。
+// 返回 false 表示服务不可达（调用方设置降级提示）。
+static bool syncClipboardFromService(RsEngine *engine) {
+    std::string reply;
+    if (!clipboarddRequest("SYNC", reply, 700)) {
+        return false;
+    }
+    if (reply.compare(0, 4, "LIST") != 0 || (reply.size() > 4 && reply[4] != '\n')) {
+        return false;
+    }
+    rstype_clipboard_sync_begin(engine);
+    size_t pos = reply.find('\n');
+    if (pos != std::string::npos) {
+        pos += 1;
+        while (pos <= reply.size()) {
+            const size_t nl = reply.find('\n', pos);
+            const std::string line =
+                (nl == std::string::npos) ? reply.substr(pos) : reply.substr(pos, nl - pos);
+            pos = (nl == std::string::npos) ? reply.size() + 1 : nl + 1;
+            if (line.empty()) {
+                continue;
             }
-            XFlush(d);
-        };
-        const int fd = ConnectionNumber(d);
-        while (gen == gImageClipboardGen.load()) {
-            while (XPending(d)) {
-                XEvent ev;
-                XNextEvent(d, &ev);
-                if (ev.type == SelectionClear) {
-                    pending.active = false;
-                    goto done;
+            const size_t t1 = line.find('\t');
+            if (t1 == std::string::npos) continue;
+            const size_t t2 = line.find('\t', t1 + 1);
+            if (t2 == std::string::npos) continue;
+            const size_t t3 = line.find('\t', t2 + 1);
+            if (t3 == std::string::npos) continue;
+            const std::string kind = line.substr(0, t1);
+            std::string key;
+            if (!hexDecode(line.substr(t1 + 1, t2 - t1 - 1), key)) continue;
+            const bool pinned = line.substr(t2 + 1, t3 - t2 - 1) == "1";
+            const unsigned long long ts = std::strtoull(line.substr(t3 + 1).c_str(), nullptr, 10);
+            const uint32_t flags =
+                (pinned ? 1u : 0u) | (kind == "IMAGE" ? 2u : 0u);
+            rstype_clipboard_sync_entry(engine, key.c_str(), static_cast<uint64_t>(ts), flags);
+        }
+    }
+    rstype_clipboard_sync_commit(engine);
+    return true;
+}
+
+// ---- 输入服务 org.rstype.Input 适配层客户端（RF-07）----
+//
+// rstype-inputd 监听 Unix socket 并对外提供 D-Bus org.rstype.Input（SetMode/Mode/Version）。
+// addon 作为客户端保持一条长连接：收到 SET_MODE 时只写入原子 pendingMode，
+// 由主线程在下一次 keyEvent 开头应用并刷新状态栏（不跨线程碰引擎/UI）；
+// 用户单按 Shift 或点击状态栏切换模式后通过 MODE 行上报。
+struct InputdBridge {
+    std::atomic<int> pendingMode{-1};  // -1 无，0 中文，1 英文
+    std::atomic<int> reportedMode{0};  // 主线程维护：0 中文，1 英文（HELLO 上报用）
+    std::atomic<int> fd{-1};
+    std::mutex writeMu;
+    std::atomic<bool> stop{false};
+};
+
+static std::string inputdSocketPath() {
+    const char *env = std::getenv("RSTYPE_INPUTD_SOCK");
+    if (env && *env) {
+        return env;
+    }
+    const char *cache = std::getenv("XDG_CACHE_HOME");
+    std::string base;
+    if (cache && *cache) {
+        base = cache;
+    } else {
+        const char *home = std::getenv("HOME");
+        base = (home && *home) ? std::string(home) + "/.cache" : "/tmp";
+    }
+    return base + "/rstype/inputd.sock";
+}
+
+static void inputdBridgeStart(const std::shared_ptr<InputdBridge> &b) {
+    std::thread([b]() {
+        while (!b->stop.load()) {
+            const std::string path = inputdSocketPath();
+            const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+            if (fd < 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+                continue;
+            }
+            sockaddr_un addr{};
+            addr.sun_family = AF_UNIX;
+            bool ok = path.size() < sizeof(addr.sun_path);
+            if (ok) {
+                std::strncpy(addr.sun_path, path.c_str(), sizeof(addr.sun_path) - 1);
+                ok = connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0;
+            }
+            if (!ok) {
+                close(fd);
+                std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+                continue;
+            }
+            char hello[64];
+            const int hlen = std::snprintf(hello, sizeof(hello), "HELLO\t%d\t%s\n",
+                                           static_cast<int>(getpid()),
+                                           b->reportedMode.load() == 1 ? "en" : "cn");
+            if (hlen > 0) {
+                (void)::send(fd, hello, static_cast<size_t>(hlen), MSG_NOSIGNAL);
+            }
+            b->fd.store(fd);
+            std::string buf;
+            char tmp[256];
+            while (!b->stop.load()) {
+                const ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
+                if (n <= 0) {
+                    break;
                 }
-                if (ev.type == SelectionRequest) {
-                    auto req = ev.xselectionrequest;
-                    XEvent reply;
-                    std::memset(&reply, 0, sizeof(reply));
-                    reply.xselection.type = SelectionNotify;
-                    reply.xselection.display = req.display;
-                    reply.xselection.requestor = req.requestor;
-                    reply.xselection.selection = req.selection;
-                    reply.xselection.target = req.target;
-                    reply.xselection.time = req.time;
-                    reply.xselection.property = None;
-                    if (req.target == targets) {
-                        Atom list[] = {png, targets};
-                        XChangeProperty(d, req.requestor, req.property, XA_ATOM, 32, PropModeReplace,
-                                        reinterpret_cast<const unsigned char *>(list), 2);
-                        reply.xselection.property = req.property;
-                    } else if (req.target == png && req.property != None) {
-                        if (data.size() <= 100000) {
-                            XChangeProperty(d, req.requestor, req.property, png, 8, PropModeReplace,
-                                            reinterpret_cast<const unsigned char *>(data.data()),
-                                            static_cast<int>(data.size()));
-                            reply.xselection.property = req.property;
-                        } else {
-                            unsigned long total = static_cast<unsigned long>(data.size());
-                            XChangeProperty(d, req.requestor, req.property, incrAtom, 32,
-                                            PropModeReplace,
-                                            reinterpret_cast<const unsigned char *>(&total), 1);
-                            reply.xselection.property = req.property;
-                            pending = Pending{req.requestor, req.property, 0, true};
-                            XSelectInput(d, req.requestor, PropertyChangeMask);
-                        }
+                buf.append(tmp, static_cast<size_t>(n));
+                size_t nl;
+                while ((nl = buf.find('\n')) != std::string::npos) {
+                    const std::string line = buf.substr(0, nl);
+                    buf.erase(0, nl + 1);
+                    if (line.rfind("SET_MODE\t", 0) == 0) {
+                        const std::string mode = line.substr(9);
+                        b->pendingMode.store(mode == "en" ? 1 : 0);
                     }
-                    XSendEvent(d, req.requestor, False, 0, &reply);
-                    XFlush(d);
-                } else if (ev.type == PropertyNotify && pending.active &&
-                           ev.xproperty.window == pending.req && ev.xproperty.atom == pending.prop &&
-                           ev.xproperty.state == PropertyDelete) {
-                    sendChunk();
                 }
             }
-            fd_set fds;
-            FD_ZERO(&fds);
-            FD_SET(fd, &fds);
-            timeval tv{0, 100000};
-            select(fd + 1, &fds, nullptr, nullptr, &tv);
-            if (XGetSelectionOwner(d, clipboard) != win) {
+            b->fd.store(-1);
+            close(fd);
+            if (b->stop.load()) {
                 break;
             }
+            std::this_thread::sleep_for(std::chrono::milliseconds(800));
         }
-    done:
-        XDestroyWindow(d, win);
-        XCloseDisplay(d);
     }).detach();
-    pasteClipboardShortcutAsync();
+}
+
+static void inputdBridgeStop(const std::shared_ptr<InputdBridge> &b) {
+    b->stop.store(true);
+    const int fd = b->fd.load();
+    if (fd >= 0) {
+        ::shutdown(fd, SHUT_RDWR);
+    }
+}
+
+static void inputdBridgeReportMode(const std::shared_ptr<InputdBridge> &b, bool english) {
+    const int cur = english ? 1 : 0;
+    const int prev = b->reportedMode.exchange(cur);
+    if (prev == cur) {
+        return;
+    }
+    const int fd = b->fd.load();
+    if (fd < 0) {
+        return;
+    }
+    const char *msg = english ? "MODE\ten\n" : "MODE\tcn\n";
+    std::lock_guard<std::mutex> lk(b->writeMu);
+    (void)::send(fd, msg, std::strlen(msg), MSG_NOSIGNAL);
 }
 
 // 候选条显示截断：按显示宽度估算（中文/全角=1，ASCII≈0.55）限制在约 24 个汉字宽，
@@ -595,263 +564,6 @@ bool isTextKeySym(KeySym sym) {
     return sym >= 0x21 && sym <= 0x7e;
 }
 
-bool isUkuiMenuWindow(Display *d, Window w) {
-    if (!w) {
-        return false;
-    }
-    bool matched = false;
-    char *name = nullptr;
-    if (XFetchName(d, w, &name) && name) {
-        matched = std::strcmp(name, "ukui-menu") == 0;
-        XFree(name);
-    }
-    if (!matched) {
-        Atom netName = XInternAtom(d, "_NET_WM_NAME", False);
-        Atom utf8 = XInternAtom(d, "UTF8_STRING", False);
-        Atom type = None;
-        int fmt = 0;
-        unsigned long n = 0, after = 0;
-        unsigned char *data = nullptr;
-        if (XGetWindowProperty(d, w, netName, 0, 64, False, utf8, &type, &fmt, &n, &after,
-                               &data) == Success &&
-            data) {
-            if (n == std::strlen("ukui-menu") && std::memcmp(data, "ukui-menu", n) == 0) {
-                matched = true;
-            }
-            XFree(data);
-        }
-    }
-    if (!matched) {
-        return false;
-    }
-    XWindowAttributes attr;
-    return XGetWindowAttributes(d, w, &attr) && attr.map_state == IsViewable && attr.width > 200;
-}
-
-Window findUkuiMenuWindow(Display *d, Window w, int depth) {
-    static thread_local int budget = 0;
-    if (depth == 0) {
-        budget = 3000;
-        // 优先查窗口管理器维护的顶层客户端窗口列表，避免遍历整棵窗口树
-        const Window root = DefaultRootWindow(d);
-        for (const char *prop : {"_NET_CLIENT_LIST_STACKING", "_NET_CLIENT_LIST"}) {
-            Atom atom = XInternAtom(d, prop, True);
-            if (!atom) {
-                continue;
-            }
-            Atom type = None;
-            int fmt = 0;
-            unsigned long n = 0, after = 0;
-            unsigned char *data = nullptr;
-            if (XGetWindowProperty(d, root, atom, 0, 2048, False, XA_WINDOW, &type, &fmt, &n,
-                                   &after, &data) == Success &&
-                data) {
-                Window found = 0;
-                auto *ids = reinterpret_cast<Window *>(data);
-                for (unsigned long i = 0; i < n && !found; ++i) {
-                    if (isUkuiMenuWindow(d, ids[i])) {
-                        found = ids[i];
-                    }
-                }
-                XFree(data);
-                if (found) {
-                    return found;
-                }
-            }
-        }
-    }
-    if (depth > 16 || budget <= 0) {
-        return 0;
-    }
-    --budget;
-    if (isUkuiMenuWindow(d, w)) {
-        return w;
-    }
-    Window root, parent, *children = nullptr;
-    unsigned int count = 0;
-    if (XQueryTree(d, w, &root, &parent, &children, &count)) {
-        Window result = 0;
-        for (unsigned int i = 0; i < count && !result && budget > 0; ++i) {
-            result = findUkuiMenuWindow(d, children[i], depth + 1);
-        }
-        if (children) {
-            XFree(children);
-        }
-        if (result) {
-            return result;
-        }
-    }
-    return 0;
-}
-
-// ukui-menu 3.26.0 的 MainWindow::inputMethodEvent 在搜索框 QLineEdit 尚未获得焦点时会
-// 调用 setLineEditFocus -> QLineEdit::setFocus；Qt 的 fcitx 平台输入插件在
-// focusObjectChanged 中同步再发 QInputMethodEvent，导致
-// setFocus -> inputMethodEvent -> setFocus 无限递归（栈溢出 core dump、开始菜单关闭）。
-// 解决：第一次键入字符前，向 ukui-menu 的搜索框发送一次合成鼠标点击（XSendEvent，
-// 不移动真实鼠标），让 QLineEdit 先获得焦点；之后输入法事件发给 QLineEdit，一切正常。
-static bool clickUkuiMenuSearchBox() {
-    Display *d = XOpenDisplay(nullptr);
-    if (!d) {
-        // fcitx5 若由 D-Bus 激活可能没有 DISPLAY 环境变量；Kylin 桌面固定 :0，兜底尝试
-        d = XOpenDisplay(":0");
-    }
-    if (!d) {
-        return false;
-    }
-    const Window root = DefaultRootWindow(d);
-    Window target = findUkuiMenuWindow(d, root, 0);
-    bool ok = false;
-    if (target) {
-        XWindowAttributes attr;
-        if (XGetWindowAttributes(d, target, &attr) && attr.map_state == IsViewable && attr.width > 200) {
-            int rx = 0, ry = 0;
-            Window child = None;
-            XTranslateCoordinates(d, target, root, 0, 0, &rx, &ry, &child);
-            // 搜索框在菜单顶部，水平居中，约占窗口高度 4%（不同尺寸菜单按比例取）
-            const int px = attr.width / 2;
-            int py = static_cast<int>(attr.height * 0.038);
-            if (py < 8) {
-                py = 8;
-            }
-            XEvent ev;
-            std::memset(&ev, 0, sizeof(ev));
-            ev.xbutton.type = ButtonPress;
-            ev.xbutton.display = d;
-            ev.xbutton.window = target;
-            ev.xbutton.root = root;
-            ev.xbutton.subwindow = None;
-            ev.xbutton.time = CurrentTime;
-            ev.xbutton.x = px;
-            ev.xbutton.y = py;
-            ev.xbutton.x_root = rx + px;
-            ev.xbutton.y_root = ry + py;
-            ev.xbutton.state = 0;
-            ev.xbutton.button = Button1;
-            ev.xbutton.same_screen = True;
-            XSendEvent(d, target, True, ButtonPressMask, &ev);
-            ev.xbutton.type = ButtonRelease;
-            XSendEvent(d, target, True, ButtonReleaseMask, &ev);
-            XFlush(d);
-            XSync(d, False);
-            ok = true;
-            // 给 Qt 事件循环一点时间处理聚焦，避免输入法事件先到时搜索框尚未聚焦
-            usleep(60000);
-        }
-    }
-    XCloseDisplay(d);
-    return ok;
-}
-
-// ---- X11 XTest 合成按键 ----
-//
-// GTK 的 fcitx4 输入模块收到 fcitx 的 ForwardKey 信号后会把按键包成 GdkEvent
-// 放进 GDK 队列，由当前 GTK 焦点控件处理；但 Electron/Chromium 等应用没有普通
-// GTK 窗口来分派这个合成事件，ForwardKey 会被直接丢掉，导致自动配对后光标没有
-// 移到两个符号中间（或者右括号跳过失败）。这里用 XTest 在 X 服务器层注入真实的
-// 左/右方向键事件，GTK/Qt/Chromium/终端都能收到，且不会依赖 GTK 事件分发。
-static XTestFakeKeyEventFn xTestFakeKeyEventFn() {
-    static std::mutex mu;
-    static XTestFakeKeyEventFn fn = nullptr;
-    static bool tried = false;
-    std::lock_guard<std::mutex> lock(mu);
-    if (!tried) {
-        tried = true;
-        void *handle = dlopen("libXtst.so.6", RTLD_LAZY | RTLD_LOCAL);
-        if (handle) {
-            fn = reinterpret_cast<XTestFakeKeyEventFn>(dlsym(handle, "XTestFakeKeyEvent"));
-        }
-    }
-    return fn;
-}
-
-static bool x11KeyReady() {
-    static std::mutex mu;
-    static int ready = -1;
-    std::lock_guard<std::mutex> lock(mu);
-    if (ready < 0) {
-        if (!xTestFakeKeyEventFn()) {
-            ready = 0;
-        } else {
-            Display *d = XOpenDisplay(nullptr);
-            if (!d) {
-                d = XOpenDisplay(":0");
-            }
-            ready = d ? 1 : 0;
-            if (d) {
-                XCloseDisplay(d);
-            }
-        }
-    }
-    return ready == 1;
-}
-
-// 等物理修饰键松开：中文括号/引号多由 Shift+数字/符号 输入，若在 Shift 还按着时注入
-// Left，会变成 Shift+Left（选中/按词移动），把刚补上的右半选中甚至替换掉。
-static void waitModifiersReleased(Display *d, int timeoutMs) {
-    const unsigned long mods[] = {XK_Shift_L, XK_Shift_R, XK_Control_L, XK_Control_R,
-                                  XK_Alt_L, XK_Alt_R, XK_Super_L, XK_Super_R};
-    KeyCode codes[8] = {0};
-    for (int i = 0; i < 8; ++i) {
-        codes[i] = XKeysymToKeycode(d, mods[i]);
-    }
-    for (int waited = 0; waited <= timeoutMs; waited += 5) {
-        char keys[32];
-        XQueryKeymap(d, keys);
-        bool held = false;
-        for (int i = 0; i < 8; ++i) {
-            const KeyCode kc = codes[i];
-            if (kc != 0 && (keys[kc / 8] & (1 << (kc % 8)))) {
-                held = true;
-                break;
-            }
-        }
-        if (!held) {
-            return;
-        }
-        usleep(5000);
-    }
-}
-
-static bool sendSyntheticKey(unsigned long sym) {
-    auto fn = xTestFakeKeyEventFn();
-    if (!fn) {
-        return false;
-    }
-    Display *d = XOpenDisplay(nullptr);
-    if (!d) {
-        d = XOpenDisplay(":0");
-    }
-    if (!d) {
-        return false;
-    }
-    const KeyCode keycode = XKeysymToKeycode(d, sym);
-    bool ok = false;
-    if (keycode != 0) {
-        waitModifiersReleased(d, 1000);
-        fn(d, keycode, 1, 0);
-        usleep(4000);
-        fn(d, keycode, 0, 0);
-        XSync(d, False);
-        ok = true;
-    }
-    XCloseDisplay(d);
-    return ok;
-}
-
-static void scheduleSyntheticKey(unsigned long sym, int delayMs) {
-    static std::once_flag initOnce;
-    std::call_once(initOnce, [] {
-        XInitThreads();
-    });
-    std::thread([sym, delayMs]() {
-        if (delayMs > 0) {
-            usleep(static_cast<useconds_t>(delayMs) * 1000);
-        }
-        sendSyntheticKey(sym);
-    }).detach();
-}
-
 } // namespace
 
 class RsTypeEngine;
@@ -872,12 +584,7 @@ public:
     bool ukuiMenuFocused = false;
     // 自动补全的右半字符栈（括号/引号的右半）；再次按对应右半键时跳过已有右字符，
     // 光标移动/焦点切换后清空。
-    std::vector<std::string> pendingClose;
-    // 插件自己通过 XTest 注入的 Left/Right 次数：这些事件回到 fcitx 时不要清空 pendingClose
-    int syntheticLeft = 0;
-    int syntheticRight = 0;
     // 上一个直接输出的字符是否为数字（数字内 . , : 等保持半角）
-    bool lastWasDigit = false;
 };
 
 class RsTypeCandidateWord : public CandidateWord {
@@ -899,13 +606,11 @@ public:
         : owner_(owner), ic_(ic), expanded_(expanded), gridPage_(gridPage),
           gridPageCount_(gridPageCount) {}
     void setPage(int page) override;
-    int gridColumns() const override { return gridCols_; }
     int gridSpan(int idx) const override {
         return idx >= 0 && static_cast<size_t>(idx) < gridSpans_.size()
                    ? gridSpans_[static_cast<size_t>(idx)]
                    : 1;
     }
-    void setGridColumns(int cols) { gridCols_ = cols > 0 ? cols : 6; }
     void setGridSpans(std::vector<int> spans) { gridSpans_ = std::move(spans); }
     bool hasPrev() const override { return gridPage_ > 0; }
     bool hasNext() const override { return gridPage_ + 1 < gridPageCount_; }
@@ -918,50 +623,16 @@ private:
     bool expanded_ = false;
     int gridPage_ = 0;
     int gridPageCount_ = 1;
-    int gridCols_ = 6;
     std::vector<int> gridSpans_;
 };
 
-// 后台自动检查更新：fcitx5 启动约 8 秒后调用一次 `rstype-config check-update --auto --notify`。
-// 是否联网、每天最多一次、失败 1 小时后重试、同一版本只提醒一次都由命令行按配置/状态文件控制，
-// 子进程独立运行，不阻塞打字；RSTYPE_NO_UPDATE_CHECK=1 或 CheckUpdate=False 时直接跳过。
-void startBackgroundUpdateCheck() {
-    static std::atomic<bool> started{false};
-    if (started.exchange(true)) {
-        return;
-    }
-    std::thread([] {
-        std::this_thread::sleep_for(std::chrono::seconds(8));
-        const char *home = std::getenv("HOME");
-        std::vector<std::string> candidates;
-        if (home && *home) {
-            candidates.push_back(std::string(home) + "/.local/bin/rstype-config");
-        }
-        candidates.push_back("/usr/local/bin/rstype-config");
-        candidates.push_back("/usr/bin/rstype-config");
-        for (const auto &exe : candidates) {
-            if (access(exe.c_str(), X_OK) != 0) {
-                continue;
-            }
-            pid_t pid = fork();
-            if (pid == 0) {
-                setsid();
-                execl(exe.c_str(), "rstype-config", "check-update", "--auto", "--notify",
-                      static_cast<char *>(nullptr));
-                _exit(127);
-            }
-            if (pid > 0) {
-                int status = 0;
-                waitpid(pid, &status, 0);
-            }
-            break;
-        }
-    }).detach();
-}
-
+// fcitx5 薄适配层：只处理按键/输入框事件转发、动作执行、候选窗/预编辑/auxDown 呈现、
+// 状态栏动作与生命周期；业务判定全部在 Rust 侧（见 docs/平台适配契约-platform-ime.md）。
 class RsTypeEngine : public InputMethodEngine {
 public:
     explicit RsTypeEngine(Instance *instance) : instance_(instance) {
+        bridge_ = std::make_shared<InputdBridge>();
+        inputdBridgeStart(bridge_);
         langAction_.setShortText("中");
         langAction_.setLongText("切换中/英文");
         langAction_.connect<SimpleAction::Activated>([this](InputContext *ic) {
@@ -975,6 +646,7 @@ public:
                 }
             }
             syncStatusAction(ic);
+            notifyMode();
         });
         punctAction_.setShortText("全角标点");
         punctAction_.setLongText("切换全角/半角标点");
@@ -1005,15 +677,20 @@ public:
                 auto &icEvent = static_cast<InputContextEvent &>(event);
                 auto it = states_.find(icEvent.inputContext());
                 if (it != states_.end() && it->second) {
-                    it->second->pendingClose.clear();
+                    if (it->second->engine) {
+                        rstype_punct_clear_pending(it->second->engine);
+                    }
                     it->second->ukuiMenuFocused = false;
                 }
             });
-        startBackgroundUpdateCheck();
     }
 
     ~RsTypeEngine() override {
+        if (bridge_) {
+            inputdBridgeStop(bridge_);
+        }
         states_.clear();
+        rstype_stats_flush();
         instance_->userInterfaceManager().unregisterAction(&langAction_);
         instance_->userInterfaceManager().unregisterAction(&punctAction_);
     }
@@ -1036,10 +713,17 @@ public:
     void syncStatusAction(InputContext *ic) {
         FCITX_UNUSED(ic);
         // 只更新动作文本；不要在菜单点击回调里触发 StatusArea 刷新/重建，
-        // 否则 classicui 托盘菜单在下次右键时会立即被收起。
+        // 否则托盘菜单在下次右键时会立即被收起。
         langAction_.setShortText(english_ ? "英" : "中");
         punctAction_.setShortText(punctHalf_ ? "半角标点" : "全角标点");
         punctAction_.setChecked(punctHalf_);
+    }
+
+    // 把主线程切换后的中/英模式上报给 rstype-inputd（org.rstype.Input 的 Mode() 同步用）
+    void notifyMode() {
+        if (bridge_) {
+            inputdBridgeReportMode(bridge_, english_);
+        }
     }
 
     void keyEvent(const InputMethodEntry &entry, KeyEvent &keyEvent) override {
@@ -1052,6 +736,17 @@ public:
         if (!st || !st->engine) {
             return;
         }
+        // RF-07：应用 org.rstype.Input SetMode 下发的模式（主线程在按键前统一生效）
+        if (bridge_) {
+            const int pm = bridge_->pendingMode.exchange(-1);
+            if (pm >= 0) {
+                const bool wantEnglish = (pm == 1);
+                if (wantEnglish != english_) {
+                    english_ = wantEnglish;
+                    syncStatusAction(ic);
+                }
+            }
+        }
         const Key key = keyEvent.key();
         const KeySym sym = key.sym();
         const KeyStates states = key.states();
@@ -1060,6 +755,11 @@ public:
         const bool super = states.test(KeyState::Super);
         const bool shift = states.test(KeyState::Shift);
         const bool release = keyEvent.isRelease();
+
+        // RF-07：按键统计只做计数转发（默认关闭；Rust 侧判定并聚合，不记录内容/序列）
+        if (!release) {
+            rstype_stats_note_key(st->engine, statsKeyCode(sym));
+        }
 
         // ---- 单按 Shift 切中/英（0.35s 双击由上层热键处理，这里只区分「单独按下」）----
         if (sym == FcitxKey_Shift_L || sym == FcitxKey_Shift_R) {
@@ -1072,13 +772,14 @@ public:
             }
             if (release) {
                 if (st->shiftPressed && !st->shiftUsed) {
-                    // 组合中单按 Shift（参考微信输入法）：先把已经输入的字母原样上屏，
+                    // 组合中单按 Shift：先把已经输入的字母原样上屏，
                     // 再切换中英文；不能直接 reset 把输入内容静默丢掉。
                     if (rstype_is_composing(st->engine)) {
                         applyAction(ic, st, rstype_enter(st->engine));
                     }
                     english_ = !english_;
                     syncStatusAction(ic);
+                    notifyMode();
                 }
                 st->shiftPressed = false;
                 st->shiftUsed = false;
@@ -1105,9 +806,14 @@ public:
 
         // 剪贴板面板：Ctrl+P 切换当前条目的置顶状态
         if (ctrl && !alt && !super && sym == FcitxKey_p && composing) {
+            std::string pinKey;
+            const bool haveKey = currentClipboardKey(st->engine, pinKey);
             uint32_t a = rstype_toggle_pin_current(st->engine);
             if (a != RSTYPE_ACTION_NOT_HANDLED) {
                 applyAction(ic, st, a);
+                if (haveKey) {
+                    clipboarddNotify("TOGGLE_PIN\t" + hexEncode(pinKey));
+                }
                 keyEvent.accept();
                 return;
             }
@@ -1121,13 +827,25 @@ public:
             keyEvent.accept();
             return;
         }
-        // 剪贴板面板：Delete 删除当前条目，Shift+Delete 清空全部
+        // 剪贴板面板：Delete 删除当前条目，Shift+Delete 清空全部（同步通知剪贴板服务）
         if (composing && !ctrl && !alt && !super && sym == FcitxKey_Delete &&
             rstype_is_clipboard_panel(st->engine)) {
-            uint32_t a = shift ? rstype_clear_clipboard_history(st->engine)
-                               : rstype_delete_clipboard_current(st->engine);
-            if (a != RSTYPE_ACTION_NOT_HANDLED) {
-                applyAction(ic, st, a);
+            if (shift) {
+                uint32_t a = rstype_clear_clipboard_history(st->engine);
+                if (a != RSTYPE_ACTION_NOT_HANDLED) {
+                    applyAction(ic, st, a);
+                    clipboarddNotify("CLEAR");
+                }
+            } else {
+                std::string delKey;
+                const bool haveKey = currentClipboardKey(st->engine, delKey);
+                uint32_t a = rstype_delete_clipboard_current(st->engine);
+                if (a != RSTYPE_ACTION_NOT_HANDLED) {
+                    applyAction(ic, st, a);
+                    if (haveKey) {
+                        clipboarddNotify("DELETE\t" + hexEncode(delKey));
+                    }
+                }
             }
             keyEvent.accept();
             return;
@@ -1157,7 +875,7 @@ public:
                 if (traceMenu) {
                     std::fprintf(stderr, "[rstype-trace] ukui-menu auto-click search box\n");
                 }
-                if (clickUkuiMenuSearchBox()) {
+                if (rstype_platform_ukui_click_search()) {
                     st->ukuiMenuFocused = true;
                 }
             }
@@ -1179,16 +897,19 @@ public:
             // fcitx5 的 KeyEvent 会把 Shift + 字母归一化为大写 keysym（并清掉 Shift 状态位），
             // 所以用「keysym 是大写字母」判断用户按住 Shift（CapsLock 也会得到大写 keysym）。
             const bool upper = (sym >= FcitxKey_A && sym <= FcitxKey_Z) || shift;
-            // 中文模式组合中按住 Shift + 字母（参考微信输入法「Shift 直出大写」）：
+            // 中文模式组合中按住 Shift + 字母（Shift 直出大写）：
             // 先把当前候选上屏（若有），再直接输出大写字母，不再折进拼音缓冲；
             // 例如输入 ni 后按 Shift+H 得到「你H」，接着打 hao 仍可继续组词。
             // v 工具栏（计算器 / 各面板）保持原有搜索与输入行为，不抢 Shift 字母。
             if (composing && upper && !english_ && !rstype_is_v_mode(st->engine)) {
                 applyAction(ic, st, rstype_space(st->engine));
                 char buf[2] = {static_cast<char>(std::toupper(static_cast<unsigned char>(sym & 0xff))), '\0'};
-                ic->commitString(fullwidth_ ? fullwidthChar(static_cast<unsigned char>(buf[0]))
-                                            : std::string(buf));
-                st->lastWasDigit = false;
+                const std::string out = fullwidth_ ? std::string(rstype_fullwidth_char(
+                                                   st->engine, static_cast<unsigned char>(buf[0])))
+                                            : std::string(buf);
+                ic->commitString(out);
+                rstype_stats_note_commit(st->engine, out.c_str());
+                rstype_punct_note_digit(st->engine, 0);
                 keyEvent.accept();
                 return;
             }
@@ -1198,22 +919,21 @@ public:
                 if (upper) {
                     buf[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(buf[0])));
                 }
-                ic->commitString(fullwidth_ ? fullwidthChar(static_cast<unsigned char>(buf[0]))
-                                            : std::string(buf));
-                st->lastWasDigit = false;
+                const std::string out = fullwidth_ ? std::string(rstype_fullwidth_char(
+                                                   st->engine, static_cast<unsigned char>(buf[0])))
+                                            : std::string(buf);
+                ic->commitString(out);
+                rstype_stats_note_commit(st->engine, out.c_str());
+                rstype_punct_note_digit(st->engine, 0);
                 keyEvent.accept();
                 return;
             }
             uint32_t ch = static_cast<uint32_t>(std::tolower(static_cast<int>(sym)));
             if (!composing && ch == 'v' && rstype_clipboard_history(st->engine)) {
-                ClipboardContent clip = readClipboardNative();
-                if (clip.isImage && !clip.imagePath.empty()) {
-                    rstype_add_clipboard_image(st->engine, clip.imagePath.c_str());
-                } else if (!clip.text.empty()) {
-                    rstype_add_clipboard_item(st->engine, clip.text.c_str());
-                }
+                const bool svcOk = syncClipboardFromService(st->engine);
+                rstype_set_clipboard_unavailable(st->engine, svcOk ? 0 : 1);
             }
-            st->lastWasDigit = false;
+            rstype_punct_note_digit(st->engine, 0);
             applyAction(ic, st, rstype_process_char(st->engine, ch));
             keyEvent.accept();
             return;
@@ -1249,7 +969,7 @@ public:
             }
             if (sym == FcitxKey_Escape && !shift && !ctrl && !alt && !super &&
                 rstype_is_expanded(st->engine)) {
-                // 参考微信输入法：展开网格时按 Esc 直接关闭候选框并取消本次组合
+                // 展开网格时按 Esc 直接关闭候选框并取消本次组合
                 applyAction(ic, st, rstype_escape(st->engine));
                 keyEvent.accept();
                 return;
@@ -1287,7 +1007,7 @@ public:
                              : rstype_move_cursor(st->engine, 1);
             } else if (sym == FcitxKey_Up) {
                 if (rstype_is_expanded(st->engine)) {
-                    // 参考微信输入法：网格第一行按上箭头收起网格，其余行正常上移
+                    // 网格第一行按上箭头收起网格，其余行正常上移
                     action = rstype_grid_first_row(st->engine)
                                  ? rstype_set_expanded(st->engine, 0)
                                  : rstype_grid_move(st->engine, 0, -1);
@@ -1315,14 +1035,13 @@ public:
             } else if (sym == FcitxKey_quotedbl) {
                 // 组合中按英文双引号键：先上屏当前候选，再输入中文引号（自动配对、光标居中）
                 applyAction(ic, st, rstype_space(st->engine));
-                commitQuote(ic, st, true);
-                st->lastWasDigit = false;
+                applyPunctQuote(ic, st, true);
                 action = RSTYPE_ACTION_NOT_HANDLED;
-            } else if (mapPunct(sym)) {
+            } else if (isPunctKeySym(sym)) {
                 // 标点：先上屏当前候选，再上屏中文标点（全角/半角按配置）
                 applyAction(ic, st, rstype_space(st->engine));
                 if (!english_) {
-                    commitPunct(ic, st, sym, false);
+                    applyPunctKey(ic, st, punctCode(sym));
                 }
                 action = RSTYPE_ACTION_NOT_HANDLED;
             } else {
@@ -1346,74 +1065,47 @@ public:
                     return;
                 }
             }
-            if (!english_) {
-                if (sym == FcitxKey_quotedbl) {
-                    commitQuote(ic, st, true);
-                    st->lastWasDigit = false;
-                    keyEvent.accept();
-                    return;
-                }
-                if (sym == FcitxKey_apostrophe) {
-                    commitQuote(ic, st, false);
-                    st->lastWasDigit = false;
-                    keyEvent.accept();
-                    return;
-                }
-                if (mapPunct(sym)) {
-                    commitPunct(ic, st, sym, st->lastWasDigit);
-                    keyEvent.accept();
-                    return;
-                }
-            } else {
-                // 英文模式：括号/引号同样自动配对（半角 ASCII，补右半并居中光标）
-                if (sym == FcitxKey_quotedbl) {
-                    commitQuote(ic, st, true);
-                    st->lastWasDigit = false;
-                    keyEvent.accept();
-                    return;
-                }
-                if (sym == FcitxKey_apostrophe) {
-                    commitQuote(ic, st, false);
-                    st->lastWasDigit = false;
-                    keyEvent.accept();
-                    return;
-                }
-                if (handlePairedBracket(ic, st, sym)) {
-                    st->lastWasDigit = false;
+            if (sym == FcitxKey_quotedbl) {
+                applyPunctQuote(ic, st, true);
+                keyEvent.accept();
+                return;
+            }
+            if (sym == FcitxKey_apostrophe) {
+                applyPunctQuote(ic, st, false);
+                keyEvent.accept();
+                return;
+            }
+            if (isPunctKeySym(sym)) {
+                // 标点/括号决策由引擎给出；英文模式下非括号标点返回 0，放行给应用
+                const uint32_t handled = applyPunctKey(ic, st, punctCode(sym));
+                if (!english_ || handled > 0) {
                     keyEvent.accept();
                     return;
                 }
             }
             // 全角字符模式：直接输出的可见 ASCII 字符 / 空格转全角
             if (fullwidth_ && (sym == FcitxKey_space || (sym >= 0x21 && sym <= 0x7e))) {
-                ic->commitString(fullwidthChar(static_cast<unsigned char>(sym & 0x7f)));
-                st->lastWasDigit = (sym >= FcitxKey_0 && sym <= FcitxKey_9);
+                const std::string out = std::string(rstype_fullwidth_char(
+                    st->engine, static_cast<unsigned char>(sym & 0x7f)));
+                ic->commitString(out);
+                rstype_stats_note_commit(st->engine, out.c_str());
+                rstype_punct_note_digit(st->engine, (sym >= FcitxKey_0 && sym <= FcitxKey_9) ? 1 : 0);
                 keyEvent.accept();
                 return;
             }
             // 光标移动/换行/删除等按键：自动补全的右半可能不再紧邻光标，清空配对状态；
             // 但插件自己注入的 Left/Right 是为了把光标移入括号中间/跳过右括号，不能清。
             if (sym == FcitxKey_Left || sym == FcitxKey_Right) {
-                if (sym == FcitxKey_Left && st->syntheticLeft > 0) {
-                    st->syntheticLeft--;
-                } else if (sym == FcitxKey_Right && st->syntheticRight > 0) {
-                    st->syntheticRight--;
-                } else {
-                    st->pendingClose.clear();
-                }
+                rstype_punct_note_move(st->engine, sym == FcitxKey_Left ? 0 : 1);
             } else if (sym == FcitxKey_Home || sym == FcitxKey_End || sym == FcitxKey_Up ||
                        sym == FcitxKey_Down || sym == FcitxKey_Page_Up ||
                        sym == FcitxKey_Page_Down || sym == FcitxKey_Return ||
                        sym == FcitxKey_KP_Enter || sym == FcitxKey_Tab ||
                        sym == FcitxKey_Delete) {
-                st->pendingClose.clear();
+                rstype_punct_note_move(st->engine, 2);
             }
             // 数字上下文跟踪：数字键放行给应用并标记，紧随其后的 . , : 等保持半角
-            if (sym >= FcitxKey_0 && sym <= FcitxKey_9) {
-                st->lastWasDigit = true;
-            } else {
-                st->lastWasDigit = false;
-            }
+            rstype_punct_note_digit(st->engine, (sym >= FcitxKey_0 && sym <= FcitxKey_9) ? 1 : 0);
         }
     }
 
@@ -1441,7 +1133,9 @@ public:
         FCITX_UNUSED(entry);
         auto it = states_.find(event.inputContext());
         if (it != states_.end() && it->second) {
-            it->second->pendingClose.clear();
+            if (it->second->engine) {
+                rstype_punct_clear_pending(it->second->engine);
+            }
             it->second->ukuiMenuFocused = false;
         }
         reset(entry, event);
@@ -1454,9 +1148,11 @@ public:
         if (it != states_.end()) {
             auto *st = it->second.get();
             // 注意：客户端每次提交文本/移动光标后都会发 Reset(Client)，这里不能清空
-            // pendingClose（否则自动补全的右括号永远无法跳过），改由 deactivate/focusOut
+            // 自动配对状态（否则自动补全的右括号永远无法跳过），改由 deactivate/focusOut
             // 与光标移动键负责清理。
-            st->lastWasDigit = false;
+            if (st->engine) {
+                rstype_punct_reset(st->engine);
+            }
             if (st->engine && rstype_is_composing(st->engine)) {
                 rstype_reset(st->engine);
                 updateUI(ic);
@@ -1534,132 +1230,55 @@ private:
         return ptr;
     }
 
-    // 发送光标移动键：优先用 X11 XTest 注入真实方向键（GTK / Qt / Electron / 终端通用），
-    // 没有 X11 时退回 fcitx 的 forwardKey。
+    // 发送光标移动键：优先由平台层注入真实方向键（GTK / Qt / Electron / 终端通用），
+    // 平台层不可用时退回 fcitx 的 forwardKey。
     void moveCursorKey(InputContext *ic, RsTypeState *st, KeySym sym) {
-        if (x11KeyReady()) {
-            if (sym == FcitxKey_Left) {
-                st->syntheticLeft++;
-            } else if (sym == FcitxKey_Right) {
-                st->syntheticRight++;
-            }
+        (void)st;
+        if (rstype_platform_x11_ready()) {
             // 等前端把前面的 CommitString 处理完（本地 D-Bus 往返通常几毫秒）
-            scheduleSyntheticKey(static_cast<unsigned long>(sym), 35);
+            rstype_platform_schedule_key(static_cast<uint64_t>(sym), 35);
         } else {
             ic->forwardKey(Key(sym));
         }
     }
 
-    // 成对补全（参考微信输入法）：先上屏左半，再补上屏右半，最后把光标移到两个符号中间。
-    void commitPaired(InputContext *ic, RsTypeState *st, const std::string &open, const std::string &close) {
-        ic->commitString(open);
-        ic->commitString(close);
-        st->pendingClose.push_back(close);
-        moveCursorKey(ic, st, FcitxKey_Left);
+    // 当前标点标志：英文模式 / 半角标点（状态栏覆盖优先于配置）。
+    uint32_t punctFlags(RsTypeState *st) const {
+        const bool half =
+            punctOverrideSet_ ? punctHalf_ : (rstype_punctuation_style(st->engine) != 0);
+        return (english_ ? RSTYPE_PUNCT_FLAG_ENGLISH : 0u) | (half ? RSTYPE_PUNCT_FLAG_HALF : 0u);
     }
 
-    // 若光标右侧紧邻的正是自动补全的右半字符，则跳过它（Right），不再重复输出。
-    bool trySkipClose(InputContext *ic, RsTypeState *st, const std::string &close) {
-        if (!st->pendingClose.empty() && st->pendingClose.back() == close) {
-            st->pendingClose.pop_back();
-            moveCursorKey(ic, st, FcitxKey_Right);
-            return true;
-        }
-        return false;
-    }
-
-    // 当前是否按 ASCII 半角形式输出配对符号（英文模式或设置半角标点）
-    bool asciiPunct(const RsTypeState *st) const {
-        const bool half = punctOverrideSet_ ? punctHalf_ : (rstype_punctuation_style(st->engine) != 0);
-        return english_ || half;
-    }
-
-    void commitQuote(InputContext *ic, RsTypeState *st, bool doubleQ) {
-        const bool ascii = asciiPunct(st);
-        const std::string open = ascii ? (doubleQ ? "\"" : "'") : (doubleQ ? "“" : "‘");
-        const std::string close = ascii ? (doubleQ ? "\"" : "'") : (doubleQ ? "”" : "’");
-        // 处于自动补齐的引号内时，再按同一引号键 = 关闭引号（跳过已补的右引号）
-        if (trySkipClose(ic, st, close)) {
-            return;
-        }
-        commitPaired(ic, st, open, close);
-    }
-
-    // 自动配对的括号（全角中文或 ASCII 半角由当前状态决定）；返回 true 表示已处理。
-    bool handlePairedBracket(InputContext *ic, RsTypeState *st, KeySym sym) {
-        const bool ascii = asciiPunct(st);
-        auto left = [&](const char *zhOpen, const char *zhClose, const char *asOpen, const char *asClose) {
-            commitPaired(ic, st, ascii ? asOpen : zhOpen, ascii ? asClose : zhClose);
-        };
-        auto right = [&](const char *zhClose, const char *asClose) {
-            const std::string c = ascii ? asClose : zhClose;
-            if (!trySkipClose(ic, st, c)) {
-                ic->commitString(c);
-            }
-        };
-        switch (sym) {
-        case FcitxKey_parenleft:
-            left("（", "）", "(", ")");
-            return true;
-        case FcitxKey_bracketleft:
-            left("【", "】", "[", "]");
-            return true;
-        case FcitxKey_braceleft:
-            left("「", "」", "{", "}");
-            return true;
-        case FcitxKey_less:
-            left("《", "》", "<", ">");
-            return true;
-        case FcitxKey_parenright:
-            right("）", ")");
-            return true;
-        case FcitxKey_bracketright:
-            right("】", "]");
-            return true;
-        case FcitxKey_braceright:
-            right("」", "}");
-            return true;
-        case FcitxKey_greater:
-            right("》", ">");
-            return true;
-        default:
-            return false;
-        }
-    }
-
-    void commitPunct(InputContext *ic, RsTypeState *st, KeySym sym, bool numericContext) {
-        const bool half = punctOverrideSet_ ? punctHalf_ : (rstype_punctuation_style(st->engine) != 0);
-        // 数字内的 . , : ; _ 始终半角（如 3.14 / 12:30 / 1,000）
-        if (numericContext && isNumericPunct(sym)) {
-            if (const char *p = mapPunctHalf(sym)) {
-                ic->commitString(p);
-                st->lastWasDigit = continuesNumber(sym);
-                return;
+    // 执行 core 返回的标点动作序列：只做 commitString 与方向键注入。
+    void applyPunctActions(InputContext *ic, RsTypeState *st, const RsPunctResult &res) {
+        for (uint32_t i = 0; i < res.count && i < RSTYPE_PUNCT_ACTIONS_MAX; ++i) {
+            const RsPunctAction &a = res.actions[i];
+            if (a.kind == RSTYPE_PUNCT_COMMIT) {
+                if (a.text[0]) {
+                    ic->commitString(std::string(a.text));
+                    rstype_stats_note_commit(st->engine, a.text);
+                }
+            } else if (a.kind == RSTYPE_PUNCT_LEFT) {
+                moveCursorKey(ic, st, FcitxKey_Left);
+            } else if (a.kind == RSTYPE_PUNCT_RIGHT) {
+                moveCursorKey(ic, st, FcitxKey_Right);
             }
         }
-        if (half || english_) {
-            // 半角/英文模式：括号仍自动配对（半角 ASCII），其余标点输出 ASCII
-            if (handlePairedBracket(ic, st, sym)) {
-                st->lastWasDigit = false;
-                return;
-            }
-            if (const char *h = mapPunctHalf(sym)) {
-                ic->commitString(h);
-            }
-            st->lastWasDigit = false;
-            return;
+    }
+
+    uint32_t applyPunctKey(InputContext *ic, RsTypeState *st, uint32_t code) {
+        RsPunctResult res{};
+        const uint32_t n = rstype_punct_handle(st->engine, code, punctFlags(st), &res);
+        if (n > 0) {
+            applyPunctActions(ic, st, res);
         }
-        // 全角中文标点：括号自动配对（左半补右半、光标居中；右半跳过已补字符）
-        if (handlePairedBracket(ic, st, sym)) {
-            st->lastWasDigit = false;
-            return;
-        }
-        const char *p = mapPunct(sym);
-        if (!p) {
-            return;
-        }
-        ic->commitString(p);
-        st->lastWasDigit = false;
+        return n;
+    }
+
+    void applyPunctQuote(InputContext *ic, RsTypeState *st, bool doubleQ) {
+        RsPunctResult res{};
+        rstype_punct_quote(st->engine, doubleQ ? 1u : 0u, punctFlags(st), &res);
+        applyPunctActions(ic, st, res);
     }
 
     static int calcInputChar(KeySym sym, bool shift = false) {
@@ -1693,9 +1312,10 @@ private:
         if (action == RSTYPE_ACTION_COMMIT) {
             const char *img = rstype_last_commit_image(st->engine);
             if (img && *img) {
-                // 图片剪贴板条目：把图片重新放到系统剪贴板并触发粘贴（Ctrl+V），不提交文件路径文本
-                copyImageToClipboard(img);
-                st->lastWasDigit = false;
+                // 图片剪贴板条目：交给剪贴板服务写回系统剪贴板并异步触发粘贴（Ctrl+V），
+                // 不提交文件路径文本；服务不可用时忽略（不影响继续打字）。
+                clipboarddNotify(std::string("PASTE_IMAGE\t") + hexEncode(img));
+                rstype_punct_note_digit(st->engine, 0);
                 updateUI(ic);
                 return;
             }
@@ -1705,6 +1325,7 @@ private:
             }
             if (text && *text) {
                 ic->commitString(text);
+                rstype_stats_note_commit(st->engine, text);
             }
             // 记录本次上屏后的上文最后词，供同一应用重建输入上下文后恢复
             if (st->engine) {
@@ -1715,7 +1336,7 @@ private:
                     lastContextByProgram_.erase(ic->program());
                 }
             }
-            st->lastWasDigit = false;
+            rstype_punct_note_digit(st->engine, 0);
             updateUI(ic);
         } else if (action == RSTYPE_ACTION_UPDATE) {
             updateUI(ic);
@@ -1735,6 +1356,8 @@ private:
     bool punctHalf_ = false;
     // 全角字符模式（Shift+Space 切换；默认半角：数字/字母等直接输出半角，中文标点仍按 PunctuationStyle）
     bool fullwidth_ = false;
+    // org.rstype.Input 适配层桥（后台线程收 SET_MODE，主线程按键前应用）
+    std::shared_ptr<InputdBridge> bridge_;
 };
 
 void RsTypeCandidateList::prev() {
@@ -1788,8 +1411,6 @@ void RsTypeEngine::updateUI(InputContext *ic) {
     auto candidateList = std::make_unique<RsTypeCandidateList>(
         this, ic, expanded, static_cast<int>(page),
         static_cast<int>(std::max<uint32_t>(1, pageCount)));
-    candidateList->setGridColumns(
-        expanded ? static_cast<int>(std::max<uint32_t>(1, rstype_grid_cols(st->engine))) : 6);
     candidateList->setCursorPositionAfterPaging(CursorPositionAfterPaging::ResetToFirst);
 
     {
@@ -1800,13 +1421,8 @@ void RsTypeEngine::updateUI(InputContext *ic) {
         const uint32_t localCursor = globalCursor >= pageStart ? globalCursor - pageStart : 0;
         const uint32_t pageSize = std::max<uint32_t>(1, rstype_page_size(st->engine));
         candidateList->setPageSize(static_cast<int>(pageSize));
-        if (expanded) {
-            candidateList->setLayoutHint(CandidateLayoutHint::Grid);
-        } else {
-            candidateList->setLayoutHint(rstype_candidate_layout(st->engine) == 1
-                                             ? CandidateLayoutHint::Vertical
-                                             : CandidateLayoutHint::Horizontal);
-        }
+        candidateList->setLayoutHint(expanded ? CandidateLayoutHint::Grid
+                                              : CandidateLayoutHint::Horizontal);
         std::vector<std::string> labels;
         std::vector<int> spans;
         labels.reserve(pageSize);

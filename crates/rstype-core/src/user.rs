@@ -197,10 +197,6 @@ impl UserModel {
         self.pending.get(word).map(|e| e.0).unwrap_or(0)
     }
 
-    pub fn pending_len(&self) -> usize {
-        self.pending.len()
-    }
-
     /// 按经过天数衰减全部词频（长时间不重启时也生效），并清理过期待确认词。
     pub fn apply_daily_decay(&mut self) {
         let now = today();

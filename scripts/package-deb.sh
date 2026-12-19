@@ -58,9 +58,9 @@ command -v python3 >/dev/null || die "缺少 python3"
 # ---------------------------------------------------------------------------
 # 1) Rust 组件
 # ---------------------------------------------------------------------------
-log "1/7 构建 Rust 组件（rstype-ffi / rstype-cli / rstype-config）"
+log "1/7 构建 Rust 组件（rstype-ffi / rstype-cli / rstype-config / rstype-clipboardd）"
 cd "$ROOT"
-cargo build --release -p rstype-ffi -p rstype-cli -p rstype-config
+cargo build --release -p rstype-ffi -p rstype-cli -p rstype-config -p rstype-clipboardd -p rstype-inputd
 
 # ---------------------------------------------------------------------------
 # 2) fcitx5 插件（使用带补丁的 Fcitx5Core 头文件）
@@ -189,6 +189,8 @@ fi
 # RsType 本体
 install -Dm755 "$ROOT/target/release/rstype-config" "$STAGE/usr/bin/rstype-config"
 install -Dm755 "$ROOT/target/release/rstype-cli" "$STAGE/usr/bin/rstype-cli"
+install -Dm755 "$ROOT/target/release/rstype-clipboardd" "$STAGE/usr/bin/rstype-clipboardd"
+install -Dm755 "$ROOT/target/release/rstype-inputd" "$STAGE/usr/bin/rstype-inputd"
 install -Dm755 "$ROOT/settings/rstype-settings.py" "$STAGE/usr/bin/rstype-settings"
 install -Dm755 "$ROOT/packaging/deb/fcitx5-config-qt" "$STAGE/usr/bin/fcitx5-config-qt"
 # fcitx5 classicui 托盘菜单实际调用 fcitx5-configtool（不是 fcitx5-config-qt），
@@ -203,10 +205,14 @@ cp -R "$ROOT/themes/rstype" "$ROOT/themes/rstype-dark" \
     "$ROOT/themes/rstype-1x" "$ROOT/themes/rstype-dark-1x" \
     "$STAGE/usr/share/fcitx5/themes/"
 install -Dm644 "$ROOT/addon/data/rstype.svg" "$STAGE/usr/share/icons/hicolor/scalable/apps/rstype.svg"
+if [ -f "$ROOT/assets/logo/rstype-logo-128.png" ]; then
+    install -Dm644 "$ROOT/assets/logo/rstype-logo-128.png" "$STAGE/usr/share/icons/hicolor/128x128/apps/rstype.png"
+fi
 sed "s|@EXEC@|/usr/bin/rstype-settings|g" "$ROOT/settings/rstype-settings.desktop" \
     > "$STAGE/usr/share/applications/rstype-settings.desktop"
 chmod 644 "$STAGE/usr/share/applications/rstype-settings.desktop"
 
+install -Dm644 "$ROOT/themes/palette.json" "$STAGE/usr/share/rstype/palette.json"
 install -Dm644 "$ROOT/data/lexicon.bin" "$STAGE/usr/share/rstype/lexicon.bin"
 if [ ! -f "$ROOT/data/lexicon.bin.topwords" ]; then
     log "生成联想缓存 lexicon.bin.topwords"
@@ -221,6 +227,17 @@ install -Dm755 "$ROOT/packaging/deb/rstype-fcitx5-autostart" \
     "$STAGE/usr/libexec/rstype/rstype-session-start"
 install -Dm644 "$ROOT/packaging/deb/rstype-fcitx5.desktop" \
     "$STAGE/etc/xdg/autostart/rstype-fcitx5.desktop"
+install -Dm755 "$ROOT/packaging/deb/rstype-update-check" \
+    "$STAGE/usr/bin/rstype-update-check"
+sed "s|@EXEC@|/usr/bin/rstype-update-check|g" "$ROOT/packaging/deb/rstype-update-check.desktop" \
+    > "$STAGE/etc/xdg/autostart/rstype-update-check.desktop"
+chmod 644 "$STAGE/etc/xdg/autostart/rstype-update-check.desktop"
+sed "s|@EXEC@|/usr/bin/rstype-clipboardd serve|g" "$ROOT/packaging/deb/rstype-clipboardd.desktop" \
+    > "$STAGE/etc/xdg/autostart/rstype-clipboardd.desktop"
+chmod 644 "$STAGE/etc/xdg/autostart/rstype-clipboardd.desktop"
+sed "s|@EXEC@|/usr/bin/rstype-inputd serve|g" "$ROOT/packaging/deb/rstype-inputd.desktop" \
+    > "$STAGE/etc/xdg/autostart/rstype-inputd.desktop"
+chmod 644 "$STAGE/etc/xdg/autostart/rstype-inputd.desktop"
 
 mkdir -p "$STAGE/usr/share/doc/rstype"
 install -m644 "$ROOT/LICENSE" "$STAGE/usr/share/doc/rstype/LICENSE"
@@ -264,6 +281,9 @@ cat > "$STAGE/DEBIAN/conffiles" <<'EOF'
 /etc/xdg/fcitx5/profile
 /etc/xdg/fcitx5/conf/classicui.conf
 /etc/xdg/autostart/rstype-fcitx5.desktop
+/etc/xdg/autostart/rstype-update-check.desktop
+/etc/xdg/autostart/rstype-clipboardd.desktop
+/etc/xdg/autostart/rstype-inputd.desktop
 EOF
 
 # 依赖完整性检查：包内每个 ELF 的共享库依赖必须在包内或系统库路径中解析到，

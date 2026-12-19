@@ -1,10 +1,11 @@
 #!/usr/bin/python3
 # -*- coding: utf-8 -*-
-"""RsType 设置窗口（PyQt5，简约微信输入法风格）。
+"""RsType 设置窗口（PyQt5，简约风格）。
 
-- 配置文件：~/.config/fcitx5/conf/rstype.conf（只改动本窗口管理的键，其余行原样保留）
+- 配置文件：~/.config/rstype/rstype.conf（只改动本窗口管理的键，其余行原样保留；
+  首次运行时若新路径不存在而旧路径 ~/.config/fcitx5/conf/rstype.conf 存在，会自动原样迁移）
 - 常用语：~/.local/share/rstype/phrases.tsv（编码<TAB>文本<TAB>权重）
-- 保存后通过 fcitx5 D-Bus 接口 ReloadAddonConfig("rstype"/"classicui") 立即生效
+- 保存后通过平台适配层 `rstype-config ime reload <addon>` 立即生效（不直接调用 fcitx5 D-Bus）
 
 为什么不使用 Slint：Slint 在 X11（winit 后端）下没有 XIM/输入法客户端支持，
 常用语里的中文无法用输入法输入；系统自带的 PyQt5 可以通过 fcitx 的 Qt 输入法模块
@@ -12,6 +13,7 @@
 """
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -96,11 +98,53 @@ def load_valid_update_state():
 
 
 def rstype_conf_path():
+    """RsType 自有配置规范路径（RF-03：从 fcitx5 配置目录独立）。"""
+    return config_dir() / "rstype" / "rstype.conf"
+
+
+def legacy_rstype_conf_path():
+    """旧版配置文件路径：仅作为首次运行只读迁移来源，不删除。"""
     return config_dir() / "fcitx5" / "conf" / "rstype.conf"
 
 
-def classicui_conf_path():
-    return config_dir() / "fcitx5" / "conf" / "classicui.conf"
+def ensure_conf_migrated():
+    """新配置不存在而旧配置存在时，原样复制到新路径（保留未知键/注释/废弃键，不动旧文件）。"""
+    new = rstype_conf_path()
+    if new.exists():
+        return False
+    legacy = legacy_rstype_conf_path()
+    try:
+        text = legacy.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    try:
+        atomic_write_text(new, text)
+        return True
+    except OSError:
+        return False
+
+
+def rstype_config_bin():
+    """定位 rstype-config（平台适配层入口），找不到时返回 None。"""
+    env = os.environ.get("RSTYPE_CONFIG_BIN")
+    here = Path(__file__).resolve().parent
+    cands = []
+    if env:
+        cands.append(Path(env))
+    cands.extend([
+        here / "rstype-config",
+        here.parent / "target" / "release" / "rstype-config",
+        Path.home() / ".local" / "bin" / "rstype-config",
+        Path("/usr/local/bin/rstype-config"),
+        Path("/usr/bin/rstype-config"),
+    ])
+    for c in cands:
+        try:
+            if c.is_file() and os.access(c, os.X_OK):
+                return c
+        except OSError:
+            continue
+    return None
 
 
 def phrases_path():
@@ -122,12 +166,168 @@ def lexicon_candidates():
     return out
 
 
+def app_icon_candidates():
+    """应用图标查找顺序：环境变量 → 源码树 → 安装前缀 → 用户/系统图标主题。"""
+    here = Path(__file__).resolve().parent
+    out = []
+    env = os.environ.get("RSTYPE_ICON")
+    if env:
+        out.append(Path(env))
+    out.append(here.parent / "addon" / "data" / "rstype.svg")
+    out.append(here.parent.parent / "share" / "icons" / "hicolor" / "scalable" / "apps" / "rstype.svg")
+    out.append(Path.home() / ".local" / "share" / "icons" / "hicolor" / "scalable" / "apps" / "rstype.svg")
+    out.append(Path("/usr/share/icons/hicolor/scalable/apps/rstype.svg"))
+    out.append(here.parent.parent / "assets" / "logo" / "rstype-logo.svg")
+    out.append(here.parent / "assets" / "logo" / "rstype-logo.svg")
+    return out
+
+
+def app_icon_path():
+    for path in app_icon_candidates():
+        if path.is_file():
+            return path
+    return None
+
+
+def app_icon():
+    """返回应用图标（无可用图标文件时返回空 QIcon）。"""
+    path = app_icon_path()
+    return QtGui.QIcon(str(path)) if path else QtGui.QIcon()
+
+
+# ---------------------------------------------------------------------------
+# 配色（唯一来源：themes/palette.json）
+#
+# 候选窗主题（themes/rstype*）、主题生成脚本（themes/gen_theme_assets.py）、
+# 应用图标（addon/data/rstype.svg）与设置界面都从同一份 palette.json 取色：
+#   - 修改配色：编辑 themes/palette.json，再运行
+#     `python3 themes/gen_theme_assets.py` 重新生成候选窗主题与图标；
+#   - 设置界面运行时直接读取 palette.json 并按主题注入 QSS / 自绘控件，
+#     新增主题只需在 palette.json 的 themes 中增加一个主题条目。
+# ---------------------------------------------------------------------------
+
+_TOKEN_RE = re.compile(r"@\{([a-z0-9_]+)\}")
+_PALETTE = None
+_APP_DARK = False
+# 兜底配色：仅在 palette.json 缺失/损坏时使用，正常安装不会走到这里。
+_FALLBACK_COLORS = {
+    "accent": "#03A9F4",
+    "accent_on": "#FFFFFF",
+    "window_bg": "#F5F6F7",
+    "card_bg": "#FFFFFF",
+    "text": "#1F2329",
+    "text_secondary": "#4E5969",
+    "text_muted": "#86909C",
+}
+
+
+def palette_candidates():
+    """palette.json 查找顺序：环境变量 → 源码树 → 安装前缀 → 用户/系统数据目录。"""
+    out = []
+    env = os.environ.get("RSTYPE_PALETTE")
+    if env:
+        out.append(Path(env))
+    here = Path(__file__).resolve()
+    out.append(here.parent.parent / "themes" / "palette.json")
+    out.append(here.parent.parent / "share" / "rstype" / "palette.json")
+    out.append(data_dir() / "palette.json")
+    out.append(Path("/usr/share/rstype/palette.json"))
+    return out
+
+
+def _resolve_palette_colors(colors):
+    """展开主题内的 @token 引用（如 candidate_highlight -> @accent）。"""
+    out = dict(colors)
+    for key, value in list(out.items()):
+        seen = {key}
+        while isinstance(value, str) and value.startswith("@"):
+            ref = value[1:]
+            if ref in seen or ref not in out:
+                break
+            seen.add(ref)
+            value = out[ref]
+        out[key] = value
+    return out
+
+
+def load_palette():
+    """读取并缓存配色表（含所有主题）。"""
+    global _PALETTE
+    if _PALETTE is not None:
+        return _PALETTE
+    for path in palette_candidates():
+        try:
+            raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        themes = raw.get("themes") if isinstance(raw, dict) else None
+        if not isinstance(themes, dict) or not themes:
+            continue
+        for theme in themes.values():
+            colors = theme.get("colors") if isinstance(theme, dict) else None
+            if isinstance(colors, dict):
+                theme["colors"] = _resolve_palette_colors(colors)
+        _PALETTE = raw
+        return _PALETTE
+    light = dict(_FALLBACK_COLORS)
+    dark = dict(_FALLBACK_COLORS)
+    dark.update({
+        "window_bg": "#17181A",
+        "card_bg": "#232428",
+        "text": "#E6E7EA",
+        "text_secondary": "#B8BCC4",
+        "text_muted": "#9AA0A6",
+        "accent_text": "#38BDF8",
+    })
+    _PALETTE = {
+        "default_theme": "light",
+        "dark_theme": "dark",
+        "themes": {"light": {"colors": light}, "dark": {"colors": dark}},
+    }
+    return _PALETTE
+
+
+def theme_name(dark=None):
+    """当前（或指定深浅）对应的主题名（palette.json themes 中的键）。"""
+    if dark is None:
+        dark = _APP_DARK
+    pal = load_palette()
+    return pal.get("dark_theme", "dark") if dark else pal.get("default_theme", "light")
+
+
+def theme_colors(dark=None):
+    """返回当前（或指定深浅）主题的颜色 token 表。"""
+    pal = load_palette()
+    themes = pal.get("themes", {})
+    name = theme_name(dark)
+    theme = themes.get(name) or themes.get("light") or next(iter(themes.values()))
+    return theme.get("colors", {})
+
+
+def color(token, dark=None):
+    """取主题 token 的值（颜色为十六进制字符串，阴影透明度等为数字；缺失时兜底不抛异常）。"""
+    value = theme_colors(dark).get(token)
+    if value is None or value == "":
+        value = _FALLBACK_COLORS.get(token)
+    if value is None or value == "":
+        return "#808080"
+    return value
+
+
 # ---------------------------------------------------------------------------
 # INI 键值读写（尽量保留注释与其他未知键）
 # ---------------------------------------------------------------------------
 
+# 已移除/废弃的配置键：写回时不再生效，恢复默认设置时清理。
+OBSOLETE_RSTYPE_KEYS = ("PageSize", "CandidateLayout", "OfflineMode", "ToggleKey")
+
+# 配置文件头部说明（与 crates/rstype-config/src/lib.rs 的 to_ini 保持一致）
+RSTYPE_CONF_HEADER = (
+    "# RsType 配置文件（由 RsType 设置窗口或手动编辑）\n"
+    "# 开关只认 True / False；改完保存后立即生效。\n\n"
+)
+
 DEFAULT_RSTYPE = {
-    "CandidateLayout": "Horizontal",
     "ShiftToggle": "Both",
     "PunctuationStyle": "Fullwidth",
     "ThemeMode": "System",
@@ -186,8 +386,7 @@ def write_ini_keys(path, updates):
     except OSError:
         lines = []
     if not lines:
-        lines = ["# RsType 配置文件（由 RsType 设置窗口或手动编辑）",
-                 "# 开关只认 True / False；改完保存后立即生效。", ""]
+        lines = RSTYPE_CONF_HEADER.splitlines()
     remaining = dict(updates)
     for i, line in enumerate(lines):
         s = line.strip()
@@ -203,7 +402,34 @@ def write_ini_keys(path, updates):
     os.replace(tmp, path)
 
 
+def remove_ini_keys(path, keys):
+    """删除指定配置键（保留注释与其他键）；文件不存在时忽略。"""
+    path = Path(path)
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return
+    keep = []
+    changed = False
+    for line in lines:
+        s = line.strip()
+        if s and not s.startswith("#") and not s.startswith("[") and "=" in s:
+            if s.split("=", 1)[0].strip() in keys:
+                changed = True
+                continue
+        keep.append(line)
+    if changed:
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text("\n".join(keep) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+
+
+def default_rstype_conf_text():
+    return RSTYPE_CONF_HEADER + "\n".join(f"{k}={v}" for k, v in DEFAULT_RSTYPE.items()) + "\n"
+
+
 def load_settings():
+    ensure_conf_migrated()
     path = rstype_conf_path()
     data = {}
     for k, d in DEFAULT_RSTYPE.items():
@@ -224,7 +450,11 @@ def first_run_marker():
 
 
 def is_first_run():
-    return not first_run_marker().exists() and not rstype_conf_path().exists()
+    return (
+        not first_run_marker().exists()
+        and not rstype_conf_path().exists()
+        and not legacy_rstype_conf_path().exists()
+    )
 
 
 def mark_first_run_done():
@@ -247,12 +477,7 @@ def export_config_bundle(path, include_learning=True):
     """导出设置 / 常用语 /（可选）用户词频为 JSON 迁移备份。"""
     conf_text = read_text_or_empty(rstype_conf_path())
     if not conf_text.strip():
-        conf_text = (
-            "# RsType 配置文件（由 RsType 设置窗口或手动编辑）\n"
-            "# 开关只认 True / False；改完保存后立即生效。\n\n"
-            + "\n".join(f"{k}={v}" for k, v in DEFAULT_RSTYPE.items())
-            + "\n"
-        )
+        conf_text = default_rstype_conf_text()
     bundle = {
         "format": "rstype-backup",
         "version": 1,
@@ -348,20 +573,23 @@ def detect_system_dark():
 
 
 def apply_theme_mode(mode):
-    """写入配置：跟随系统时交给 classicui 的 UseDarkTheme/DarkTheme 自动响应系统切换。"""
+    """通过平台适配层写入 classicui 主题配置（跟随系统时交给 UseDarkTheme 自动切换）。"""
+    exe = rstype_config_bin()
     if mode == "System":
-        write_ini_keys(classicui_conf_path(), {
-            "Theme": "rstype",
-            "DarkTheme": "rstype-dark",
-            "UseDarkTheme": "True",
-        })
-        return detect_system_dark()
-    dark = mode == "Dark"
-    write_ini_keys(classicui_conf_path(), {
-        "Theme": "rstype-dark" if dark else "rstype",
-        "DarkTheme": "rstype-dark",
-        "UseDarkTheme": "False",
-    })
+        dark = detect_system_dark()
+    else:
+        dark = mode == "Dark"
+    if exe is None:
+        return dark
+    try:
+        out = subprocess.run([str(exe), "ime", "theme", mode],
+                             capture_output=True, text=True, timeout=3)
+        if out.returncode == 0:
+            for line in out.stdout.splitlines():
+                if line.startswith("dark=") and mode != "System":
+                    return line.split("=", 1)[1].strip() == "true"
+    except Exception:
+        pass
     return dark
 
 
@@ -488,40 +716,29 @@ def count_pending_words():
 
 
 # ---------------------------------------------------------------------------
-# 与 fcitx5 通信
+# 平台适配层（经 rstype-config ime ...，不再直接调用 fcitx5 D-Bus）
 # ---------------------------------------------------------------------------
 
-def _run_busctl(args, timeout=1.5):
-    try:
-        p = subprocess.run(["busctl", "--user"] + args, stdout=subprocess.PIPE,
-                           stderr=subprocess.DEVNULL, timeout=timeout, text=True)
-        return p.stdout.strip() if p.returncode == 0 else ""
-    except Exception:
-        return ""
-
-
-def fcitx_running():
-    out = _run_busctl([
-        "call", "org.freedesktop.DBus", "/org/freedesktop/DBus",
-        "org.freedesktop.DBus", "NameHasOwner", "s", "org.fcitx.Fcitx5",
-    ])
-    return out.endswith("true")
-
-
 def reload_addon(name="rstype"):
-    out = _run_busctl([
-        "call", "org.fcitx.Fcitx5", "/controller",
-        "org.fcitx.Fcitx.Controller1", "ReloadAddonConfig", "s", name,
-    ])
-    return bool(out)
+    exe = rstype_config_bin()
+    if exe is None:
+        return False
+    try:
+        p = subprocess.run([str(exe), "ime", "reload", name],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5)
+        return p.returncode == 0
+    except Exception:
+        return False
 
 
 def reload_addon_async(name="rstype"):
-    """后台通知 fcitx5 重载插件配置，不阻塞界面（删除词条等高频操作）。"""
+    """后台重载插件配置，不阻塞界面（删除词条等高频操作）。"""
+    exe = rstype_config_bin()
+    if exe is None:
+        return False
     try:
         subprocess.Popen(
-            ["busctl", "--user", "call", "org.fcitx.Fcitx5", "/controller",
-             "org.fcitx.Fcitx.Controller1", "ReloadAddonConfig", "s", name],
+            [str(exe), "ime", "reload", name],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
@@ -611,59 +828,139 @@ class Stepper(QtWidgets.QWidget):
 
 
 class CandidatePreview(QtWidgets.QWidget):
-    """候选条外观小预览：浅/深圆角卡片 + 微信绿选中胶囊。"""
+    """候选条外观预览：按 classicui 实际渲染参数（1x 主题边距/圆角/字号）绘制，
+    使预览看到的卡片、选中胶囊、序号弱化、候选间距与右侧翻页箭头和真实候选窗一致。"""
+
+    # 与 themes/gen_theme_assets.py 的 1x 主题几何保持一致：
+    # 卡片圆角 10、高亮圆角 6、文本左右边距 6、卡片内水平留白 4、箭头 14×14。
+    _PAD_X = 4
+    _TEXT_MARGIN_X = 6
+    _ARROW = 14
+    _CARD_H = 42
+    _PILL_H = 34
+    _CARD_RADIUS = 10
+    _PILL_RADIUS = 6
+    _CANDIDATES = [
+        ("1 ", "的"), ("2 ", "到"), ("3 ", "道"), ("4 ", "都"), ("5 ", "点"),
+        ("6 ", "对"), ("7 ", "等"), ("8 ", "待"), ("9 ", "打"),
+    ]
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.dark = False
         self.setFixedHeight(104)
 
+    def _shadow_rect(self, p, x, y, w, h, radius, dy, spread, alpha):
+        if alpha <= 0:
+            return
+        p.setPen(QtCore.Qt.NoPen)
+        p.setBrush(QtGui.QColor(0, 0, 0, alpha))
+        p.drawRoundedRect(QtCore.QRectF(x - spread, y - spread + dy,
+                                        w + 2 * spread, h + 2 * spread),
+                          radius + spread, radius + spread)
+
+    def _draw_arrow(self, p, cx, cy, left, alpha, rgb):
+        color = QtGui.QColor(rgb)
+        color.setAlphaF(max(0.0, min(1.0, alpha)))
+        pen = QtGui.QPen(color, 1.6)
+        pen.setCapStyle(QtCore.Qt.RoundCap)
+        pen.setJoinStyle(QtCore.Qt.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(QtCore.Qt.NoBrush)
+        # 与 make_arrow() 的 28×28 折线坐标按 0.5 缩放到 14×14
+        pts = [(5.25, 3.75), (9.25, 7.0), (5.25, 10.25)]
+        if left:
+            pts = [(self._ARROW - px, py) for px, py in pts]
+        path = QtGui.QPainterPath()
+        path.moveTo(cx - self._ARROW / 2 + pts[0][0],
+                    cy - self._ARROW / 2 + pts[0][1])
+        for px, py in pts[1:]:
+            path.lineTo(cx - self._ARROW / 2 + px, cy - self._ARROW / 2 + py)
+        p.drawPath(path)
+
     def paintEvent(self, _event):
         p = QtGui.QPainter(self)
         p.setRenderHint(QtGui.QPainter.Antialiasing, True)
         w = self.width()
-        bg = QtGui.QColor("#F2F3F5" if not self.dark else "#17181A")
-        p.setPen(QtCore.Qt.NoPen)
-        p.setBrush(bg)
-        p.drawRoundedRect(0, 0, w, self.height(), 10, 10)
+        h = self.height()
 
-        card_w = min(w - 60, 470)
-        card_h = 46
-        x = (w - card_w) // 2
-        y = (self.height() - card_h) // 2
-        # 阴影
-        p.setBrush(QtGui.QColor(0, 0, 0, 28 if not self.dark else 90))
-        p.drawRoundedRect(x + 2, y + 3, card_w, card_h, 11, 11)
+        # 预览底板
+        p.setPen(QtCore.Qt.NoPen)
+        p.setBrush(QtGui.QColor(color("preview_bg", self.dark)))
+        p.drawRoundedRect(0, 0, w, h, 10, 10)
+
+        card_w = min(max(w - 56, 280), 500)
+        card_h = self._CARD_H
+        x = (w - card_w) / 2.0
+        y = (h - card_h) / 2.0
+
+        # 柔和阴影（候选窗主题的层叠投影）
+        shadow_alpha = float(color("candidate_shadow_alpha", self.dark) or 0.0)
+        for dy, spread, factor in ((2, 0, 0.45), (3, 2, 0.22), (4, 4, 0.10)):
+            self._shadow_rect(p, x, y, card_w, card_h, self._CARD_RADIUS,
+                              dy, spread, int(255 * shadow_alpha * factor))
+
         # 卡片
-        p.setBrush(QtGui.QColor("#FFFFFF" if not self.dark else "#232428"))
-        p.setPen(QtGui.QPen(QtGui.QColor("#E5E6EB" if not self.dark else "#3A3C41"), 1))
-        p.drawRoundedRect(x, y, card_w, card_h, 11, 11)
+        p.setPen(QtGui.QPen(QtGui.QColor(color("candidate_border", self.dark)), 1))
+        p.setBrush(QtGui.QColor(color("candidate_bg", self.dark)))
+        p.drawRoundedRect(QtCore.QRectF(x, y, card_w, card_h),
+                          self._CARD_RADIUS, self._CARD_RADIUS)
 
-        # 选中胶囊
-        pill_x = x + 12
-        pill_y = y + 8
-        pill_w, pill_h = 66, 30
-        p.setPen(QtCore.Qt.NoPen)
-        p.setBrush(QtGui.QColor("#07C160"))
-        p.drawRoundedRect(pill_x, pill_y, pill_w, pill_h, 9, 9)
-
+        # 字体：与 classicui 的 Noto Sans CJK SC 11pt 完全一致
         font = QtGui.QFont("Noto Sans CJK SC")
-        font.setPixelSize(13)
+        font.setPointSizeF(11)
         p.setFont(font)
-        p.setPen(QtGui.QColor("#FFFFFF"))
-        p.drawText(QtCore.QRect(pill_x, pill_y, pill_w, pill_h), QtCore.Qt.AlignCenter, "1 你好")
+        fm = QtGui.QFontMetricsF(font)
 
-        p.setPen(QtGui.QColor("#1F2329" if not self.dark else "#E8E8E8"))
-        items = [("2 世界", 86), ("3 输入法", 172), ("4 测试", 265)]
-        for text, dx in items:
-            p.drawText(QtCore.QRect(x + 78 + dx - 72, y, 90, card_h), QtCore.Qt.AlignVCenter | QtCore.Qt.AlignLeft, text)
+        text_color = QtGui.QColor(color("candidate_text", self.dark))
+        highlight_bg = QtGui.QColor(color("candidate_highlight", self.dark))
+        highlight_fg = QtGui.QColor(color("candidate_highlight_text", self.dark))
 
-        # 翻页箭头示意
-        p.setPen(QtGui.QPen(QtGui.QColor("#A8ADB5" if not self.dark else "#9AA0A6"), 2))
-        ax = x + card_w - 26
-        ay = y + card_h // 2
-        p.drawLine(ax - 4, ay - 5, ax + 1, ay)
-        p.drawLine(ax + 1, ay, ax - 4, ay + 5)
+        # 横向布局：与 classicui 相同——总宽固定，扣掉箭头后把剩余空间均分给各候选
+        pad = self._PAD_X
+        arrow_reserve = self._ARROW * 2
+        avail = card_w - pad * 2 - arrow_reserve
+        extra_w = self._TEXT_MARGIN_X * 2
+        widths = []
+        natural = 0.0
+        for label, text in self._CANDIDATES:
+            lw = fm.horizontalAdvance(label)
+            cw = fm.horizontalAdvance(text)
+            widths.append((lw, cw))
+            natural += lw + cw + extra_w
+        gap = max(0.0, (avail - natural) / len(self._CANDIDATES))
+
+        pill_y = y + (card_h - self._PILL_H) / 2.0
+        slot_x = x + pad
+        for idx, ((label, text), (lw, cw)) in enumerate(zip(self._CANDIDATES, widths)):
+            selected = idx == 0
+            if selected:
+                p.setPen(QtCore.Qt.NoPen)
+                p.setBrush(highlight_bg)
+                pill_w = lw + cw + extra_w
+                p.drawRoundedRect(QtCore.QRectF(slot_x, pill_y, pill_w, self._PILL_H),
+                                  self._PILL_RADIUS, self._PILL_RADIUS)
+            text_x = slot_x + self._TEXT_MARGIN_X
+            label_rect = QtCore.QRectF(text_x, y, lw + 2, card_h)
+            cand_rect = QtCore.QRectF(text_x + lw, y, cw + 2, card_h)
+            if selected:
+                p.setPen(highlight_fg)
+            else:
+                dim = QtGui.QColor(text_color)
+                dim.setAlphaF(0.5)  # 与 classicui 候选序号 dim 半透明一致
+                p.setPen(dim)
+            p.drawText(label_rect, QtCore.Qt.AlignVCenter | QtCore.Qt.AlignLeft, label)
+            p.setPen(highlight_fg if selected else text_color)
+            p.drawText(cand_rect, QtCore.Qt.AlignVCenter | QtCore.Qt.AlignLeft, text)
+            slot_x += lw + cw + extra_w + gap
+
+        # 右侧翻页箭头（首页：上一页弱化、下一页正常，与真实候选窗一致）
+        arrow_rgb = color("candidate_arrow", self.dark)
+        cy = y + card_h / 2.0
+        next_cx = x + card_w - pad - self._ARROW / 2.0
+        prev_cx = next_cx - self._ARROW
+        self._draw_arrow(p, prev_cx, cy, True, 0.35, arrow_rgb)
+        self._draw_arrow(p, next_cx, cy, False, 0.85, arrow_rgb)
         p.end()
 
 
@@ -734,7 +1031,6 @@ class FramedDialog(QtWidgets.QDialog):
         t = QtWidgets.QLabel(title)
         t.setObjectName("dialogTitle")
         head.addWidget(t, 1, QtCore.Qt.AlignVCenter)
-        self.header_label = t
         self.btn_close_title = make_title_close(on_close or self.reject, self)
         head.addWidget(self.btn_close_title, 0, QtCore.Qt.AlignVCenter)
         self.root_layout.addLayout(head)
@@ -814,21 +1110,20 @@ class LexiconDelegate(QtWidgets.QStyledItemDelegate):
     def paint(self, painter, option, index):
         painter.save()
         painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
-        dark = _APP_DARK
         row = self._row_rect(option.rect)
         hover = bool(option.state & QtWidgets.QStyle.State_MouseOver)
         painter.setPen(QtCore.Qt.NoPen)
         if hover:
-            painter.setBrush(QtGui.QColor("#34363B" if dark else "#F1F3F5"))
+            painter.setBrush(QtGui.QColor(color("phrase_hover_bg")))
         else:
-            painter.setBrush(QtGui.QColor("#2B2D31" if dark else "#F7F8FA"))
+            painter.setBrush(QtGui.QColor(color("phrase_bg")))
         painter.drawRoundedRect(row, 9, 9)
 
         entry = index.data(QtCore.Qt.UserRole) or {}
-        fg = QtGui.QColor("#E6E7EA" if dark else "#1F2329")
-        muted = QtGui.QColor("#9AA0A6" if dark else "#86909C")
-        green = QtGui.QColor("#22C55E" if dark else "#07C160")
-        pill_bg = QtGui.QColor("#173B2B" if dark else "#E8F8EF")
+        fg = QtGui.QColor(color("text"))
+        muted = QtGui.QColor(color("text_muted"))
+        accent = QtGui.QColor(color("accent_text"))
+        pill_bg = QtGui.QColor(color("accent_soft"))
         x = row.left() + 12
         cy = row.center().y()
 
@@ -860,7 +1155,7 @@ class LexiconDelegate(QtWidgets.QStyledItemDelegate):
             painter.setPen(QtCore.Qt.NoPen)
             painter.setBrush(pill_bg)
             painter.drawRoundedRect(prect, 6, 6)
-            painter.setPen(green)
+            painter.setPen(accent)
             painter.drawText(prect, QtCore.Qt.AlignCenter, pill)
             x += pw + 8
 
@@ -872,12 +1167,12 @@ class LexiconDelegate(QtWidgets.QStyledItemDelegate):
             painter.drawText(QtCore.QRect(x, row.top(), avail, row.height()),
                              QtCore.Qt.AlignVCenter | QtCore.Qt.AlignLeft, text)
 
-        pen = QtGui.QPen(QtGui.QColor("#5A3030" if dark else "#FFD6D6"))
+        pen = QtGui.QPen(QtGui.QColor(color("danger_border")))
         pen.setWidthF(1.0)
         painter.setPen(pen)
-        painter.setBrush(QtGui.QColor("#2B2D31" if dark else "#FFFFFF"))
+        painter.setBrush(QtGui.QColor(color("secondary_bg")))
         painter.drawRoundedRect(btn_rect, 8, 8)
-        painter.setPen(QtGui.QColor("#FF6B6B" if dark else "#F53F3F"))
+        painter.setPen(QtGui.QColor(color("danger")))
         painter.drawText(btn_rect, QtCore.Qt.AlignCenter, "删除")
         painter.restore()
 
@@ -1029,169 +1324,125 @@ class UserLexiconDialog(FramedDialog):
 NAV_ITEMS = [("input", "输入"), ("shortcuts", "快捷键"), ("appearance", "外观"),
              ("phrases", "常用语"), ("advanced", "高级"), ("about", "关于")]
 
-STYLE_SHEET = """
-QWidget { font-family: "Noto Sans CJK SC"; font-size: 13px; color: #1F2329; }
-#root { background: #F5F6F7; border-radius: 12px; }
-#sidebar { background: #FAFAFB; border-right: 1px solid #E9EBEF;
+# 样式表模板：颜色用 @{token} 占位，由 palette.json 按主题注入，
+# 浅色 / 暗色 / 以后新增的主题共用这一套规则。
+STYLE_SHEET_TEMPLATE = """
+QWidget { font-family: "Noto Sans CJK SC"; font-size: 13px; color: @{text}; }
+#root { background: @{window_bg}; border-radius: 12px; }
+#sidebar { background: @{sidebar_bg}; border-right: 1px solid @{sidebar_border};
            border-top-left-radius: 12px; border-bottom-left-radius: 12px; }
-#appLogo { background: #07C160; color: white; border-radius: 9px; font-size: 17px; font-weight: 700; }
+#appLogo { background: @{accent}; color: @{accent_on}; border-radius: 9px; font-size: 17px; font-weight: 700; }
 #appName { font-size: 19px; font-weight: 700; }
-#appSub { font-size: 12px; color: #86909C; }
+#appSub { font-size: 12px; color: @{text_muted}; }
 #nav { text-align: left; padding: 9px 14px; border: none; border-radius: 9px;
-       background: transparent; color: #4E5969; font-size: 14px; }
-#nav:hover { background: #F0F1F3; }
-#nav:checked { background: #E8F8EF; color: #07C160; font-weight: 700; }
-#version { color: #A0A6AE; font-size: 11px; }
+       background: transparent; color: @{text_secondary}; font-size: 14px; }
+#nav:hover { background: @{nav_hover_bg}; }
+#nav:checked { background: @{accent_soft}; color: @{accent_text}; font-weight: 700; }
+#version { color: @{text_faint}; font-size: 11px; }
 #pageTitle { font-size: 20px; font-weight: 700; }
-#pageDesc { font-size: 12px; color: #86909C; }
-#card { background: #FFFFFF; border: 1px solid #E9EBEF; border-radius: 12px; }
+#pageDesc { font-size: 12px; color: @{text_muted}; }
+#card { background: @{card_bg}; border: 1px solid @{card_border}; border-radius: 12px; }
 #cardTitle { font-size: 14px; font-weight: 700; }
 #rowTitle { font-size: 13px; font-weight: 500; }
-#rowDesc { font-size: 12px; color: #86909C; }
-#hint { font-size: 12px; color: #86909C; }
-#keycap { background: #F2F3F5; border: 1px solid #E5E6EB; border-radius: 5px;
-          padding: 2px 7px; font-size: 12px; font-weight: 600; color: #1F2329; }
-#keyPlus { color: #86909C; font-size: 11px; }
-#shortcutDesc { font-size: 13px; color: #1F2329; }
-#status { font-size: 12px; color: #07C160; background: #FFFFFF; border: 1px solid #E9EBEF;
+#rowDesc { font-size: 12px; color: @{text_muted}; }
+#hint { font-size: 12px; color: @{text_muted}; }
+#keycap { background: @{keycap_bg}; border: 1px solid @{keycap_border}; border-radius: 5px;
+          padding: 2px 7px; font-size: 12px; font-weight: 600; color: @{text}; }
+#keyPlus { color: @{key_plus}; font-size: 11px; }
+#shortcutDesc { font-size: 13px; color: @{text}; }
+#status { font-size: 12px; color: @{accent_text}; background: @{status_bg}; border: 1px solid @{status_border};
           border-radius: 8px; padding: 5px 12px; }
-QLineEdit { background: #F7F8FA; border: 1px solid #E5E6EB; border-radius: 8px;
-            padding: 7px 10px; font-size: 13px; selection-background-color: #07C160; }
-QLineEdit:focus { border: 1px solid #07C160; background: #FFFFFF; }
-QPushButton#primary { background: #07C160; color: white; border: none; border-radius: 8px;
+QLineEdit { background: @{control_bg}; border: 1px solid @{control_border}; border-radius: 8px;
+            padding: 7px 10px; font-size: 13px; color: @{text}; selection-background-color: @{accent};
+            selection-color: @{accent_on}; }
+QLineEdit:focus { border: 1px solid @{accent}; background: @{control_focus_bg}; }
+QPushButton#primary { background: @{accent}; color: @{accent_on}; border: none; border-radius: 8px;
                       padding: 7px 18px; font-weight: 600; }
-QPushButton#primary:hover { background: #06AD56; }
-QPushButton#primary:pressed { background: #059B4D; }
-QPushButton#ghost { background: #FFFFFF; color: #4E5969; border: 1px solid #E5E6EB;
+QPushButton#primary:hover { background: @{accent_hover}; }
+QPushButton#primary:pressed { background: @{accent_pressed}; }
+QPushButton#ghost { background: @{secondary_bg}; color: @{ghost_text}; border: 1px solid @{control_border};
                     border-radius: 8px; padding: 7px 14px; }
-QPushButton#ghost:hover { background: #F7F8FA; }
-QPushButton#ghost:disabled, QPushButton#danger:disabled { color: #C2C7CF; background: #F7F8FA; border-color: #EFF0F2; }
-QLineEdit:disabled { color: #A0A6AE; background: #F7F8FA; border-color: #EFF0F2; }
-QPushButton#danger { background: #FFFFFF; color: #F53F3F; border: 1px solid #FFD6D6;
+QPushButton#ghost:hover { background: @{ghost_hover_bg}; }
+QPushButton#ghost:disabled, QPushButton#danger:disabled { color: @{text_disabled}; background: @{control_disabled_bg}; border-color: @{control_disabled_border}; }
+QLineEdit:disabled { color: @{input_disabled_text}; background: @{control_disabled_bg}; border-color: @{control_disabled_border}; }
+QPushButton#danger { background: @{secondary_bg}; color: @{danger}; border: 1px solid @{danger_border};
                      border-radius: 8px; padding: 7px 14px; }
-QPushButton#danger:hover { background: #FFF3F3; }
-QPushButton[seg="true"] { background: #F2F3F5; color: #4E5969; border: none;
+QPushButton#danger:hover { background: @{danger_hover_bg}; }
+QPushButton[seg="true"] { background: @{seg_bg}; color: @{seg_text}; border: none;
                           border-radius: 8px; padding: 7px 16px; font-size: 13px; }
-QPushButton[seg="true"]:hover { background: #E8EAEE; }
-QPushButton[seg="true"]:checked { background: #07C160; color: white; font-weight: 600; }
-QPushButton#stepBtn { background: #F2F3F5; color: #4E5969; border: none; border-radius: 14px;
+QPushButton[seg="true"]:hover { background: @{seg_hover_bg}; }
+QPushButton[seg="true"]:checked { background: @{accent}; color: @{accent_on}; font-weight: 600; }
+QPushButton#stepBtn { background: @{seg_bg}; color: @{seg_text}; border: none; border-radius: 14px;
                       font-size: 16px; font-weight: 600; }
-QPushButton#stepBtn:hover { background: #E4E7EB; }
-QPushButton#stepBtn:disabled { color: #C2C7CF; }
+QPushButton#stepBtn:hover { background: @{step_hover_bg}; }
+QPushButton#stepBtn:disabled { color: @{text_disabled}; }
 #stepValue { font-size: 15px; font-weight: 700; }
 QScrollArea { border: none; background: transparent; }
 QPushButton#titleBtn, QPushButton#titleClose {
-    background: transparent; color: #86909C; border: none; border-radius: 6px;
+    background: transparent; color: @{text_muted}; border: none; border-radius: 6px;
     font-size: 13px; padding: 0;
 }
-QPushButton#titleBtn:hover { background: #E9EBEF; color: #1F2329; }
-QPushButton#titleClose:hover { background: #F53F3F; color: #FFFFFF; }
+QPushButton#titleBtn:hover { background: @{title_hover_bg}; color: @{text}; }
+QPushButton#titleClose:hover { background: @{danger_solid}; color: @{accent_on}; }
 QSizeGrip { background: transparent; width: 16px; height: 16px; }
 #listHost { background: transparent; }
-#phraseRow { background: #F7F8FA; border-radius: 9px; }
-#phraseRow:hover { background: #F1F3F5; }
-#codePill { background: #E8F8EF; color: #07C160; border-radius: 6px; padding: 2px 8px;
+#phraseRow { background: @{phrase_bg}; border-radius: 9px; }
+#phraseRow:hover { background: @{phrase_hover_bg}; }
+#codePill { background: @{accent_soft}; color: @{accent_text}; border-radius: 6px; padding: 2px 8px;
             font-size: 12px; font-weight: 600; }
-#emptyHint { color: #A0A6AE; font-size: 12px; padding: 18px 0; }
+#emptyHint { color: @{text_faint}; font-size: 12px; padding: 18px 0; }
 #scrollHost { background: transparent; }
-#kvKey { color: #86909C; font-size: 12px; }
-#kvVal { color: #1F2329; font-size: 12px; }
-#kvSub { color: #A0A6AE; font-size: 11px; }
-QFrame#separator { background: #F0F1F3; border: none; }
-QCheckBox { spacing: 7px; font-size: 13px; color: #1F2329; }
+#kvKey { color: @{text_muted}; font-size: 12px; }
+#kvVal { color: @{text}; font-size: 12px; }
+#kvSub { color: @{text_faint}; font-size: 11px; }
+QFrame#separator { background: @{separator}; border: none; }
+QCheckBox { spacing: 7px; font-size: 13px; color: @{text}; }
 QCheckBox::indicator { width: 16px; height: 16px; }
-QCheckBox:disabled { color: #A0A6AE; }
-QDialog { background: #F5F6F7; }
-QDialog#wizard { background: #F5F6F7; border-radius: 12px; }
-QDialog#resultDialog, QDialog#lexDialog, QDialog#confirmDialog { background: #F5F6F7; border-radius: 12px; }
+QCheckBox:disabled { color: @{input_disabled_text}; }
+QDialog { background: @{window_bg}; }
+QDialog#wizard { background: @{window_bg}; border-radius: 12px; }
+QDialog#resultDialog, QDialog#lexDialog, QDialog#confirmDialog { background: @{window_bg}; border-radius: 12px; }
 #dialogTitle { font-size: 18px; font-weight: 700; }
-#dialogMsg { font-size: 13px; color: #4E5969; }
+#dialogMsg { font-size: 13px; color: @{dialog_text}; }
 QListWidget#lexList { background: transparent; border: none; outline: none; }
 QListWidget#lexList::item { border: none; background: transparent; }
 QListWidget#lexList QScrollBar:vertical { background: transparent; width: 6px; margin: 2px 0; }
-QListWidget#lexList QScrollBar::handle:vertical { background: #D5D8DD; border-radius: 3px; min-height: 28px; }
+QListWidget#lexList QScrollBar::handle:vertical { background: @{scrollbar}; border-radius: 3px; min-height: 28px; }
 QListWidget#lexList QScrollBar::add-line:vertical, QListWidget#lexList QScrollBar::sub-line:vertical { height: 0; }
 QListWidget#lexList QScrollBar::add-page:vertical, QListWidget#lexList QScrollBar::sub-page:vertical { background: transparent; }
-QPlainTextEdit#resultText { background: transparent; border: none; color: #1F2329;
-                            selection-background-color: #07C160; selection-color: #FFFFFF; }
+QPlainTextEdit#resultText { background: transparent; border: none; color: @{text};
+                            selection-background-color: @{accent}; selection-color: @{accent_on}; }
 QPlainTextEdit#resultText QScrollBar:vertical { background: transparent; width: 6px; margin: 0; }
-QPlainTextEdit#resultText QScrollBar::handle:vertical { background: #D5D8DD; border-radius: 3px; min-height: 28px; }
+QPlainTextEdit#resultText QScrollBar::handle:vertical { background: @{scrollbar}; border-radius: 3px; min-height: 28px; }
 QPlainTextEdit#resultText QScrollBar::add-line:vertical, QPlainTextEdit#resultText QScrollBar::sub-line:vertical { height: 0; }
 QPlainTextEdit#resultText QScrollBar::add-page:vertical, QPlainTextEdit#resultText QScrollBar::sub-page:vertical { background: transparent; }
 #wizardTitle { font-size: 22px; font-weight: 700; }
-#wizardSub { font-size: 13px; color: #86909C; }
-#checkOk { color: #07C160; font-size: 13px; }
-#checkWarn { color: #D97706; font-size: 13px; }
-#wizardSummary { color: #4E5969; font-size: 13px; }
+#wizardSub { font-size: 13px; color: @{text_muted}; }
+#checkOk { color: @{accent}; font-size: 13px; }
+#checkWarn { color: @{warn}; font-size: 13px; }
+#wizardSummary { color: @{text_secondary}; font-size: 13px; }
+QToolTip { background: @{tooltip_bg}; color: @{tooltip_text}; border: 1px solid @{tooltip_border}; }
 """
 
-# 暗色主题：在 STYLE_SHEET 之后追加覆盖，保持与浅色布局、强调色一致。
-DARK_STYLE_SHEET = """
-QWidget { color: #E6E7EA; }
-#root { background: #17181A; border-radius: 12px; }
-#sidebar { background: #1C1D20; border-right: 1px solid #2A2C30;
-           border-top-left-radius: 12px; border-bottom-left-radius: 12px; }
-#appSub { color: #9AA0A6; }
-#nav { color: #B8BCC4; }
-#nav:hover { background: #26282C; }
-#nav:checked { background: #173B2B; color: #22C55E; }
-#version { color: #7D838C; }
-#status { background: #2B2D31; border: 1px solid #3A3C41; color: #22C55E; }
-#pageDesc, #rowDesc, #hint { color: #9AA0A6; }
-#card { background: #232428; border: 1px solid #303237; }
-#keycap { background: #2B2D31; border: 1px solid #3A3C41; color: #E6E7EA; }
-#keyPlus { color: #8A9099; }
-#shortcutDesc { color: #E6E7EA; }
-QLineEdit { background: #2B2D31; border: 1px solid #3A3C41; color: #E6E7EA;
-            selection-background-color: #07C160; selection-color: #FFFFFF; }
-QLineEdit:focus { border: 1px solid #07C160; background: #303237; }
-QPushButton#ghost { background: #2B2D31; color: #D0D3D9; border: 1px solid #3A3C41; }
-QPushButton#ghost:hover { background: #34363B; }
-QPushButton#ghost:disabled, QPushButton#danger:disabled { color: #5E636B; background: #24262A; border-color: #2F3136; }
-QLineEdit:disabled { color: #6B7078; background: #24262A; border-color: #2F3136; }
-QPushButton#danger { background: #2B2D31; color: #FF6B6B; border: 1px solid #5A3030; }
-QPushButton#danger:hover { background: #3A2A2A; }
-QPushButton[seg="true"] { background: #2A2C30; color: #B8BCC4; }
-QPushButton[seg="true"]:hover { background: #34363B; }
-QPushButton#stepBtn { background: #2A2C30; color: #B8BCC4; }
-QPushButton#stepBtn:hover { background: #34363B; }
-QPushButton#stepBtn:disabled { color: #5E636B; }
-QPushButton#titleBtn, QPushButton#titleClose { color: #9AA0A6; }
-QPushButton#titleBtn:hover { background: #2E3035; color: #E6E7EA; }
-#phraseRow { background: #2B2D31; }
-#phraseRow:hover { background: #34363B; }
-#codePill { background: #173B2B; color: #22C55E; }
-#emptyHint { color: #7D838C; }
-QFrame#separator { background: #2E3035; }
-#kvKey { color: #9AA0A6; }
-#kvVal { color: #E6E7EA; }
-#kvSub { color: #7D838C; }
-QCheckBox { color: #E6E7EA; }
-QCheckBox:disabled { color: #6B7078; }
-QDialog { background: #17181A; }
-QDialog#wizard { background: #17181A; border-radius: 12px; }
-QDialog#resultDialog, QDialog#lexDialog, QDialog#confirmDialog { background: #17181A; border-radius: 12px; }
-#dialogMsg { color: #C9CCD1; }
-QListWidget#lexList QScrollBar::handle:vertical { background: #4A4D52; }
-QPlainTextEdit#resultText { background: transparent; border: none; color: #E6E7EA;
-                            selection-background-color: #07C160; selection-color: #FFFFFF; }
-QPlainTextEdit#resultText QScrollBar::handle:vertical { background: #4A4D52; }
-QPlainTextEdit#resultText QScrollBar::add-page:vertical, QPlainTextEdit#resultText QScrollBar::sub-page:vertical { background: transparent; }
-#wizardSub { color: #9AA0A6; }
-#wizardSummary { color: #B8BCC4; }
-QToolTip { background: #2B2D31; color: #E6E7EA; border: 1px solid #3A3C41; }
-"""
 
-_APP_DARK = False
+def build_style_sheet(dark=False):
+    """把当前（或指定深浅）主题的颜色注入样式表模板。"""
+    tokens = theme_colors(bool(dark))
+
+    def repl(match):
+        value = tokens.get(match.group(1))
+        return str(value) if value is not None else "#808080"
+
+    return _TOKEN_RE.sub(repl, STYLE_SHEET_TEMPLATE)
 
 
 def apply_app_theme(dark):
-    """给整个 Qt 应用（设置窗口/对话框/向导）应用浅色或暗色样式。"""
+    """给整个 Qt 应用（设置窗口/对话框/向导）应用当前主题样式。"""
     global _APP_DARK
     _APP_DARK = bool(dark)
     app = QtWidgets.QApplication.instance()
     if app is not None:
-        app.setStyleSheet(STYLE_SHEET + (DARK_STYLE_SHEET if dark else ""))
+        app.setStyleSheet(build_style_sheet(_APP_DARK))
 
 
 class HiddenScrollArea(QtWidgets.QScrollArea):
@@ -1323,6 +1574,28 @@ class ConfirmDialog(FramedDialog):
         dlg = ConfirmDialog(parent, title, message, confirm_label="知道了",
                             danger=False, show_cancel=False)
         dlg.exec_()
+
+
+class LogoWidget(QtWidgets.QWidget):
+    """使用 QIcon 矢量绘制品牌图标，按设备像素比自动清晰渲染且不会被控件边界裁切。"""
+
+    def __init__(self, icon, size=38, parent=None):
+        super().__init__(parent)
+        self._icon = icon
+        self.setFixedSize(size, size)
+        self.setObjectName("appLogoImage")
+        self.setToolTip("RsType")
+        self.setAttribute(QtCore.Qt.WA_TranslucentBackground, True)
+
+    def paintEvent(self, _event):
+        if self._icon.isNull():
+            return
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
+        painter.setRenderHint(QtGui.QPainter.SmoothPixmapTransform, True)
+        # 四边各留 1px，避免抗锯齿边缘贴住控件边界看起来像被裁掉
+        rect = self.rect().adjusted(1, 1, -1, -1)
+        self._icon.paint(painter, rect, QtCore.Qt.AlignCenter, QtGui.QIcon.Normal)
 
 
 class TitleBar(QtWidgets.QWidget):
@@ -1464,10 +1737,15 @@ class SettingsWindow(QtWidgets.QWidget):
 
         brand = QtWidgets.QHBoxLayout()
         brand.setSpacing(10)
-        logo = QtWidgets.QLabel("Rs")
-        logo.setObjectName("appLogo")
-        logo.setAlignment(QtCore.Qt.AlignCenter)
-        logo.setFixedSize(38, 38)
+        icon = app_icon()
+        if icon.isNull():
+            # 图标资源缺失时退回文字标识
+            logo = QtWidgets.QLabel("Rs")
+            logo.setObjectName("appLogo")
+            logo.setAlignment(QtCore.Qt.AlignCenter)
+            logo.setFixedSize(38, 38)
+        else:
+            logo = LogoWidget(icon, 38)
         brand.addWidget(logo)
         name = QtWidgets.QLabel("RsType")
         name.setObjectName("appName")
@@ -1604,12 +1882,7 @@ class SettingsWindow(QtWidgets.QWidget):
 
     # ---------------- 输入页 ----------------
     def _build_input_page(self):
-        page, lay = self._scroll_page("输入", "候选排列、按键习惯、辅助功能与用户词频学习")
-
-        cl = self._new_card(lay, "候选条")
-        self.seg_layout = Segmented(["横排候选条", "竖排列表"])
-        self.seg_layout.changed.connect(self._on_layout)
-        self._add_row(cl, "候选排列", "横排适合日常快速选词；竖排适合候选较多时的列表选择", self.seg_layout)
+        page, lay = self._scroll_page("输入", "按键习惯、辅助功能与用户词频学习")
 
         cl = self._new_card(lay, "按键")
         self.seg_shift = Segmented(["左右 Shift", "仅左 Shift", "仅右 Shift", "关闭"])
@@ -1888,7 +2161,8 @@ class SettingsWindow(QtWidgets.QWidget):
 
     # ---------------- 外观页 ----------------
     def _build_appearance_page(self):
-        page, lay = self._new_page("外观", "候选窗浅色 / 暗色主题；强调色固定为微信绿 #07C160")
+        page, lay = self._new_page(
+            "外观", f"候选窗浅色 / 暗色主题；强调色统一为 {color('accent')}")
 
         cl = self._new_card(lay, "主题与预览")
         self.preview = CandidatePreview()
@@ -2063,7 +2337,7 @@ class SettingsWindow(QtWidgets.QWidget):
         btns = QtWidgets.QHBoxLayout()
         btns.setSpacing(10)
         btn_cfg = make_button("打开配置目录", "ghost",
-                              lambda: self._open_path(config_dir() / "fcitx5" / "conf"))
+                              lambda: self._open_path(config_dir() / "rstype"))
         btn_data = make_button("打开数据目录", "ghost", lambda: self._open_path(data_dir()))
         btns.addWidget(btn_cfg)
         btns.addWidget(btn_data)
@@ -2135,9 +2409,6 @@ class SettingsWindow(QtWidgets.QWidget):
         self._status_timer.start(2600)
 
     def _sync_from_config(self):
-
-        layout = 0 if self.cfg.get("CandidateLayout", "Horizontal") != "Vertical" else 1
-        self.seg_layout.set_current(layout)
 
         # blocked signals until connections are attached lazily: set current is enough
         shift_map = {"Both": 0, "Left": 1, "Right": 2, "Off": 3}
@@ -2244,26 +2515,17 @@ class SettingsWindow(QtWidgets.QWidget):
         return row
 
     # ----- 回调 -----
-    def _on_layout(self, idx):
-        val = "Vertical" if idx == 1 else "Horizontal"
-        self.cfg["CandidateLayout"] = val
-        write_ini_keys(rstype_conf_path(), {"CandidateLayout": val})
-        reload_addon("rstype")
-        self._toast("已保存并生效")
-
     def _on_shift_toggle(self, idx):
         val = {0: "Both", 1: "Left", 2: "Right", 3: "Off"}.get(idx, "Both")
         self.cfg["ShiftToggle"] = val
         write_ini_keys(rstype_conf_path(), {"ShiftToggle": val})
         reload_addon("rstype")
-        self._toast("已保存并生效")
 
     def _on_punctuation_style(self, idx):
         val = "Halfwidth" if idx == 1 else "Fullwidth"
         self.cfg["PunctuationStyle"] = val
         write_ini_keys(rstype_conf_path(), {"PunctuationStyle": val})
         reload_addon("rstype")
-        self._toast("已保存并生效")
 
     def _on_toggle_flag(self, key, state):
         val = "True" if state == QtCore.Qt.Checked else "False"
@@ -2272,13 +2534,11 @@ class SettingsWindow(QtWidgets.QWidget):
         reload_addon("rstype")
         if key == "CheckUpdate" and hasattr(self, "lbl_update_status"):
             self._show_update_state(load_valid_update_state())
-        self._toast("已保存并生效")
 
     def _on_clipboard_retention(self, value):
         self.cfg["ClipboardRetentionDays"] = str(value)
         write_ini_keys(rstype_conf_path(), {"ClipboardRetentionDays": str(value)})
         reload_addon("rstype")
-        self._toast(f"剪贴板保留 {value} 天")
 
     def _on_clear_clipboard(self):
         path = data_dir() / "clipboard.tsv"
@@ -2300,7 +2560,6 @@ class SettingsWindow(QtWidgets.QWidget):
         for cb in self.fuzzy_checks.values():
             cb.setEnabled(state == QtCore.Qt.Checked)
         reload_addon("rstype")
-        self._toast("已保存并生效")
 
     def _on_theme_changed(self, idx):
         mode = {0: "System", 1: "Light", 2: "Dark"}.get(idx, "System")
@@ -2309,7 +2568,6 @@ class SettingsWindow(QtWidgets.QWidget):
         dark = apply_theme_mode(mode)
         self._apply_dark_theme(dark)
         reload_addon("classicui")
-        self._toast("已保存并生效")
 
     def _on_manage_learning(self):
         dlg = UserLexiconDialog(self, on_changed=self._on_user_lexicon_changed)
@@ -2686,6 +2944,7 @@ class SettingsWindow(QtWidgets.QWidget):
             return
         try:
             write_ini_keys(rstype_conf_path(), dict(DEFAULT_RSTYPE))
+            remove_ini_keys(rstype_conf_path(), OBSOLETE_RSTYPE_KEYS)
         except OSError as e:
             self._toast(f"恢复失败：{e}")
             return
@@ -2735,12 +2994,17 @@ class FirstRunWizard(FramedDialog):
     """首次运行向导：环境检查 → 基础偏好 → 完成并加入 fcitx5 输入法列表。"""
 
     def __init__(self, parent=None, reopened=False):
-        super().__init__(parent, title="RsType 首次运行向导", object_name="wizard", spacing=14)
+        self.reopened = reopened
+        super().__init__(
+            parent,
+            title="RsType 设置向导" if reopened else "RsType 首次运行向导",
+            object_name="wizard",
+            spacing=14,
+        )
         self.resize(640, 520)
         self.setMinimumSize(620, 500)
         self.root_layout.setContentsMargins(28, 24, 28, 20)
         self.cfg = load_settings()
-        self.reopened = reopened
         self._build_ui()
         self._sync_values()
         self._update_round_mask()
@@ -2751,9 +3015,12 @@ class FirstRunWizard(FramedDialog):
         head = QtWidgets.QHBoxLayout()
         title_col = QtWidgets.QVBoxLayout()
         title_col.setSpacing(4)
-        t = QtWidgets.QLabel("欢迎使用 RsType 输入法")
+        t = QtWidgets.QLabel("调整 RsType 基础设置" if self.reopened else "欢迎使用 RsType 输入法")
         t.setObjectName("wizardTitle")
-        sub = QtWidgets.QLabel("几步完成基础设置：本地词库、无需账号、按你的习惯开始打字。")
+        sub = QtWidgets.QLabel(
+            "修改主题、标点与 Shift 切换，完成后立即生效。" if self.reopened
+            else "几步完成基础设置：本地词库、无需账号、按你的习惯开始打字。"
+        )
         sub.setObjectName("wizardSub")
         sub.setWordWrap(True)
         title_col.addWidget(t)
@@ -2789,8 +3056,6 @@ class FirstRunWizard(FramedDialog):
         card, cl = make_card(margins=(20, 16, 20, 16), spacing=12)
         self.wiz_theme = Segmented(["跟随系统", "浅色主题", "暗色主题"])
         self._wiz_row(cl, "候选窗主题", self.wiz_theme)
-        self.wiz_layout = Segmented(["横排", "竖排"])
-        self._wiz_row(cl, "候选排列", self.wiz_layout)
         self.wiz_punct = Segmented(["全角标点", "半角标点"])
         self._wiz_row(cl, "中文标点", self.wiz_punct)
         self.wiz_shift = Segmented(["左右 Shift", "仅左 Shift", "仅右 Shift", "关闭"])
@@ -2809,7 +3074,7 @@ class FirstRunWizard(FramedDialog):
         self.wiz_summary.setWordWrap(True)
         l3.addWidget(self.wiz_summary)
         self.chk_add_profile = QtWidgets.QCheckBox("将 RsType 加入 fcitx5 输入法列表并设为默认")
-        self.chk_add_profile.setChecked(True)
+        self.chk_add_profile.setChecked(not self.reopened)
         self.chk_add_profile.setCursor(QtCore.Qt.PointingHandCursor)
         l3.addWidget(self.chk_add_profile)
         hint = QtWidgets.QLabel("下一步会写入设置并重载输入法；之后可随时在设置窗口中修改。")
@@ -2883,7 +3148,6 @@ class FirstRunWizard(FramedDialog):
     def _sync_values(self):
         mode = self.cfg.get("ThemeMode", "System")
         self.wiz_theme.set_current({"System": 0, "Light": 1, "Dark": 2}.get(mode, 0))
-        self.wiz_layout.set_current(1 if self.cfg.get("CandidateLayout", "Horizontal") == "Vertical" else 0)
         self.wiz_punct.set_current(1 if self.cfg.get("PunctuationStyle", "Fullwidth") == "Halfwidth" else 0)
         self.wiz_shift.set_current({"Both": 0, "Left": 1, "Right": 2, "Off": 3}.get(self.cfg.get("ShiftToggle", "Both"), 0))
 
@@ -2895,11 +3159,10 @@ class FirstRunWizard(FramedDialog):
         self.btn_next.setText("完成并开始使用" if idx == 2 else "下一步")
         if idx == 2:
             theme = {0: "跟随系统", 1: "浅色", 2: "暗色"}.get(self.wiz_theme.current(), "跟随系统")
-            layout = "竖排" if self.wiz_layout.current() == 1 else "横排"
             punct = "半角" if self.wiz_punct.current() == 1 else "全角"
             shift = ["左右 Shift", "仅左 Shift", "仅右 Shift", "关闭"][max(0, min(3, self.wiz_shift.current()))]
             self.wiz_summary.setText(
-                f"即将应用：\n\n· 主题：{theme}\n· 候选排列：{layout}\n· 中文标点：{punct}\n· 单按 Shift 切中英：{shift}"
+                f"即将应用：\n\n· 主题：{theme}\n· 中文标点：{punct}\n· 单按 Shift 切中英：{shift}"
                 + ("\n· 加入 fcitx5 输入法列表并设为默认" if self.chk_add_profile.isChecked() else "")
             )
 
@@ -2919,13 +3182,11 @@ class FirstRunWizard(FramedDialog):
     def _finish(self, apply_changes):
         if apply_changes:
             mode = {0: "System", 1: "Light", 2: "Dark"}.get(self.wiz_theme.current(), "System")
-            layout = "Vertical" if self.wiz_layout.current() == 1 else "Horizontal"
             punct = "Halfwidth" if self.wiz_punct.current() == 1 else "Fullwidth"
             shift = {0: "Both", 1: "Left", 2: "Right", 3: "Off"}.get(self.wiz_shift.current(), "Both")
             try:
                 write_ini_keys(rstype_conf_path(), {
                     "ThemeMode": mode,
-                    "CandidateLayout": layout,
                     "PunctuationStyle": punct,
                     "ShiftToggle": shift,
                 })
@@ -2954,8 +3215,8 @@ class FirstRunWizard(FramedDialog):
         super().closeEvent(event)
 
 
-class GreenCheckStyle(QtWidgets.QProxyStyle):
-    """复选框指示器统一使用微信绿 #07C160（避免系统默认蓝色强调色与界面其他位置不一致）。"""
+class AccentCheckStyle(QtWidgets.QProxyStyle):
+    """复选框指示器统一使用当前主题的强调色（避免系统默认强调色与界面其他位置不一致）。"""
 
     def __init__(self):
         super().__init__(QtWidgets.QStyleFactory.create("Fusion"))
@@ -2969,11 +3230,11 @@ class GreenCheckStyle(QtWidgets.QProxyStyle):
             checked = bool(option.state & QtWidgets.QStyle.State_On)
             hover = bool(option.state & QtWidgets.QStyle.State_MouseOver)
             if checked:
-                fill = QtGui.QColor("#07C160" if enabled else "#A7E8C3")
+                fill = QtGui.QColor(color("accent") if enabled else color("accent_disabled"))
                 painter.setPen(QtCore.Qt.NoPen)
                 painter.setBrush(fill)
                 painter.drawRoundedRect(rect, 4, 4)
-                pen = QtGui.QPen(QtGui.QColor("#FFFFFF"), 1.8)
+                pen = QtGui.QPen(QtGui.QColor(color("accent_on")), 1.8)
                 pen.setCapStyle(QtCore.Qt.RoundCap)
                 pen.setJoinStyle(QtCore.Qt.RoundJoin)
                 painter.setPen(pen)
@@ -2986,9 +3247,8 @@ class GreenCheckStyle(QtWidgets.QProxyStyle):
                 painter.drawPath(path)
             else:
                 painter.setPen(QtGui.QPen(
-                    QtGui.QColor("#07C160" if hover else
-                                 ("#4A4D55" if _APP_DARK else "#C9CDD4")), 1.4))
-                painter.setBrush(QtGui.QColor("#232428" if _APP_DARK else "#FFFFFF"))
+                    QtGui.QColor(color("accent") if hover else color("check_unchecked_border")), 1.4))
+                painter.setBrush(QtGui.QColor(color("check_unchecked_bg")))
                 painter.drawRoundedRect(rect, 4, 4)
             painter.restore()
             return
@@ -3027,8 +3287,11 @@ def main():
         return 0
     app = QtWidgets.QApplication(sys.argv)
     app.setApplicationName("RsType 设置")
-    app.setStyle(GreenCheckStyle())
-    app.setStyleSheet(STYLE_SHEET)
+    icon = app_icon()
+    if not icon.isNull():
+        app.setWindowIcon(icon)
+    app.setStyle(AccentCheckStyle())
+    app.setStyleSheet(build_style_sheet(False))
     # 高 DPI（Kylin 桌面常见 2x 缩放）
     w = SettingsWindow()
     # 居中到鼠标所在屏幕（没有则主屏）的可用区域

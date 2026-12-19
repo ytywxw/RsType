@@ -16,7 +16,7 @@ export PKG_CONFIG_PATH="$PREFIX/$LIBDIR/pkgconfig:${PKG_CONFIG_PATH:-}"
 
 echo "==> 1/3 构建 Rust 组件"
 cd "$ROOT"
-cargo build --release -p rstype-ffi -p rstype-cli -p rstype-dict -p rstype-config
+cargo build --release -p rstype-ffi -p rstype-cli -p rstype-dict -p rstype-config -p rstype-clipboardd -p rstype-inputd
 
 if [ ! -f "$ROOT/data/lexicon.bin" ]; then
     if [ ! -f "$ROOT/.cache/rime-ice/cn_dicts/base.dict.yaml" ]; then
@@ -62,8 +62,23 @@ cmake -S "$ROOT/addon" -B "$ROOT/.cache/build-addon" -G Ninja \
     -DRSTYPE_CORE_LIB="$ROOT/target/release/librstype_ffi.a" >/dev/null
 ninja -C "$ROOT/.cache/build-addon" install >/dev/null
 
-# 命令行工具（自检 / 一键配置 / 重载 / 诊断日志 / 打开设置）
+# 命令行工具（输入/演示/基准 / 自检 / 一键配置 / 重载 / 打开设置）
+install -Dm755 "$ROOT/target/release/rstype-cli" "$PREFIX/bin/rstype-cli"
 install -Dm755 "$ROOT/target/release/rstype-config" "$PREFIX/bin/rstype-config"
+
+# 配色表（设置窗口与主题生成的唯一配色来源）
+install -Dm644 "$ROOT/themes/palette.json" "$PREFIX/share/rstype/palette.json"
+
+# 应用图标（开始菜单/任务栏托盘/设置窗口共用；svg 由 ninja install 安装，这里补 128px 位图并刷新缓存）
+if [ -f "$ROOT/assets/logo/rstype-logo-128.png" ]; then
+    install -Dm644 "$ROOT/assets/logo/rstype-logo-128.png" "$PREFIX/share/icons/hicolor/128x128/apps/rstype.png"
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1 && [ -f "$PREFIX/share/icons/hicolor/index.theme" ]; then
+    gtk-update-icon-cache -f -t "$PREFIX/share/icons/hicolor" >/dev/null 2>&1 || true
+fi
+if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database "$PREFIX/share/applications" >/dev/null 2>&1 || true
+fi
 
 # 设置窗口（PyQt5，系统自带；通过 fcitx 的 Qt 输入法模块可正常输入中文）
 install -Dm755 "$ROOT/settings/rstype-settings.py" "$PREFIX/bin/rstype-settings"
@@ -74,6 +89,33 @@ sed "s|@EXEC@|$PREFIX/bin/rstype-settings|g" "$ROOT/settings/rstype-settings.des
         > "$PREFIX/share/applications/rstype-settings.desktop"
 }
 chmod 644 "$PREFIX/share/applications/rstype-settings.desktop"
+
+# 登录后自动检查更新（XDG autostart；addon 不再内置后台检查线程）
+install -Dm755 "$ROOT/packaging/deb/rstype-update-check" "$PREFIX/bin/rstype-update-check"
+AUTOSTART_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/autostart"
+mkdir -p "$AUTOSTART_DIR"
+sed "s|@EXEC@|$PREFIX/bin/rstype-update-check|g" "$ROOT/packaging/deb/rstype-update-check.desktop" \
+    > "$AUTOSTART_DIR/rstype-update-check.desktop"
+chmod 644 "$AUTOSTART_DIR/rstype-update-check.desktop"
+
+# 独立剪贴板服务（RF-05：X11 读写/图片落盘/历史由服务负责；addon 只做 IPC 客户端）
+install -Dm755 "$ROOT/target/release/rstype-clipboardd" "$PREFIX/bin/rstype-clipboardd"
+sed "s|@EXEC@|$PREFIX/bin/rstype-clipboardd serve|g" "$ROOT/packaging/deb/rstype-clipboardd.desktop" \
+    > "$AUTOSTART_DIR/rstype-clipboardd.desktop"
+chmod 644 "$AUTOSTART_DIR/rstype-clipboardd.desktop"
+# 立即拉起（未运行时）
+if ! "$PREFIX/bin/rstype-clipboardd" status >/dev/null 2>&1; then
+    setsid "$PREFIX/bin/rstype-clipboardd" serve >/dev/null 2>&1 < /dev/null &
+fi
+
+# 输入服务 org.rstype.Input（RF-07：D-Bus 骨架，经 Unix socket 驱动 addon 适配层）
+install -Dm755 "$ROOT/target/release/rstype-inputd" "$PREFIX/bin/rstype-inputd"
+sed "s|@EXEC@|$PREFIX/bin/rstype-inputd serve|g" "$ROOT/packaging/deb/rstype-inputd.desktop" \
+    > "$AUTOSTART_DIR/rstype-inputd.desktop"
+chmod 644 "$AUTOSTART_DIR/rstype-inputd.desktop"
+if ! busctl --user status org.rstype.Input >/dev/null 2>&1; then
+    setsid "$PREFIX/bin/rstype-inputd" serve >/dev/null 2>&1 < /dev/null &
+fi
 
 # 托盘右键「配置」：fcitx5 自带的 fcitx5-configtool 会查找 fcitx5-config-qt，找不到会弹错；
 # 这里提供一个同名包装脚本直接打开 RsType 设置窗口。
@@ -87,43 +129,11 @@ chmod 755 "$PREFIX/bin/fcitx5-config-qt"
 cp -f "$PREFIX/bin/fcitx5-config-qt" "$PREFIX/bin/fcitx5-configtool"
 chmod 755 "$PREFIX/bin/fcitx5-configtool"
 
-echo "==> 3/3 写入 fcitx5 配置"
-CFG="${XDG_CONFIG_HOME:-$HOME/.config}/fcitx5"
-mkdir -p "$CFG/conf"
-# 分组只放 rstype：fcitx5 对新建输入框默认用分组第一项；若把 keyboard-us 放第一项，
-# 新窗口会先落到键盘布局、必须按 Ctrl+Space 才切到 RsType（曾经导致「不能正常打字」）。
-# 英文输入由 RsType 的单按 Shift 切换中/英。
-cat > "$CFG/profile" <<'EOF'
-[Groups/0]
-Name=Default
-Default Layout=us
-DefaultIM=rstype
-
-[Groups/0/Items/0]
-Name=rstype
-Layout=
-
-[GroupOrder]
-0=Default
-EOF
-if [ ! -f "$CFG/conf/classicui.conf" ]; then
-cat > "$CFG/conf/classicui.conf" <<'EOF'
-Vertical Candidate List=False
-PerScreenDPI=False
-Font="Noto Sans CJK SC 11"
-MenuFont="Noto Sans CJK SC 11"
-TrayFont="Noto Sans CJK SC 10"
-TrayLabelFont="Noto Sans CJK SC 10"
-NotificationFont="Noto Sans CJK SC 10"
-TooltipFont="Noto Sans CJK SC 10"
-UseDarkTheme=False
-UseAccentColor=False
-Theme=rstype
-EOF
-fi
-
+echo "==> 3/3 写入配置（经 platform/ime 适配层）"
+# 统一由 rstype-config setup 完成：新配置 ~/.config/rstype/rstype.conf（旧路径只读迁移）、
+# classicui.conf 默认模板、fcitx5 profile（分组只放 rstype，默认输入法=rstype）。
+"$PREFIX/bin/rstype-config" setup --no-restart
 echo "完成。"
 echo "  重载 fcitx5: LD_LIBRARY_PATH=$PREFIX/$LIBDIR $PREFIX/bin/fcitx5 -r -d"
-echo "  端到端测试:  ./scripts/e2e-dbus-test.sh"
 echo "  设置窗口:    $PREFIX/bin/rstype-settings"
 echo "  注意: 重启 fcitx5 后 Chromium/Electron 类程序需要完全退出再打开。"

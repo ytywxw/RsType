@@ -1,0 +1,9 @@
+[package]
+name = "rstype-stats"
+description = "RsType 打字统计独立存储：按天聚合 JSON 文件读写、保留期清理与清空（不含任何输入内容）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rstype-core = { path = "../rstype-core" }

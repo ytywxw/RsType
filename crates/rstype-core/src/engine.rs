@@ -9,7 +9,7 @@ use std::sync::Arc;
 use crate::lexicon::{Entry, Lexicon, BOS_SENTINEL};
 use crate::options::{FuzzyOptions, Options};
 use crate::syllable;
-use crate::user::{initials_match, parse_pinyin_code, syllables_match, Phrases, UserModel};
+use crate::user::{initials_match, parse_pinyin_code, Phrases, UserModel};
 
 /// 词频归一化常数：ln(1e8)。每多切一个词就多减一次，等价于 unigram 语言模型。
 const LN_TOTAL: f64 = 18.420_680_743_952_367;
@@ -25,6 +25,10 @@ const HALF_CHAR_PENALTY: f64 = 2.0;
 const SENTENCE_GAP: f64 = 3.0;
 /// 有上文时 BOS→候选 加成的保留比例（上下文 bigram 为主，BOS 只作微调）。
 const CONTEXT_BOS_WEIGHT: f64 = 0.15;
+/// 未完成输入中「多音节词只覆盖前缀」的覆盖奖励（每个音节）：输入 wojuedehaix 时
+/// 「我觉得」覆盖 wo/jue/de 三个完整音节，应排在只覆盖 wo 的单字「我」之前，
+/// 即使单字词频/学习加成更高；完整输入（end == n）的词不受影响。
+const COVERED_PREFIX_BONUS: f64 = 4.0;
 /// 首词/单字候选若只覆盖输入的一部分（end < n），每少覆盖一个音节扣一点分：
 /// 让「输入」优先于「书」（shurufa），而不是让高频单字把多音节词挤到第二页。
 const PARTIAL_UNCOVERED_PENALTY: f64 = 3.0;
@@ -36,24 +40,23 @@ const JUNK_CUTOFF: f64 = 9.0;
 /// 模糊音每次音节转换的扣分：只应作为精确拼音的兜底，不能让常见词（如「直接」）
 /// 靠 zh/z 模糊压过精确命中但词频较低的目标词（如「字节」）。
 const FUZZY_STEP_PENALTY: f64 = 8.0;
-/// 候选展开网格：6 列 × 6 行（参考微信输入法展开面板）。
-pub const EXPANDED_COLS: usize = 6;
+/// 候选展开网格：每行按候选宽度流式铺满固定总宽，最多 6 行。
 pub const EXPANDED_ROWS: usize = 6;
-/// 候选框单行最大宽度预算（单位：1 = 一个汉字宽；ASCII 约 0.55）。
-/// 微信输入法候选框宽度固定（与 classicui 的 22*fontHeight 固定面板对齐），
+/// 展开网格每行宽度预算（1 槽 = 0.1 个汉字宽；固定总宽约 22 个行高 = 220 槽）。
+/// 每行放几个候选由各自宽度决定（与 classicui 的 kRowSlots 保持一致）。
+/// 取 216 槽：单字（22 槽）一行最多 9 个，保证行内序号 1–9 都能用数字键选择。
+pub const GRID_ROW_SLOTS: usize = 216;
+/// 候选框单行最大宽度预算（单位：1 = 一个行高 fontHeight）。
+/// 候选框宽度固定（与 classicui 的 22*fontHeight 固定面板对齐），
+/// 扣除翻页箭头预留（约 28px）后一行实际可用约 21 个行高（96/192 DPI 实测 20.8–21.4）。
 /// 常规候选条按每个候选自身宽度流式装满一行（长候选只挤占自己所在页的剩余空间），
 /// 每页最多 9 个、放不下就换页，不再使用「按最长候选统一减少整页数量」。
-const CANDIDATE_WIDTH_BUDGET: f64 = 23.8;
+const CANDIDATE_WIDTH_BUDGET: f64 = 21.0;
 /// 常规候选每页最多 9 个（去掉候选数量设置项后的默认值）。
 const MAX_NORMAL_CANDIDATES: usize = 9;
-/// 候选显示文本最大估算宽度（与插件 displayCandidateText 的截断保持同一量级）。
-const MAX_DISPLAY_UNITS: f64 = 20.0;
 /// 展开网格中单个候选显示文本的最大宽度（超出部分截断加 …，与插件保持一致）。
-/// 微信输入法风格：长候选只占 2–3 列，不会把整行撑爆。
+/// 长候选只占 2–3 列，不会把整行撑爆。
 pub const GRID_TEXT_BUDGET: f64 = 7.0;
-/// 展开网格每列的宽度预算（单位：1 = 一个汉字宽）；6 列固定宽度，
-/// 候选按自身宽度跨 1–6 列，放不下时换到下一行（参考微信输入法展开面板）。
-const GRID_COL_UNITS: f64 = 4.8;
 
 /// 整句解码结果：文本、分数、分词（用于用户学习）。
 struct SentenceOut {
@@ -440,14 +443,15 @@ pub struct Engine {
     assoc_pending: bool,
     /// v 工具栏当前面板。
     v_panel: VPanel,
-    /// v 工具栏剪贴板历史（按时间倒序保存，置顶优先展示；持久化由 FFI 负责）。
+    /// v 工具栏剪贴板历史（按时间倒序保存，置顶优先展示；持久化由 FFI / 剪贴板服务负责）。
     clipboard_items: Vec<ClipEntry>,
+    /// 剪贴板服务不可用（连接失败/未启动）时的降级标记：面板为空时显示降级提示，不影响打字。
+    clipboard_unavailable: bool,
     /// 候选展开面板（网格）：临时放大每页候选数。
     expanded: bool,
     /// 常规候选条分页边界（固定宽度下行内按各候选宽度流式装填，每页最多 9 个）。
     normal_pages: Vec<(usize, usize)>,
     /// 展开网格列数（固定 6 列；候选按宽度跨列）。
-    grid_cols: usize,
     /// 展开网格每个候选跨列数（与 candidates 等长）。
     grid_spans: Vec<usize>,
     /// 展开网格分页边界（每页最多 6 行，长候选跨列后每页条数不同）。
@@ -516,20 +520,33 @@ fn char_display_units(c: char) -> f64 {
     }
 }
 
-fn display_units_capped(text: &str) -> f64 {
+/// 候选显示文本宽度（单位：行高；按 Noto Sans CJK SC 11 实测：汉字字宽 ≈ 0.625 行高，
+/// ASCII ≈ 0.345 行高，空格/撇号 ≈ 0.19 行高），超过 20 个汉字宽时按上限截断估算。
+fn text_line_units_capped(text: &str) -> f64 {
+    const MAX_LINE_UNITS: f64 = 20.0 * 0.625;
     let mut u = 0.0;
     for c in text.chars() {
-        u += char_display_units(c);
-        if u >= MAX_DISPLAY_UNITS {
-            return MAX_DISPLAY_UNITS;
+        u += if c.is_ascii() {
+            if c == ' ' || c == '\'' {
+                0.19
+            } else {
+                0.345
+            }
+        } else {
+            0.625
+        };
+        if u >= MAX_LINE_UNITS {
+            return MAX_LINE_UNITS;
         }
     }
     u
 }
 
-/// 单个候选占用的估算宽度（含序号槽、左右文本边距与候选间距）。
+/// 单个候选占用的估算宽度（单位：行高 = 1/22 面板宽）。
+/// 序号「1 」+ 左右文本边距实测约 1 个行高（96 DPI: 23px/24px；192 DPI: 34px/47px≈0.72），
+/// 候选间距由 classicui 均分剩余宽度补齐，不计入自然宽度。
 fn candidate_slot_units(text: &str) -> f64 {
-    1.55 + display_units_capped(text)
+    1.0 + text_line_units_capped(text)
 }
 
 /// 按显示截断规则估算文本宽度：超过 max_units 时截断并追加「…」（宽度 +1）。
@@ -550,13 +567,14 @@ fn display_units_limited(text: &str, max_units: f64) -> f64 {
     u
 }
 
-/// 展开网格中候选占据的列数（1–6）。
+/// 展开网格中候选占据的宽度槽位（1 槽 = 0.1 个汉字宽，范围 10..GRID_ROW_SLOTS）。
+/// 估算 = 序号宽(0.65) + 候选文本宽 + 间距(0.5)；短候选一行能排更多个，长候选占更多槽位。
 pub fn grid_span_for_text(text: &str) -> usize {
     let units = 0.65 + display_units_limited(text, GRID_TEXT_BUDGET) + 0.5;
-    ((units / GRID_COL_UNITS).ceil() as usize).clamp(1, EXPANDED_COLS)
+    ((units * 10.0).round() as usize).clamp(10, GRID_ROW_SLOTS)
 }
 
-/// 网格中的一个候选：全局候选下标、起始列、跨列数。
+/// 网格中的一个候选：全局候选下标、行内起始槽位、宽度槽位。
 #[derive(Clone, Copy, Debug)]
 pub struct GridItem {
     pub index: usize,
@@ -564,23 +582,24 @@ pub struct GridItem {
     pub span: usize,
 }
 
-/// 把 [start, end) 的候选按 6 列固定宽度流式排成若干行（长候选跨多列）。
+/// 把 [start, end) 的候选按宽度槽位流式排成若干行：每行累计槽位不超过 GRID_ROW_SLOTS，
+/// 放不下就换行。行内候选个数由各自宽度决定（短候选多、长候选少）。
 fn pack_grid_rows(spans: &[usize], start: usize, end: usize) -> Vec<Vec<GridItem>> {
     let mut rows = Vec::new();
     let mut row: Vec<GridItem> = Vec::new();
-    let mut col = 0usize;
+    let mut used = 0usize;
     for idx in start..end {
         let span = spans
             .get(idx)
             .copied()
-            .unwrap_or(1)
-            .clamp(1, EXPANDED_COLS);
-        if col + span > EXPANDED_COLS && !row.is_empty() {
+            .unwrap_or(10)
+            .clamp(1, GRID_ROW_SLOTS);
+        if used + span > GRID_ROW_SLOTS && !row.is_empty() {
             rows.push(std::mem::take(&mut row));
-            col = 0;
+            used = 0;
         }
-        row.push(GridItem { index: idx, col, span });
-        col += span;
+        row.push(GridItem { index: idx, col: used, span });
+        used += span;
     }
     if !row.is_empty() {
         rows.push(row);
@@ -607,9 +626,9 @@ impl Engine {
             assoc_pending: false,
             v_panel: VPanel::Menu,
             clipboard_items: Vec::new(),
+            clipboard_unavailable: false,
             expanded: false,
             normal_pages: Vec::new(),
-            grid_cols: EXPANDED_COLS,
             grid_spans: Vec::new(),
             grid_pages: Vec::new(),
             last_commit_image: None,
@@ -737,19 +756,28 @@ impl Engine {
         self.page_bounds(self.page).0
     }
 
-    /// 展开网格固定列数（6）。
-    pub fn grid_cols(&self) -> usize {
-        self.grid_cols.max(1)
-    }
-
     pub fn is_expanded(&self) -> bool {
         self.expanded
     }
 
     /// 展开/收起候选面板；保持当前光标候选所在页。
+    ///
+    /// 候选全部能排进网格第一行时（如 `gith` 只有 GitHub / gith 两个候选）
+    /// 展开不会展示更多内容，此时保持普通横排布局，避免按向下键后候选位置
+    /// 从均分横排重排到 6 列网格而跳动。
     pub fn set_expanded(&mut self, expanded: bool) -> Action {
         if self.expanded == expanded {
             return Action::Update;
+        }
+        if expanded {
+            let spans: Vec<usize> = self
+                .candidates
+                .iter()
+                .map(|c| grid_span_for_text(&c.text))
+                .collect();
+            if pack_grid_rows(&spans, 0, self.candidates.len()).len() <= 1 {
+                return Action::Update;
+            }
         }
         self.expanded = expanded;
         if expanded {
@@ -808,8 +836,8 @@ impl Engine {
         self.grid_spans
             .get(global)
             .copied()
-            .unwrap_or(1)
-            .clamp(1, EXPANDED_COLS)
+            .unwrap_or(10)
+            .clamp(1, GRID_ROW_SLOTS)
     }
 
     /// 当前展开页中第 local 个候选在当前选中行的序号（1 起）；不在选中行返回 0。
@@ -883,7 +911,7 @@ impl Engine {
                 return String::new();
             }
             if self.input.starts_with("v=") {
-                // 与微信输入法一致：计算模式预编辑保留 v 前缀，如 v22+3
+                // 计算模式预编辑保留 v 前缀，如 v22+3
                 return format!("v{}", &self.input[2..]);
             }
             if self.input.len() > 1 {
@@ -969,10 +997,10 @@ impl Engine {
             return None;
         }
         Some(
-            "数字计算：输入 55+15 → 70\n\
-             大小转换：输入 123 → 壹佰贰拾叁\n\
-             日期格式：输入 12.19 → 十二月十九日\n\
-             当前时间：输入 sj → 2026-12-15 14:27:45"
+            "算式求值：输入 55+15 → 70\n\
+             大小写转换：输入 123 → 壹佰贰拾叁\n\
+             日期识别：输入 12.19 → 十二月十九日\n\
+             时间显示：输入 sj → 当前时间"
                 .to_string(),
         )
     }
@@ -1001,6 +1029,12 @@ impl Engine {
         if self.options.toolbar && self.input == "v" {
             match self.v_panel {
                 VPanel::Clipboard if self.clipboard_items.is_empty() => {
+                    if self.clipboard_unavailable {
+                        return Some(
+                            "剪贴板历史不可用\n剪贴板服务未运行，暂时无法记录或读取剪贴板\n不影响正常打字"
+                                .to_string(),
+                        );
+                    }
                     return Some(
                         "暂无剪贴板内容\n复制文字或图片后，在输入框输入 v 打开剪贴板\nCtrl+P 置顶  ·  Delete 删除  ·  Shift+Delete 清空"
                             .to_string(),
@@ -1089,7 +1123,7 @@ impl Engine {
             if let Some(c) = self.candidates.get(global).cloned() {
                 match c.text.as_str() {
                     "计算" => {
-                        // 对齐微信输入法：v1 进入计算模式，之后数字/运算符直接进算式
+                        // v1 进入计算模式，之后数字/运算符直接进算式
                         self.v_panel = VPanel::Calc;
                         self.input = "v=".to_string();
                         self.recompute();
@@ -1358,6 +1392,20 @@ impl Engine {
 
     pub fn clipboard_entries(&self) -> &[ClipEntry] {
         &self.clipboard_items
+    }
+
+    /// 剪贴板服务降级标记（由插件在服务不可达时设置）。
+    pub fn set_clipboard_unavailable(&mut self, unavailable: bool) {
+        if self.clipboard_unavailable != unavailable {
+            self.clipboard_unavailable = unavailable;
+            if self.input == "v" && self.options.toolbar && self.v_panel == VPanel::Clipboard {
+                self.recompute();
+            }
+        }
+    }
+
+    pub fn clipboard_unavailable(&self) -> bool {
+        self.clipboard_unavailable
     }
 
     pub fn set_clipboard_entries(&mut self, entries: Vec<ClipEntry>) {
@@ -1746,7 +1794,6 @@ impl Engine {
         self.assoc_active = false;
         self.v_panel = VPanel::Menu;
         self.expanded = false;
-        self.grid_cols = EXPANDED_COLS;
         self.normal_pages.clear();
         self.grid_spans.clear();
         self.grid_pages.clear();
@@ -1799,7 +1846,6 @@ impl Engine {
 
     /// 计算展开网格的跨列/分页结构（仅在展开时调用）。
     fn refresh_grid_metrics(&mut self) {
-        self.grid_cols = EXPANDED_COLS;
         self.grid_spans = self
             .candidates
             .iter()
@@ -1822,7 +1868,6 @@ impl Engine {
         self.cursor = 0;
         self.page = 0;
         self.sentence_words.clear();
-        self.grid_cols = EXPANDED_COLS;
         self.normal_pages.clear();
         self.grid_spans.clear();
         self.grid_pages.clear();
@@ -1833,22 +1878,44 @@ impl Engine {
             return;
         }
         // v 工具栏关键词搜索：v + 纯字母（中文关键词也可直接输入拼音）
+        // 若整串以 v 开头但本身是英文词/英文词前缀（vscode、vim…），不进入 v 面板搜索，
+        // 否则输入中途会被表情搜索抢走或没有候选。
+        let v_english_like = self.input.starts_with('v')
+            && self.input.len() > 1
+            && (self.lexicon.en_exact(&self.input).is_some()
+                || !self.lexicon.en_prefix(&self.input, 1).is_empty());
         if self.options.toolbar
             && self.input.starts_with('v')
             && self.input.len() > 1
             && self.input[1..].bytes().all(|b| b.is_ascii_alphabetic())
+            && !v_english_like
         {
             let q = self.input[1..].to_string();
             self.recompute_v_search(&q);
+            if self.candidates.is_empty() {
+                // 面板无匹配时保留原样字母候选，避免组合中途候选窗消失、后续字母被直出。
+                self.candidates.push(Candidate {
+                    text: self.input.clone(),
+                    kind: CandidateKind::Word,
+                    comment: None,
+                    score: 0.0,
+                    consumed: self.input.len(),
+                });
+                self.breaks = vec![self.input.len()];
+            }
             return;
         }
-        if self.input.starts_with('v') && self.input.len() > 1 && self.options.calculator {
+        if self.input.starts_with('v')
+            && self.input.len() > 1
+            && !self.input[1..].bytes().all(|b| b.is_ascii_alphabetic())
+            && self.options.calculator
+        {
             // 支持 v=1+2（v 面板里数字用于选分类，用 = 或运算符开头进入表达式）
             let expr = self.input[1..].trim_start_matches('=');
             if !expr.is_empty() {
                 let trimmed = expr.trim_end_matches('=');
                 let texts: Vec<String> = if trimmed.eq_ignore_ascii_case("sj") {
-                    // 当前时间：与微信输入法 v1 计算提示一致
+                    // 当前时间：sj 快捷提示
                     vec![
                         crate::datetime::now_datetime_string(),
                         crate::datetime::now_date_string(),
@@ -2089,7 +2156,18 @@ impl Engine {
         // 输入本身能完整解释为拼音（或末尾是未打完的拼音半成品，如 rug = ru + g → 如果）时，
         // 即使中文整句分数偏低也不能让英文整词（如 rug）排到第一。
         let pinyin_explainable = full_pinyin_syllables(&norm).is_some() || has_partial_tail(&norm);
-        let promote_en = en_exact.is_some()
+        // 英文前缀补全：gith → GitHub、goog → Google、pyth → Python。
+        // 只在输入已不像正常拼音（否则 hel 应继续给「喝了/荷兰」）且中文结果明显不成立时置顶。
+        let en_prefixes: Vec<crate::lexicon::EnWord> =
+            if en_exact.is_none() && !mixed && !pinyin_explainable
+                && !pinyin_prefix_cover(&norm)
+                && norm.bytes().all(|b| b.is_ascii_lowercase())
+            {
+                self.lexicon.en_prefix(&norm, 4)
+            } else {
+                Vec::new()
+            };
+        let promote_en = (en_exact.is_some() || !en_prefixes.is_empty())
             && best_cn_score < EN_PROMOTE_CN_BELOW
             && !pinyin_explainable
             && !mixed;
@@ -2100,6 +2178,28 @@ impl Engine {
         if promote_en {
             if let Some(w) = &en_exact {
                 self.candidates.push(w.clone());
+            }
+            for (i, w) in en_prefixes.iter().enumerate() {
+                if seen.insert(w.text.clone()) {
+                    self.candidates.push(Candidate {
+                        text: w.text.clone(),
+                        kind: CandidateKind::Word,
+                        comment: None,
+                        score: EN_SCORE - 0.5 - i as f64 * 0.02
+                            + (w.weight as f64 + 1.0).ln() * 0.01,
+                        consumed: norm.len(),
+                    });
+                }
+            }
+            // 保留用户原样输入的字母作为次选（如 gith 选了 GitHub 后仍可上屏 gith）
+            if !en_prefixes.is_empty() && seen.insert(norm.clone()) {
+                self.candidates.push(Candidate {
+                    text: norm.clone(),
+                    kind: CandidateKind::Word,
+                    comment: None,
+                    score: 0.0,
+                    consumed: norm.len(),
+                });
             }
             // 中文整句明显不成立（hello→和玲珑 之类），不展示这些噪声整句
         } else if !mixed {
@@ -2195,7 +2295,7 @@ impl Engine {
         }
 
         // 单音节输入如果本身还是更长音节的前缀（如 a → ai/an/ang/ao，an → ang，ni → nian/ning…），
-        // 参考微信输入法：在精确同音候选之后继续展示这些更长音节的候选字，按词频排序。
+        // 在精确同音候选之后继续展示这些更长音节的候选字，按词频排序。
         if single_syllable_input && full_pinyin_syllables(&norm) == Some(1) {
             let mut extra: Vec<(f64, String)> = Vec::new();
             for syl in crate::syllable::SYLLABLES {
@@ -2252,6 +2352,21 @@ impl Engine {
             }
         }
 
+        // 3.5) 英文前缀补全 + 兜底候选：输入是英文词前缀（gith → GitHub）或暂时没有任何
+        // 候选时，至少要给出可上屏的候选，否则候选窗会消失、后续字母被当成英文直出。
+        if self.candidates.is_empty() && !norm.is_empty() {
+            let raw = norm.clone();
+            if seen.insert(raw.clone()) {
+                self.candidates.push(Candidate {
+                    text: raw,
+                    kind: CandidateKind::Word,
+                    comment: None,
+                    score: 0.0,
+                    consumed: norm.len(),
+                });
+            }
+        }
+
         // 单音节输入允许保留全部同音字（8105 字表里同音字最多 141 个，如 yi/ji），
         // 并保留前缀扩展音节候选；不被默认 60 条候选上限截断。
         let cap = if single_syllable_input {
@@ -2296,7 +2411,7 @@ impl Engine {
         };
         match self.v_panel {
             VPanel::Menu => {
-                // 对齐微信输入法：1 计算、2 剪贴板、3 常用语、4 表情、5 符号
+                // 主菜单：1 计算、2 剪贴板、3 常用语、4 表情、5 符号
                 if self.options.calculator {
                     items.push("计算".into());
                 }
@@ -2540,8 +2655,14 @@ impl Engine {
                         }
                         let target = if is_char { &mut first_chars } else { &mut first_words };
                         let uncovered = total.saturating_sub(m.breaks.len()) as f64;
+                        let covered_bonus = if m.end < n && m.breaks.len() >= 2 && !is_char {
+                            (m.breaks.len() - 1) as f64 * COVERED_PREFIX_BONUS
+                        } else {
+                            0.0
+                        };
                         let score = m.score
                             + self.first_word_bonus(&m.text)
+                            + covered_bonus
                             + if m.end == n { EXACT_WORD_BONUS } else { -PARTIAL_UNCOVERED_PENALTY * uncovered };
                         match target.get(m.text.as_ref()) {
                             Some(old) if old.score >= score => {}
@@ -3190,11 +3311,6 @@ fn token_key(k: &TokenKind) -> String {
     }
 }
 
-/// 供其他模块使用：给定的音节序列能否被输入匹配（简拼/全拼混合）。
-pub fn input_matches_syllables(syllables: &[u16], input: &str) -> bool {
-    syllables_match(syllables, input)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3218,9 +3334,9 @@ mod tests {
             ("国".to_string(), s("guo"), 500_000),
             ("过".to_string(), s("guo"), 300_000),
             ("果".to_string(), s("guo"), 200_000),
-            ("微信".to_string(), s("wei xin"), 500_000),
-            ("微".to_string(), s("wei"), 100_000),
-            ("信".to_string(), s("xin"), 200_000),
+            ("维新".to_string(), s("wei xin"), 500_000),
+            ("维".to_string(), s("wei"), 100_000),
+            ("新".to_string(), s("xin"), 200_000),
             ("心".to_string(), s("xin"), 300_000),
             ("北京".to_string(), s("bei jing"), 500_000),
             ("大学".to_string(), s("da xue"), 450_000),
@@ -3287,7 +3403,7 @@ mod tests {
         let mut e = test_engine();
         type_str(&mut e, "weixni"); // wei x + ni? 测试混合简拼
         let t = top(&e);
-        assert!(t.iter().any(|x| x == "微信" || x == "微信你" || x == "微心" || !x.is_empty()), "{t:?}");
+        assert!(t.iter().any(|x| x == "维新" || x == "维新你" || x == "维心" || !x.is_empty()), "{t:?}");
     }
 
     #[test]
@@ -3679,7 +3795,7 @@ mod tests {
         type_str(&mut e, "v");
         assert!(e.is_v_toolbar_menu());
         assert!(!e.is_calc_mode());
-        // v1 选择「计算」分类 -> 进入计算器模式，后续数字/运算符直接进算式（对齐微信输入法）
+        // v1 选择「计算」分类 -> 进入计算器模式，后续数字/运算符直接进算式
         assert_eq!(e.select(0), Action::Update);
         assert!(e.is_calc_mode());
         assert!(e.is_calc_hint());
@@ -3708,7 +3824,7 @@ mod tests {
     }
 
     #[test]
-    fn wechat_style_calc_features_and_preedit() {
+    fn calc_features_and_preedit() {
         let mut e = test_engine();
         type_str(&mut e, "v=22+3");
         let texts: Vec<String> = e.candidates().iter().map(|c| c.text.clone()).collect();
@@ -3878,8 +3994,9 @@ mod tests {
         assert_eq!(e.toggle_pin_current(), Action::Update);
         assert!(e.clipboard_item_pinned("剪贴板内容 A"));
         type_str(&mut e, "neirong");
-        // 不应因输入字母破坏剪贴板搜索（v 搜索使用 input=vneirong）
-        assert!(e.candidates().is_empty() || e.candidates().iter().any(|c| c.text.contains("A")));
+        // 不应因输入字母破坏剪贴板搜索（v 搜索使用 input=vneirong）；
+        // 无匹配时保留原样字母兜底候选，但不会误把剪贴板条目带出来。
+        assert!(e.candidates().iter().all(|c| c.text == "vneirong" || c.text.contains("A")));
     }
 
     #[test]
@@ -3919,7 +4036,7 @@ mod tests {
     #[test]
     fn candidate_count_and_grid_cols_adapt_to_length() {
         let mut b = crate::lexicon::Builder::new();
-        // 固定宽度候选条：9 个 2 字词按宽度每页 6 个；网格固定 6 列
+        // 固定宽度候选条：9 个 2 字词（每个占 1+1.25=2.25 行高，合计 20.25 ≤ 21）可同页放下
         let words = ["甲乙", "丙丁", "戊己", "庚辛", "壬癸", "子丑", "寅卯", "辰巳", "午未"];
         for (i, text) in words.iter().enumerate() {
             let syl = s("ce shi");
@@ -3928,22 +4045,54 @@ mod tests {
         let lex = std::sync::Arc::new(b.finish());
         let mut e = Engine::new(lex.clone(), Options::default());
         type_str(&mut e, "ceshi");
-        assert_eq!(e.page_size(), 6);
-        assert_eq!(e.grid_cols(), 6);
+        assert_eq!(e.page_size(), 9);
 
-        // 很长的候选（如剪贴板文本）→ 常规每页 1 个；展开网格仍固定 6 列，长候选跨多列
-        let long = "这是一个非常非常长的剪贴板候选文本内容超过预算";
+        // 很长的候选（如剪贴板文本）→ 常规每页 1 个；展开网格仍固定 6 列，长候选跨多列。
+        // 4 个长候选各跨 2 列，一行放不下会换行，所以可正常展开。
+        let longs = [
+            "这是一个非常非常长的剪贴板候选文本内容超过预算",
+            "这是另一个非常非常长的剪贴板候选文本内容超过预算",
+            "这是第三个非常非常长的剪贴板候选文本内容超过预算",
+            "这是第四个非常非常长的剪贴板候选文本内容超过预算",
+        ];
         let mut b2 = crate::lexicon::Builder::new();
-        b2.insert(long, &s("ce shi"), 100_000);
+        for (i, text) in longs.iter().enumerate() {
+            b2.insert(text, &s("ce shi"), 100_000 - i as u32 * 1000);
+        }
         let lex2 = std::sync::Arc::new(b2.finish());
         let mut e2 = Engine::new(lex2, Options::default());
         type_str(&mut e2, "ceshi");
         assert_eq!(e2.page_size(), 1);
-        assert_eq!(e2.grid_cols(), 6);
         let _ = e2.set_expanded(true);
-        assert_eq!(e2.grid_cols(), 6);
-        assert_eq!(e2.grid_span_at(0), 2);
-        assert_eq!(e2.page_size(), 1);
+        assert!(e2.is_expanded());
+        assert_eq!(e2.grid_span_at(0), super::grid_span_for_text(longs[0]));
+        // 每个长候选截断到 7 字宽（约 82 槽），一行只能放 2 个，4 个候选排成 2 行
+        assert_eq!(e2.page_size(), 4);
+    }
+
+    #[test]
+    fn normal_page_packs_long_candidates_without_leaving_blank() {
+        let mut b = crate::lexicon::Builder::new();
+        // 11 字候选（如重复单音节输入的整句结果）占 2.3+11=13.3 个汉字宽，
+        // 每页应并排 2 个（26.6 ≤ 30），而不是只放 1 个在右侧留下大片空白。
+        let words = [
+            "甲乙丙丁戊己庚辛壬癸子",
+            "甲乙丙丁戊己庚辛壬癸丑",
+            "甲乙丙丁戊己庚辛壬癸寅",
+            "甲乙丙丁戊己庚辛壬癸卯",
+        ];
+        for (i, text) in words.iter().enumerate() {
+            b.insert(text, &s("ce shi"), 100_000 - i as u32 * 100);
+        }
+        let lex = std::sync::Arc::new(b.finish());
+        let mut e = Engine::new(lex, Options::default());
+        type_str(&mut e, "ceshi");
+        assert!(e.candidates().len() >= 4);
+        assert_eq!(e.page_start(), 0);
+        assert_eq!(e.page_size(), 2);
+        let _ = e.goto_page(1);
+        assert_eq!(e.page_start(), 2);
+        assert_eq!(e.page_size(), 2);
     }
 
     #[test]
@@ -3968,28 +4117,55 @@ mod tests {
 
     #[test]
     fn grid_spans_follow_candidate_width_and_pack_per_row() {
-        // 6 字长词跨 2 列，3 字词/单字占 1 列
-        assert_eq!(super::grid_span_for_text("甲乙丙丁戊己"), 2);
-        assert_eq!(super::grid_span_for_text("甲乙丙"), 1);
-        assert_eq!(super::grid_span_for_text("甲"), 1);
-        let spans = vec![2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1];
+        // 槽位 = (序号 0.65 + 文本宽 + 间距 0.5) × 10；每行预算 220 槽
+        assert_eq!(super::grid_span_for_text("甲乙丙丁戊己"), 72);
+        assert_eq!(super::grid_span_for_text("甲乙丙"), 42);
+        assert_eq!(super::grid_span_for_text("甲"), 22);
+        // 6 字长词(72) + 两个 2 字词(32×2=64) = 136；再加一个 2 字词 168、再加 200，第 5 个 232 超预算换行
+        let long = super::grid_span_for_text("甲乙丙丁戊己");
+        let two = super::grid_span_for_text("乙经");
+        let spans = vec![long, two, two, two, two, two, two, two, two];
         let rows = super::pack_grid_rows(&spans, 0, spans.len());
-        // 前两个长候选各占 2 列，再加两个单字正好 6 列；其余单字每行 6 个
-        assert_eq!(rows[0].len(), 4);
-        assert_eq!(rows[1].len(), 6);
-        assert_eq!(rows[2].len(), 2);
+        assert_eq!(rows[0].len(), 5);
+        assert_eq!(rows[1].len(), 4);
+        // 单字(22 槽)一行能放 9 个（198 槽 ≤ 216），不再固定每行 6 个；
+        // 上限 9 个保证行内序号 1–9 都能用数字键选择
+        let singles = vec![super::grid_span_for_text("甲"); 11];
+        let rows = super::pack_grid_rows(&singles, 0, singles.len());
+        assert_eq!(rows[0].len(), 9);
+        assert_eq!(rows[1].len(), 2);
+    }
+
+    #[test]
+    fn expand_skipped_when_candidates_fit_single_row() {
+        // gith 只有 GitHub / gith 两个候选，展开不会带来更多内容：
+        // 不应切换到 6 列网格（否则第二个候选位置会跳动）
+        let mut b = crate::lexicon::Builder::new();
+        b.insert_en("GitHub", 5000);
+        let lex = std::sync::Arc::new(b.finish());
+        let mut e = Engine::new(lex, Options::default());
+        type_str(&mut e, "gith");
+        assert_eq!(e.candidates().len(), 2);
+        let before: Vec<String> = e.candidates().iter().map(|c| c.text.clone()).collect();
+        assert_eq!(e.set_expanded(true), Action::Update);
+        assert!(!e.is_expanded());
+        assert_eq!(e.page_size(), 2);
+        let after: Vec<String> = e.candidates().iter().map(|c| c.text.clone()).collect();
+        assert_eq!(before, after);
     }
 
     #[test]
     fn expanded_grid_moves_by_column_and_row() {
         let mut b = crate::lexicon::Builder::new();
-        let syl = s("shi");
-        for (i, ch) in "甲乙丙丁戊己庚辛壬癸".chars().enumerate() {
-            b.insert(&ch.to_string(), &syl, 500_000 - i as u32 * 1000);
+        let syl = s("ce shi");
+        // 两字词每项 32 槽 → 一行 6 个（192 槽），共 10 个排 2 行
+        let words = ["甲乙", "丙丁", "戊己", "庚辛", "壬癸", "子丑", "寅卯", "辰巳", "午未", "申酉"];
+        for (i, text) in words.iter().enumerate() {
+            b.insert(text, &syl, 500_000 - i as u32 * 1000);
         }
         let lex = std::sync::Arc::new(b.finish());
         let mut e = Engine::new(lex, Options::default());
-        type_str(&mut e, "shi");
+        type_str(&mut e, "ceshi");
         let total = e.candidates().len();
         assert!(total >= 10, "{total}");
         assert_eq!(e.set_expanded(true), Action::Update);
@@ -4046,9 +4222,10 @@ mod tests {
         let normal = e.page_size();
         assert_eq!(normal, 9);
         assert_eq!(e.set_expanded(true), Action::Update);
-        // 单字网格每行 6 个、最多 6 行
-        assert_eq!(e.page_size(), super::EXPANDED_COLS * super::EXPANDED_ROWS);
+        // 单字每项 22 槽 → 一行 9 个、最多 6 行；此用例候选总数不足 54，全部一页展开
         assert!(e.is_expanded());
+        assert_eq!(e.page_size(), e.candidates().len().min(54));
+        assert!(e.page_size() > normal);
         let _ = e.set_expanded(false);
         assert_eq!(e.page_size(), normal);
     }
@@ -4076,6 +4253,31 @@ mod tests {
         for ch in &chars {
             assert!(texts.contains(ch), "缺少单字 {ch}：{texts:?}");
         }
+    }
+
+    #[test]
+    fn english_prefix_completion_and_v_word() {
+        let lex = test_lexicon();
+        // GitHub 在英文词库/内置词表中：gith、githu 都应给出补全候选，而不是空候选
+        let mut e = Engine::new(lex.clone(), Options::default());
+        type_str(&mut e, "gith");
+        let texts = top(&e);
+        assert!(texts[0].eq_ignore_ascii_case("github"), "{texts:?}");
+        assert!(texts.contains(&"gith".to_string()), "{texts:?}");
+        let mut e = Engine::new(lex.clone(), Options::default());
+        type_str(&mut e, "github");
+        assert!(top(&e)[0].eq_ignore_ascii_case("github"), "{:?}", top(&e));
+        // 正常拼音前缀（hel）仍优先中文候选，不被英文补全抢走
+        let mut e = Engine::new(lex.clone(), Options::default());
+        type_str(&mut e, "hel");
+        assert_ne!(top(&e)[0], "hello", "{:?}", top(&e));
+        // v 开头英文词不被 v 工具栏搜索吞掉
+        let mut e = Engine::new(lex.clone(), Options::default());
+        type_str(&mut e, "vscod");
+        assert_eq!(top(&e)[0], "vscode", "{:?}", top(&e));
+        let mut e = Engine::new(lex, Options::default());
+        type_str(&mut e, "vsj");
+        assert_eq!(top(&e)[0], "vsj", "{:?}", top(&e));
     }
 
     #[test]

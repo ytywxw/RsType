@@ -1,0 +1,18 @@
+[package]
+name = "rstype-clipboardd"
+description = "RsType 独立剪贴板服务：X11 文本/PNG/INCR 读写、图片落盘、历史持久化与 Unix socket IPC"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rstype-core = { path = "../rstype-core" }
+rstype-config = { path = "../rstype-config" }
+
+[lib]
+name = "rstype_clipboardd"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rstype-clipboardd"
+path = "src/bin/rstype-clipboardd.rs"

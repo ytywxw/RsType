@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=RsType Input Service
+Comment=RsType 输入服务（org.rstype.Input：模式分发）
+Exec=@EXEC@
+NoDisplay=true
+X-GNOME-Autostart-enabled=true

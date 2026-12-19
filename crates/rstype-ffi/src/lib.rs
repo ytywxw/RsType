@@ -15,8 +15,13 @@ use rstype_config::Config;
 use rstype_core::lexicon::Lexicon;
 use rstype_core::paths;
 use rstype_core::syllable;
+use rstype_core::clipboard::{load_history as load_clipboard_history, save_history as save_history_file};
+#[cfg(test)]
+use rstype_core::clipboard::{decode_text as decode_clip_text, encode_text as encode_clip_text};
 use rstype_core::engine::ClipEntry;
-use rstype_core::{Action, Engine, Phrases, UserModel};
+use rstype_core::{fullwidth_char, Action, Engine, MoveDir, Phrases, PunctAction, PunctKey, PunctState, UserModel};
+
+mod stats_mgr;
 
 const ACTION_NOT_HANDLED: u32 = 0;
 const ACTION_UPDATE: u32 = 1;
@@ -42,6 +47,12 @@ pub struct RsEngine {
     commit_cache: CString,
     context_cache: CString,
     candidate_cache: Vec<CString>,
+    /// 标点/配对状态（每个输入上下文一份引擎，各自独立）。
+    punct: PunctState,
+    /// 全角字符转换返回缓冲。
+    fullwidth_cache: CString,
+    /// 剪贴板服务同步暂存区（rstype_clipboard_sync_begin/entry/commit）。
+    clipboard_staging: Vec<ClipEntry>,
 }
 
 fn shift_toggle_mode(cfg: &Config) -> u32 {
@@ -149,6 +160,7 @@ fn load_lexicon(data_dir: Option<&Path>) -> Arc<Lexicon> {
     Arc::new(demo_lexicon())
 }
 
+#[cfg(test)]
 fn now_unix() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -156,112 +168,8 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-fn raw_is_image(flag: &str) -> bool {
-    matches!(flag, "i" | "I" | "P")
-}
-
-fn encode_clip_text(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-fn decode_clip_text(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        match chars.next() {
-            Some('n') => out.push('\n'),
-            Some('r') => out.push('\r'),
-            Some('t') => out.push('\t'),
-            Some('\\') => out.push('\\'),
-            Some(other) => {
-                out.push('\\');
-                out.push(other);
-            }
-            None => out.push('\\'),
-        }
-    }
-    out
-}
-
-fn load_clipboard_history(path: &Path, retention_days: u64) -> Vec<ClipEntry> {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let now = now_unix();
-    let max_age = retention_days.saturating_mul(86400);
-    let mut out = Vec::new();
-    for line in text.lines() {
-        if line.trim().is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let mut parts = line.splitn(3, '\t');
-        let flag = parts.next().unwrap_or("u");
-        let ts = parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(now);
-        let body = parts.next().unwrap_or("");
-        if body.is_empty() {
-            continue;
-        }
-        let pinned = flag == "p" || flag == "P";
-        let is_image = raw_is_image(flag);
-        if !pinned && max_age > 0 && now > ts && now - ts > max_age {
-            continue;
-        }
-        let text = decode_clip_text(body);
-        let image = if is_image { Some(text.clone()) } else { None };
-        if text.is_empty() || (image.is_none() && text.chars().count() > 2000) {
-            continue;
-        }
-        if image.is_some() && !std::path::Path::new(&text).exists() {
-            continue;
-        }
-        out.push(ClipEntry { text, pinned, ts, image });
-    }
-    out
-}
-
 fn save_clipboard_history(rs: &RsEngine) -> std::io::Result<()> {
-    let path = &rs.clipboard_path;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut out = String::from("# RsType clipboard history (local only; p=pinned)\n");
-    for e in rs.engine.clipboard_entries() {
-        let flag = match (e.image.is_some(), e.pinned) {
-            (false, false) => "u",
-            (false, true) => "p",
-            (true, false) => "i",
-            (true, true) => "P",
-        };
-        out.push_str(flag);
-        out.push('\t');
-        out.push_str(&e.ts.to_string());
-        out.push('\t');
-        out.push_str(&encode_clip_text(&e.text));
-        out.push('\n');
-    }
-    let tmp = path.with_extension("tmp");
-    {
-        use std::io::Write;
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(out.as_bytes())?;
-        f.sync_all()?;
-    }
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    save_history_file(&rs.clipboard_path, rs.engine.clipboard_entries())
 }
 
 fn load_recent_emojis(path: &Path) -> Vec<String> {
@@ -347,6 +255,12 @@ impl RsEngine {
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| self.config_path.clone());
         let cfg = Config::load(&path);
+        let stats_dir = self
+            .data_dir
+            .as_ref()
+            .map(|d| d.join("stats"))
+            .unwrap_or_else(paths::stats_dir);
+        stats_mgr::configure(cfg.stats_enabled, cfg.stats_retention_days, Some(stats_dir));
         self.shift_toggle = shift_toggle_mode(&cfg);
         self.punctuation_style = punctuation_style_mode(&cfg);
         self.show_status_bar = cfg.show_status_bar;
@@ -387,7 +301,9 @@ pub unsafe extern "C" fn rstype_engine_new(
 ) -> *mut RsEngine {
     ffi_guard!(std::ptr::null_mut(), {
         let cfg_path = if config_path.is_null() {
-            paths::fcitx5_config_dir().join("conf/rstype.conf")
+            // RF-03：规范路径 ~/.config/rstype/rstype.conf；首次读取时从旧 fcitx5 路径只读迁移
+            let _ = rstype_config::migrate_legacy_config_if_needed();
+            paths::config_path()
         } else {
             PathBuf::from(unsafe { CStr::from_ptr(config_path) }.to_string_lossy().into_owned())
         };
@@ -415,6 +331,11 @@ pub unsafe extern "C" fn rstype_engine_new(
             .map(|d| d.join("recent.tsv"))
             .unwrap_or_else(|| paths::data_dir().join("recent.tsv"));
         let clipboard_retention_days = cfg.clipboard_retention_days as u64;
+        let stats_dir = data_dir
+            .as_ref()
+            .map(|d| d.join("stats"))
+            .unwrap_or_else(paths::stats_dir);
+        stats_mgr::configure(cfg.stats_enabled, cfg.stats_retention_days, Some(stats_dir));
         let mut engine = Engine::new(lexicon.clone(), cfg.to_options())
             .with_user(UserModel::load(&user_path))
             .with_phrases(Phrases::load(&phrases_path));
@@ -442,25 +363,99 @@ pub unsafe extern "C" fn rstype_engine_new(
             commit_cache: CString::new("").unwrap(),
             context_cache: CString::new("").unwrap(),
             candidate_cache: Vec::new(),
+            punct: PunctState::new(),
+            fullwidth_cache: CString::new("").unwrap(),
+            clipboard_staging: Vec::new(),
         };
         rs.refresh();
         Box::into_raw(Box::new(rs))
     })
 }
 
-/// 候选排列方向：0 横排，1 竖排（来自 rstype.conf 的 CandidateLayout）。
-/// # Safety
-/// 同 `rstype_engine_free`。
+/// RF-07 / R-45a：记一次按键（keyEvent 只计数与转发；code 为 ASCII 或 RSTYPE_STAT_KEY_*）。
+/// 统计默认关闭；未开启时立即返回，不落盘。只保存键标签计数，不保存内容或序列。
 #[no_mangle]
-pub unsafe extern "C" fn rstype_candidate_layout(e: *mut RsEngine) -> u32 {
+pub unsafe extern "C" fn rstype_stats_note_key(e: *mut RsEngine, code: u32) {
+    if e.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| stats_mgr::note_key(code)));
+}
+
+/// RF-07：记一次上屏字数（只取 Unicode 字符数，不保存文本）。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_stats_note_commit(e: *mut RsEngine, text: *const c_char) {
+    if e.is_null() || text.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let s = unsafe { CStr::from_ptr(text) }.to_string_lossy();
+        stats_mgr::note_commit(s.chars().count() as u64);
+    }));
+}
+
+/// RF-07：立即把今日统计落盘（引擎释放/停用前调用）。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_stats_flush() {
+    let _ = catch_unwind(AssertUnwindSafe(stats_mgr::flush));
+}
+
+/// RF-07：统计是否开启（1=开启；默认 0）。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_stats_enabled(e: *mut RsEngine) -> u32 {
     if e.is_null() {
         return 0;
     }
-    let rs = unsafe { &*e };
-    match rs.engine.options().candidate_layout {
-        rstype_core::CandidateLayout::Horizontal => 0,
-        rstype_core::CandidateLayout::Vertical => 1,
+    stats_mgr::enabled() as u32
+}
+
+/// RF-07：运行时开关统计（关闭时先落盘；持久化由设置页写 `StatsEnabled` 配置键）。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_stats_set_enabled(e: *mut RsEngine, on: u32) {
+    if e.is_null() {
+        return;
     }
+    let _ = catch_unwind(AssertUnwindSafe(|| stats_mgr::set_enabled(on != 0)));
+}
+
+/// RF-03/07：清空全部统计文件与内存累计；返回删除的文件数。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_stats_clear_all(e: *mut RsEngine) -> u32 {
+    if e.is_null() {
+        return 0;
+    }
+    catch_unwind(AssertUnwindSafe(stats_mgr::clear_all)).unwrap_or(0)
+}
+
+/// RF-07：今日统计 JSON（可人工审计的五个封闭字段，无内容）；缓冲有效期到下次调用。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_stats_today_json(e: *mut RsEngine) -> *const c_char {
+    if e.is_null() {
+        return std::ptr::null();
+    }
+    catch_unwind(AssertUnwindSafe(stats_mgr::today_json)).unwrap_or(std::ptr::null())
+}
+
+/// RF-06 平台层：X11 + XTest 是否可用（1=可用）。失败只返回 0，不崩溃。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_platform_x11_ready() -> u32 {
+    ffi_guard!(0, { rstype_platform_x11::x11_key_ready() as u32 })
+}
+
+/// RF-06 平台层：异步延迟注入一次 X11 按键（keysym 为 X11 KeySym，如 Left=0xff51）。
+/// 返回 1 表示已调度到后台线程，0 表示 X11/XTest 不可用（调用方退回 fcitx forwardKey）。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_platform_schedule_key(keysym: u64, delay_ms: u32) -> u32 {
+    ffi_guard!(0, {
+        rstype_platform_x11::schedule_synthetic_key(keysym, delay_ms as u64) as u32
+    })
+}
+
+/// RF-06 平台层：向 UKUI 开始菜单搜索框发送一次合成点击（规避未聚焦递归崩溃）。
+/// 返回 1 表示已点击，0 表示未找到窗口或 X11 不可用。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_platform_ukui_click_search() -> u32 {
+    ffi_guard!(0, { rstype_platform_x11::click_ukui_menu_search_box() as u32 })
 }
 
 /// 单按 Shift 切中/英模式：0 左右 1 仅左 2 仅右 3 关闭。
@@ -737,17 +732,6 @@ pub unsafe extern "C" fn rstype_hint_text(e: *mut RsEngine) -> *const c_char {
     unsafe { &*e }.hint_cache.as_ptr()
 }
 
-/// 展开网格列数（根据候选长度动态计算，1–6）。
-/// # Safety
-/// 同 `rstype_engine_free`。
-#[no_mangle]
-pub unsafe extern "C" fn rstype_grid_cols(e: *mut RsEngine) -> u32 {
-    if e.is_null() {
-        return 6;
-    }
-    unsafe { &*e }.engine.grid_cols() as u32
-}
-
 /// 上屏文本（仅在动作码为 2 后有效）。
 /// # Safety
 /// 同 `rstype_engine_free`。
@@ -848,10 +832,11 @@ pub unsafe extern "C" fn rstype_page_start(e: *mut RsEngine) -> u32 {
     unsafe { &*e }.engine.page_start() as u32
 }
 
+/// 展开网格中当前页第 local_index 个候选的宽度槽位（1 槽 = 0.1 个汉字宽）。
 #[no_mangle]
 pub unsafe extern "C" fn rstype_grid_span(e: *mut RsEngine, local_index: u32) -> u32 {
     if e.is_null() {
-        return 1;
+        return 10;
     }
     unsafe { &*e }.engine.grid_span_at(local_index as usize) as u32
 }
@@ -1070,6 +1055,70 @@ pub unsafe extern "C" fn rstype_delete_clipboard_current(e: *mut RsEngine) -> u3
     })
 }
 
+/// 开始从剪贴板服务同步历史（清空暂存区，不立即改动引擎）。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_clipboard_sync_begin(e: *mut RsEngine) {
+    if e.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let rs = unsafe { &mut *e };
+        rs.clipboard_staging.clear();
+    }));
+}
+
+/// 剪贴板同步条目：flags bit0=置顶，bit1=图片（text 为图片路径）。
+/// # Safety
+/// `text` 必须是有效 UTF-8 C 字符串；同 `rstype_engine_free`。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_clipboard_sync_entry(
+    e: *mut RsEngine,
+    text: *const c_char,
+    ts: u64,
+    flags: u32,
+) {
+    if e.is_null() || text.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let rs = unsafe { &mut *e };
+        let text = unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned();
+        if text.is_empty() {
+            return;
+        }
+        let pinned = flags & 1 != 0;
+        let is_image = flags & 2 != 0;
+        let image = if is_image { Some(text.clone()) } else { None };
+        rs.clipboard_staging.push(ClipEntry { text, pinned, ts, image });
+    }));
+}
+
+/// 提交剪贴板同步（去重/排序/截断 50，不写本地文件——持久化由剪贴板服务负责）；返回条目数。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_clipboard_sync_commit(e: *mut RsEngine) -> u32 {
+    let rs = engine_mut!(e);
+    ffi_guard!(0, {
+        let staged = std::mem::take(&mut rs.clipboard_staging);
+        let n = staged.len();
+        rs.engine.set_clipboard_entries(staged);
+        rs.refresh();
+        n as u32
+    })
+}
+
+/// 设置剪贴板服务不可用标记（服务未启动/连接失败时降级提示，不影响打字）。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_set_clipboard_unavailable(e: *mut RsEngine, unavailable: u32) {
+    if e.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let rs = unsafe { &mut *e };
+        rs.engine.set_clipboard_unavailable(unavailable != 0);
+        rs.refresh();
+    }));
+}
+
 /// 当前是否处于 v 工具栏任意状态（主菜单 / 计算器 / 各面板）。
 /// # Safety
 /// 同 `rstype_engine_free`。
@@ -1134,13 +1183,234 @@ pub unsafe extern "C" fn rstype_set_punctuation_style(e: *mut RsEngine, style: u
     rs.punctuation_style
 }
 
+// ---- 标点/全角/成对括号与引号（RF-02：决策已下沉到 rstype-core::punct）----
+
+/// 标点动作类型：上屏文本。
+pub const RSTYPE_PUNCT_COMMIT: u32 = 0;
+/// 标点动作类型：注入左方向键。
+pub const RSTYPE_PUNCT_LEFT: u32 = 1;
+/// 标点动作类型：注入右方向键。
+pub const RSTYPE_PUNCT_RIGHT: u32 = 2;
+/// `rstype_punct_handle` / `rstype_punct_quote` 的 flags：英文模式。
+pub const RSTYPE_PUNCT_FLAG_ENGLISH: u32 = 1;
+/// flags：半角标点（设置样式或状态栏手动半角）。
+pub const RSTYPE_PUNCT_FLAG_HALF: u32 = 2;
+
+const PUNCT_TEXT_MAX: usize = 32;
+const PUNCT_ACTIONS_MAX: usize = 4;
+
+/// 单个标点动作（C ABI 与 `addon/rstype.h` 的 `RsPunctAction` 对应）。
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RsPunctAction {
+    pub kind: u32,
+    pub text: [u8; PUNCT_TEXT_MAX],
+}
+
+impl RsPunctAction {
+    fn empty() -> Self {
+        Self {
+            kind: 0,
+            text: [0u8; PUNCT_TEXT_MAX],
+        }
+    }
+}
+
+/// `rstype_punct_handle` / `rstype_punct_quote` 的输出（与 `RsPunctResult` 对应）。
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RsPunctResult {
+    pub count: u32,
+    pub actions: [RsPunctAction; PUNCT_ACTIONS_MAX],
+}
+
+impl RsPunctResult {
+    fn empty() -> Self {
+        Self {
+            count: 0,
+            actions: [RsPunctAction::empty(); PUNCT_ACTIONS_MAX],
+        }
+    }
+}
+
+fn fill_punct_result(out: *mut RsPunctResult, actions: &[PunctAction]) -> u32 {
+    let mut res = RsPunctResult::empty();
+    let mut n = 0usize;
+    for action in actions.iter().take(PUNCT_ACTIONS_MAX) {
+        let mut item = RsPunctAction::empty();
+        match action {
+            PunctAction::Commit(text) => {
+                item.kind = RSTYPE_PUNCT_COMMIT;
+                let bytes = text.as_bytes();
+                let mut len = bytes.len().min(PUNCT_TEXT_MAX - 1);
+                while len > 0 && !text.is_char_boundary(len) {
+                    len -= 1;
+                }
+                item.text[..len].copy_from_slice(&bytes[..len]);
+            }
+            PunctAction::InjectLeft => item.kind = RSTYPE_PUNCT_LEFT,
+            PunctAction::InjectRight => item.kind = RSTYPE_PUNCT_RIGHT,
+        }
+        res.actions[n] = item;
+        n += 1;
+    }
+    res.count = n as u32;
+    if !out.is_null() {
+        unsafe { *out = res };
+    }
+    res.count
+}
+
+/// 处理标点/括号键。`code` 为 ASCII 码（0x21–0x7e）；返回写入 `out` 的动作数，
+/// 返回 0 表示未处理（英文模式下的非括号标点，应放行给应用）。
+/// # Safety
+/// `out` 可为 NULL；非 NULL 时必须指向可写的 `RsPunctResult`。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_punct_handle(
+    e: *mut RsEngine,
+    code: u32,
+    flags: u32,
+    out: *mut RsPunctResult,
+) -> u32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if e.is_null() {
+            if !out.is_null() {
+                unsafe { *out = RsPunctResult::empty() };
+            }
+            return 0;
+        }
+        let key = match PunctKey::from_code(code) {
+            Some(k) => k,
+            None => {
+                if !out.is_null() {
+                    unsafe { *out = RsPunctResult::empty() };
+                }
+                return 0;
+            }
+        };
+        let rs = unsafe { &mut *e };
+        let english = flags & RSTYPE_PUNCT_FLAG_ENGLISH != 0;
+        let half = flags & RSTYPE_PUNCT_FLAG_HALF != 0;
+        let actions = rs.punct.handle_punct(key, english, half);
+        fill_punct_result(out, &actions)
+    }))
+    .unwrap_or(0)
+}
+
+/// 处理引号键（`double_quote != 0` 为双引号，否则单引号）。
+/// # Safety
+/// 同 `rstype_punct_handle`。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_punct_quote(
+    e: *mut RsEngine,
+    double_quote: u32,
+    flags: u32,
+    out: *mut RsPunctResult,
+) -> u32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if e.is_null() {
+            if !out.is_null() {
+                unsafe { *out = RsPunctResult::empty() };
+            }
+            return 0;
+        }
+        let rs = unsafe { &mut *e };
+        let english = flags & RSTYPE_PUNCT_FLAG_ENGLISH != 0;
+        let half = flags & RSTYPE_PUNCT_FLAG_HALF != 0;
+        let actions = rs.punct.handle_quote(double_quote != 0, english, half);
+        fill_punct_result(out, &actions)
+    }))
+    .unwrap_or(0)
+}
+
+/// 记录最近一次普通键是否为数字（数字内半角标点判定用）。
+/// # Safety
+/// 同 `rstype_engine_free`。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_punct_note_digit(e: *mut RsEngine, digit: u32) {
+    if e.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let rs = unsafe { &mut *e };
+        rs.punct.note_digit(digit != 0);
+    }));
+}
+
+/// 方向键/光标移动/换行/删除等按键对自动配对状态的影响：0 左、1 右、2 其它清空。
+/// # Safety
+/// 同 `rstype_engine_free`。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_punct_note_move(e: *mut RsEngine, dir: u32) {
+    if e.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let rs = unsafe { &mut *e };
+        let dir = match dir {
+            0 => MoveDir::Left,
+            1 => MoveDir::Right,
+            _ => MoveDir::Other,
+        };
+        rs.punct.note_move(dir);
+    }));
+}
+
+/// 清空自动配对状态（失焦/停用输入法时调用）。
+/// # Safety
+/// 同 `rstype_engine_free`。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_punct_clear_pending(e: *mut RsEngine) {
+    if e.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let rs = unsafe { &mut *e };
+        rs.punct.clear_pending();
+    }));
+}
+
+/// 客户端 Reset：清数字上下文、保留自动配对状态。
+/// # Safety
+/// 同 `rstype_engine_free`。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_punct_reset(e: *mut RsEngine) {
+    if e.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let rs = unsafe { &mut *e };
+        rs.punct.reset();
+    }));
+}
+
+/// ASCII 可见字符/空格转全角；返回引擎内缓冲，生命周期到下次调用。
+/// # Safety
+/// 同 `rstype_engine_free`。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_fullwidth_char(e: *mut RsEngine, code: u32) -> *const c_char {
+    if e.is_null() {
+        return c"".as_ptr();
+    }
+    let rs = unsafe { &mut *e };
+    rs.fullwidth_cache = cstring(&fullwidth_char(code));
+    rs.fullwidth_cache.as_ptr()
+}
+
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn test_guard() -> std::sync::MutexGuard<'static, ()> {
+        TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn ffi_basic_flow() {
+        let _g = test_guard();
         // 用临时目录做数据/配置目录，避免测试污染真实用户词库
         let tmp = std::env::temp_dir().join(format!("rstype-ffi-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
@@ -1150,7 +1420,7 @@ mod tests {
         unsafe {
             let e = rstype_engine_new(std::ptr::null(), std::ptr::null());
             assert!(!e.is_null());
-            assert_eq!(rstype_abi_version(), 3);
+            assert_eq!(rstype_abi_version(), 5);
             for ch in "nihao".chars() {
                 assert_eq!(rstype_process_char(e, ch as u32), ACTION_UPDATE);
             }
@@ -1169,7 +1439,59 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_sync_ffi_and_unavailable_hint() {
+        let _g = test_guard();
+        let tmp = std::env::temp_dir().join(format!("rstype-ffi-clipsync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg = tmp.join("rstype.conf");
+        std::fs::write(&cfg, "ClipboardHistory=True\nToolbar=True\nCalculator=True\n").unwrap();
+        let c_cfg = cstring(cfg.to_str().unwrap());
+        let c_data = cstring(tmp.to_str().unwrap());
+        let c = |s: &str| cstring(s);
+        unsafe {
+            let e = rstype_engine_new(c_cfg.as_ptr(), c_data.as_ptr());
+            assert!(!e.is_null());
+            // 进入 v 工具栏主菜单并选中「剪贴板」分类
+            assert_eq!(rstype_process_char(e, 'v' as u32), ACTION_UPDATE);
+            let n = rstype_candidate_count(e);
+            let mut clip_idx = None;
+            for i in 0..n {
+                let t = CStr::from_ptr(rstype_candidate_text(e, i)).to_string_lossy();
+                if t == "剪贴板" {
+                    clip_idx = Some(i);
+                }
+            }
+            let idx = clip_idx.expect("v 菜单应包含剪贴板");
+            assert_eq!(rstype_select(e, idx), ACTION_UPDATE);
+            // 空历史 + 服务不可用 -> 降级提示；恢复可用 -> 正常空提示
+            assert_eq!(rstype_is_clipboard_panel(e), 1);
+            rstype_set_clipboard_unavailable(e, 1);
+            let hint = CStr::from_ptr(rstype_hint_text(e)).to_string_lossy().into_owned();
+            assert!(hint.contains("剪贴板历史不可用"), "{hint}");
+            rstype_set_clipboard_unavailable(e, 0);
+            let hint = CStr::from_ptr(rstype_hint_text(e)).to_string_lossy().into_owned();
+            assert!(hint.contains("暂无剪贴板内容"), "{hint}");
+            // 服务返回的列表经 sync_begin/entry/commit 注入引擎（置顶优先）
+            rstype_clipboard_sync_begin(e);
+            rstype_clipboard_sync_entry(e, c("第二条").as_ptr(), 100, 0);
+            let img = tmp.join("img-1x1-x.png");
+            std::fs::write(&img, b"\x89PNG\r\n\x1a\n").unwrap();
+            rstype_clipboard_sync_entry(e, c(img.to_str().unwrap()).as_ptr(), 50, 2);
+            rstype_clipboard_sync_entry(e, c("第一条").as_ptr(), 200, 1);
+            assert_eq!(rstype_clipboard_sync_commit(e), 3);
+            assert_eq!(rstype_candidate_count(e), 3);
+            let first = CStr::from_ptr(rstype_candidate_text(e, 0)).to_string_lossy().into_owned();
+            assert_eq!(first, "第一条");
+            assert_eq!(rstype_candidate_pinned(e, 0), 1);
+            rstype_engine_free(e);
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn clipboard_history_roundtrip_and_retention() {
+        let _g = test_guard();
         assert_eq!(decode_clip_text(&encode_clip_text("a\nb\t\\c")), "a\nb\t\\c");
         let tmp = std::env::temp_dir().join(format!("rstype-clip-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
@@ -1200,6 +1522,69 @@ mod tests {
         assert_eq!(entries.len(), 2, "{entries:?}");
         assert!(entries.iter().all(|e| e.image.is_some()));
         assert!(entries.iter().any(|e| e.pinned && e.image.is_some()));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn stats_default_off_audited_and_clearable() {
+        let _g = test_guard();
+        let tmp = std::env::temp_dir().join(format!("rstype-stats-ffi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let data = tmp.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let cfg = tmp.join("rstype.conf");
+        let c = |s: &str| cstring(s);
+        let c_cfg = c(cfg.to_str().unwrap());
+        let c_data = c(data.to_str().unwrap());
+        unsafe {
+            // 1) 默认关闭：按键/上屏都不落盘
+            std::fs::write(&cfg, "StatsEnabled=False\n").unwrap();
+            let e = rstype_engine_new(c_cfg.as_ptr(), c_data.as_ptr());
+            assert_eq!(rstype_stats_enabled(e), 0);
+            rstype_stats_note_key(e, 0x6e);
+            rstype_stats_note_commit(e, c("你好").as_ptr());
+            rstype_stats_flush();
+            let stats_dir = data.join("stats");
+            assert!(std::fs::read_dir(&stats_dir).map(|it| it.count()).unwrap_or(0) == 0);
+            rstype_engine_free(e);
+
+            // 2) 开启后按天聚合，字段封闭可审计、不含内容
+            std::fs::write(&cfg, "StatsEnabled=True\nStatsRetentionDays=30\n").unwrap();
+            let e = rstype_engine_new(c_cfg.as_ptr(), c_data.as_ptr());
+            assert_eq!(rstype_stats_enabled(e), 1);
+            rstype_stats_note_key(e, 0x6e); // n
+            rstype_stats_note_key(e, 0x69); // i
+            rstype_stats_note_key(e, 0x20); // space
+            rstype_stats_note_commit(e, c("你好").as_ptr());
+            rstype_stats_flush();
+            let today = rstype_core::datetime::now_date_string();
+            let path = stats_dir.join(format!("{today}.json"));
+            let text = std::fs::read_to_string(&path).expect("stats day file");
+            for needle in [
+                "\"version\":1",
+                "\"total_keys\":3",
+                "\"committed_chars\":2",
+                "\"n\":1",
+                "\"i\":1",
+                "\"space\":1",
+            ] {
+                assert!(text.contains(needle), "缺少 {needle}: {text}");
+            }
+            for forbidden in ["你好", "nihao", "app", "候选"] {
+                assert!(!text.contains(forbidden), "统计不应含内容 {forbidden}: {text}");
+            }
+            let json = CStr::from_ptr(rstype_stats_today_json(e)).to_string_lossy().into_owned();
+            assert!(json.contains("\"total_keys\":3"), "{json}");
+            // 3) 清空全部统计并关闭运行时开关
+            assert_eq!(rstype_stats_clear_all(e), 1);
+            assert!(!path.exists());
+            rstype_stats_set_enabled(e, 0);
+            assert_eq!(rstype_stats_enabled(e), 0);
+            rstype_stats_note_key(e, 0x6e);
+            rstype_stats_flush();
+            assert!(!path.exists());
+            rstype_engine_free(e);
+        }
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

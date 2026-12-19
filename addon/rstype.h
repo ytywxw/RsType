@@ -15,13 +15,39 @@ typedef struct RsEngine RsEngine;
 #define RSTYPE_ACTION_UPDATE 1u
 #define RSTYPE_ACTION_COMMIT 2u
 
+/* 标点动作（RF-02：标点/配对决策在 rstype-core::punct，addon 只执行动作） */
+#define RSTYPE_PUNCT_COMMIT 0u
+#define RSTYPE_PUNCT_LEFT 1u
+#define RSTYPE_PUNCT_RIGHT 2u
+#define RSTYPE_PUNCT_FLAG_ENGLISH 1u
+#define RSTYPE_PUNCT_FLAG_HALF 2u
+#define RSTYPE_PUNCT_TEXT_MAX 32
+#define RSTYPE_PUNCT_ACTIONS_MAX 4
+
+typedef struct RsPunctAction {
+    uint32_t kind;
+    char text[RSTYPE_PUNCT_TEXT_MAX];
+} RsPunctAction;
+
+typedef struct RsPunctResult {
+    uint32_t count;
+    RsPunctAction actions[RSTYPE_PUNCT_ACTIONS_MAX];
+} RsPunctResult;
+
+uint32_t rstype_punct_handle(RsEngine *e, uint32_t code, uint32_t flags, RsPunctResult *out);
+uint32_t rstype_punct_quote(RsEngine *e, uint32_t double_quote, uint32_t flags, RsPunctResult *out);
+void rstype_punct_note_digit(RsEngine *e, uint32_t digit);
+void rstype_punct_note_move(RsEngine *e, uint32_t dir);
+void rstype_punct_clear_pending(RsEngine *e);
+void rstype_punct_reset(RsEngine *e);
+const char *rstype_fullwidth_char(RsEngine *e, uint32_t code);
+
 RsEngine *rstype_engine_new(const char *config_path, const char *data_dir);
 void rstype_engine_free(RsEngine *e);
 void rstype_engine_reload(RsEngine *e, const char *config_path);
 uint32_t rstype_abi_version(void);
 const char *rstype_version(void);
 uint32_t rstype_lexicon_size(const RsEngine *e);
-uint32_t rstype_candidate_layout(RsEngine *e); /* 0 横排 1 竖排 */
 uint32_t rstype_shift_toggle(RsEngine *e);     /* 0 左右 1 仅左 2 仅右 3 关闭 */
 uint32_t rstype_punctuation_style(RsEngine *e);/* 0 全角 1 半角 */
 const char *rstype_context_word(RsEngine *e);  /* 上文最后词（候选重排用），空串=无上文 */
@@ -72,11 +98,38 @@ uint32_t rstype_toggle_pin_current(RsEngine *e);
 uint32_t rstype_candidate_pinned(RsEngine *e, uint32_t index);
 uint32_t rstype_set_expanded(RsEngine *e, uint32_t expanded);
 uint32_t rstype_is_expanded(RsEngine *e);
-uint32_t rstype_grid_cols(RsEngine *e);
 uint32_t rstype_set_punctuation_style(RsEngine *e, uint32_t style);
 void rstype_add_clipboard_image(RsEngine *e, const char *path);
 const char *rstype_candidate_image(RsEngine *e, uint32_t index);
 const char *rstype_last_commit_image(RsEngine *e);
+/* RF-05：v 面板经剪贴板服务同步历史（不落本地文件，由服务持久化） */
+void rstype_clipboard_sync_begin(RsEngine *e);
+void rstype_clipboard_sync_entry(RsEngine *e, const char *text, uint64_t ts, uint32_t flags);
+uint32_t rstype_clipboard_sync_commit(RsEngine *e);
+void rstype_set_clipboard_unavailable(RsEngine *e, uint32_t unavailable);
+/* RF-07 打字统计：只计数不含内容；默认关闭（StatsEnabled=False） */
+#define RSTYPE_STAT_KEY_ENTER 0x100u
+#define RSTYPE_STAT_KEY_BACKSPACE 0x101u
+#define RSTYPE_STAT_KEY_DELETE 0x102u
+#define RSTYPE_STAT_KEY_TAB 0x103u
+#define RSTYPE_STAT_KEY_ESC 0x104u
+#define RSTYPE_STAT_KEY_LEFT 0x105u
+#define RSTYPE_STAT_KEY_RIGHT 0x106u
+#define RSTYPE_STAT_KEY_UP 0x107u
+#define RSTYPE_STAT_KEY_DOWN 0x108u
+#define RSTYPE_STAT_KEY_SHIFT 0x109u
+void rstype_stats_note_key(RsEngine *e, uint32_t code);
+void rstype_stats_note_commit(RsEngine *e, const char *text);
+void rstype_stats_flush(void);
+uint32_t rstype_stats_enabled(RsEngine *e);
+void rstype_stats_set_enabled(RsEngine *e, uint32_t on);
+uint32_t rstype_stats_clear_all(RsEngine *e);
+const char *rstype_stats_today_json(RsEngine *e);
+
+/* RF-06 平台层：合成按键注入与开始菜单辅助（rstype-platform-x11） */
+uint32_t rstype_platform_x11_ready(void);
+uint32_t rstype_platform_schedule_key(uint64_t keysym, uint32_t delay_ms);
+uint32_t rstype_platform_ukui_click_search(void);
 
 #ifdef __cplusplus
 }

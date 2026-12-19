@@ -4,7 +4,7 @@
 //! `version`（如 "0.2.0"）、`url`（安装包/发布页地址）、`sha256`（安装包 SHA256）、
 //! `notes`（可选）、`published_at`（可选）、`arch`（可选，默认 amd64）、`channel`（可选）。
 //!
-//! 自动更新策略参考微信输入法 / WowType：
+//! 自动更新策略参考主流输入法实现与 WowType：
 //! - 默认开启，每天最多后台检查一次；失败约 1 小时后重试；
 //! - 后台检查不阻塞输入，发现新版本只提醒一次、不强行打断；
 //! - 由用户在设置窗口确认后再下载，下载后必须校验 SHA256 才允许安装；
@@ -17,9 +17,7 @@ use std::io;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// 自动检查成功后的最小间隔：24 小时。
-pub const AUTO_CHECK_INTERVAL_SECS: u64 = 24 * 3600;
-/// 自动检查失败后的重试间隔：1 小时（与微信输入法适配层 / WowType 一致）。
+/// 自动检查失败后的重试间隔：1 小时（与主流输入法适配层 / WowType 一致）。
 pub const AUTO_RETRY_INTERVAL_SECS: u64 = 3600;
 /// 禁用自动检查的环境变量（对齐 WowType 的 `WOWTYPE_NO_UPDATE_CHECK`）。
 pub const NO_UPDATE_CHECK_ENV: &str = "RSTYPE_NO_UPDATE_CHECK";
@@ -308,11 +306,6 @@ impl UpdateState {
         let tmp = path.with_extension("tmp");
         fs::write(&tmp, body)?;
         fs::rename(&tmp, path)
-    }
-
-    /// 当前缓存中是否有可用的新版本（无错误且记录了版本号）。
-    pub fn has_update(&self) -> bool {
-        !self.version.is_empty() && self.error.is_empty()
     }
 
     /// 清空“发现新版本”信息（已是最新版或检查失败时）。

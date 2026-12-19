@@ -20,7 +20,7 @@
      }
  
      if (type != "clicked") {
-@@ -403,6 +404,14 @@ void DBusMenu::updateMenu(InputContext *icNeedUpdate) {
+@@ -403,6 +404,13 @@ void DBusMenu::updateMenu(InputContext *icNeedUpdate) {
              }
          }
  

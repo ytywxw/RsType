@@ -6,6 +6,10 @@ members = [
     "crates/rstype-dict",
     "crates/rstype-ffi",
     "crates/rstype-cli",
+    "crates/rstype-clipboardd",
+    "crates/rstype-platform-x11",
+    "crates/rstype-stats",
+    "crates/rstype-inputd",
 ]
 
 [workspace.package]
