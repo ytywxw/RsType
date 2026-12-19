@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""下载目标 arm64 发行版打包构建依赖（dev 包 + 构建工具）的 .deb 到目录。
+"""下载目标发行版 amd64 / arm64 打包构建依赖（dev 包 + 构建工具）的 .deb 到目录。
 
-用途：ARM 构建机可能无法访问 apt 源或经常更换；在开发机按目标发行版的 arm64
-apt 源一次性把 fcitx5 / addon 构建所需 dev 包与工具下载好，随源码一起传到 ARM 机器
-解包到 .cache/sysroot 使用（见 scripts/arm64-remote-build.sh）。
+用途：远程构建机可能无法访问 apt 源或经常更换；在开发机按目标发行版对应架构的
+apt 源一次性把 fcitx5 / addon 构建所需 dev 包与工具下载好，随源码一起传到目标机
+解包到 .cache/sysroot 使用（见 scripts/remote-build.sh）。
 
 apt 源通过 `--repo URL SUITE [COMP...]` 或 `--repos-file FILE` 提供（FILE 每行同 apt
 `sources.list` 的 `URL SUITE [COMP...]`，可带 `deb` 前缀；默认组件 main）。脚本不内置
-任何镜像地址或发行版仓库名；`scripts/package-deb-arm64-remote.sh` 会自动从目标机
+任何镜像地址或发行版仓库名；`scripts/package-deb-remote.sh` 会自动从目标机
 `/etc/apt/sources.list*` 提取。
 
 只使用 Python 标准库；默认绕过 http_proxy（内网/镜像源通常直连）。
@@ -87,7 +87,8 @@ def collect_repos(args):
         if parsed is None:
             die(f"无法解析 --repo 参数: {' '.join(spec)}（格式: URL SUITE [COMP...]）")
         entries.append(parsed)
-    repos_file = args.repos_file or os.environ.get("RSTYPE_ARM64_REPOS_FILE", "")
+    repos_file = args.repos_file or os.environ.get("RSTYPE_REPOS_FILE", "") \
+        or os.environ.get("RSTYPE_ARM64_REPOS_FILE", "")
     if repos_file:
         p = Path(repos_file)
         if not p.is_file():
@@ -97,8 +98,8 @@ def collect_repos(args):
             if parsed is not None:
                 entries.append(parsed)
     if not entries:
-        die("缺少 arm64 apt 源：请用 --repo URL SUITE [COMP...]、--repos-file FILE "
-            "或环境变量 RSTYPE_ARM64_REPOS_FILE 提供（格式同 sources.list）")
+        die("缺少目标架构 apt 源：请用 --repo URL SUITE [COMP...]、--repos-file FILE "
+            "或环境变量 RSTYPE_REPOS_FILE 提供（格式同 sources.list）")
     # 去重并保持顺序
     seen = set()
     out = []
@@ -217,7 +218,7 @@ class _VersionKey:
         return ver_cmp(self.v, other.v) < 0
 
 
-def parse_packages(text, repo_url):
+def parse_packages(text, repo_url, arch):
     entries = {}
     for stanza in text.split("\n\n"):
         if not stanza.strip():
@@ -235,7 +236,7 @@ def parse_packages(text, repo_url):
         name = fields.get("Package")
         if not name or "Filename" not in fields:
             continue
-        if fields.get("Architecture") not in ("arm64", "all"):
+        if fields.get("Architecture") not in (arch, "all"):
             continue
         fields["_repo"] = repo_url
         entries.setdefault(name, []).append(fields)
@@ -243,17 +244,20 @@ def parse_packages(text, repo_url):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="下载 arm64 打包构建依赖 .deb")
+    ap = argparse.ArgumentParser(description="下载目标架构打包构建依赖 .deb")
+    ap.add_argument("--arch", choices=("amd64", "arm64"), default=os.environ.get("RSTYPE_TARGET_ARCH", "amd64"),
+                    help="目标 Debian 架构：amd64（x86_64）或 arm64（aarch64），默认 amd64")
     ap.add_argument("--repo", action="append", nargs="+", metavar=("URL", "SUITE"),
                     help="apt 仓库（格式: URL SUITE [COMP...]，可重复）")
     ap.add_argument("--repos-file", default="",
                     help="apt 源列表文件（每行 URL SUITE [COMP...]，可带 deb 前缀；"
-                         "或设 RSTYPE_ARM64_REPOS_FILE）")
-    ap.add_argument("--out", default=str(ROOT / ".cache" / "arm64-deps"),
-                    help="输出目录（默认 .cache/arm64-deps）")
+                         "或设 RSTYPE_REPOS_FILE）")
+    ap.add_argument("--out", default=str(ROOT / ".cache" / "remote-deps"),
+                    help="输出目录（默认 .cache/remote-deps）")
     ap.add_argument("--index-dir", default="",
                     help="索引缓存目录（默认输出目录旁的 indices/；上传下游时建议放在上传目录之外）")
     args = ap.parse_args()
+    arch = args.arch
 
     repos = collect_repos(args)
     out = Path(args.out)
@@ -264,8 +268,8 @@ def main():
     allpkgs = {}
     for repo_url, suite, comps in repos:
         for comp in comps:
-            url = f"{repo_url}/dists/{suite}/{comp}/binary-arm64/Packages.gz"
-            cache = idx_dir / f"{_repo_key(repo_url, suite, comp)}_arm64.text"
+            url = f"{repo_url}/dists/{suite}/{comp}/binary-{arch}/Packages.gz"
+            cache = idx_dir / f"{_repo_key(repo_url, suite, comp)}_{arch}.text"
             try:
                 raw = fetch(url, timeout=180)
                 text = gzip.decompress(raw).decode("utf-8", "replace")
@@ -277,21 +281,30 @@ def main():
                 else:
                     print(f"跳过索引 {url}: {exc}", file=sys.stderr)
                     continue
-            entries = parse_packages(text, repo_url)
+            entries = parse_packages(text, repo_url, arch)
             for name, rows in entries.items():
                 allpkgs.setdefault(name, []).extend(rows)
 
     missing = [p for p in PACKAGES if not allpkgs.get(p)]
     if missing:
-        die("以下包在 arm64 索引中不存在（检查 apt 源 URL/发行版/组件）: " + " ".join(missing))
+        die(f"以下包在 {arch} 索引中不存在（检查 apt 源 URL/发行版/组件）: " + " ".join(missing))
 
-    failed = []
-    downloaded = 0
+    plan = []
     for name in dict.fromkeys(PACKAGES):
         row = max(allpkgs[name], key=lambda e: _VersionKey(e["Version"]))
         filename = os.path.basename(urllib.parse.unquote(row["Filename"]))
         if not filename.startswith(name + "_"):
             filename = f"{name}_{row['Version']}_{row['Architecture']}.deb"
+        plan.append((name, row, filename))
+    # 输出目录只保留本次解析出的准确版本集合，避免旧版本/旧架构 .deb 残留被一并解压
+    planned_names = {filename for _, _, filename in plan}
+    for existing in out.glob("*.deb"):
+        if existing.name not in planned_names:
+            existing.unlink()
+
+    failed = []
+    downloaded = 0
+    for name, row, filename in plan:
         dst = out / filename
         if dst.exists() and dst.stat().st_size > 0:
             with open(dst, "rb") as f:
@@ -316,7 +329,7 @@ def main():
             print(f"错误: {name}: {err}", file=sys.stderr)
         die(f"{len(failed)} 个依赖下载失败")
     total = len(list(out.glob("*.deb")))
-    print(f"完成: {out} 共 {total} 个 .deb（本次新下载 {downloaded} 个）")
+    print(f"完成: {out}（{arch}）共 {total} 个 .deb（本次新下载 {downloaded} 个）")
 
 
 if __name__ == "__main__":
