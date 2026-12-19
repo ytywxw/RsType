@@ -241,6 +241,8 @@ chmod 644 "$STAGE/etc/xdg/autostart/rstype-inputd.desktop"
 
 mkdir -p "$STAGE/usr/share/doc/rstype"
 install -m644 "$ROOT/LICENSE" "$STAGE/usr/share/doc/rstype/LICENSE"
+install -m644 "$ROOT/LICENSE-APACHE" "$STAGE/usr/share/doc/rstype/LICENSE-APACHE"
+install -m644 "$ROOT/THIRD_PARTY_NOTICES.md" "$STAGE/usr/share/doc/rstype/THIRD_PARTY_NOTICES.md"
 install -m644 "$ROOT/packaging/deb/copyright" "$STAGE/usr/share/doc/rstype/copyright"
 install -m644 "$ROOT/README.md" "$STAGE/usr/share/doc/rstype/README.md"
 install -m644 "$ROOT/docs/快捷键.md" "$STAGE/usr/share/doc/rstype/快捷键.md"

@@ -2,7 +2,7 @@
  * RsType fcitx5 插件（薄壳）：把 fcitx5 的按键/输入框事件转给 Rust 引擎（C ABI），
  * 并把候选、预编辑、状态栏更新到 fcitx5 的 InputPanel。
  *
- * 设计约定见 docs/RsType-产品需求与功能规划.md §6.5：
+ * 设计约定见 docs/平台适配契约-platform-ime.md 与 docs/插件能力接口与宿主契约-v0.md：
  *  - 本文件不写业务逻辑（切分、解码、候选组织、学习都在 Rust 侧）；
  *  - 只做：按键映射、中/英切换、UI 更新、生命周期管理，以及执行引擎返回的动作
  *    （标点/配对/全角决策在 rstype-core，经 FFI 返回结构化动作，addon 不写业务分支）。

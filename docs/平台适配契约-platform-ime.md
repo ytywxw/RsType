@@ -1,8 +1,7 @@
 # RsType 平台适配契约（`platform/ime`）— Phase R RF-07
 
 > 状态：Phase R 草案（随 RF-01~RF-08 落地，ABI v5）；后续 v0.2+ 只增不改已冻结部分。
-> 关联：`docs/RsType-后续版本与插件生态规划.md` §3.0/§13、`docs/PhaseR-回归基线与门禁.md`、
-> `docs/插件能力接口与宿主契约-v0.md`。
+> 关联：`docs/PhaseR-回归基线与门禁.md`、`docs/插件能力接口与宿主契约-v0.md`。
 
 ## 1. 目标与边界
 

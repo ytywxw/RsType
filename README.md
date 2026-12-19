@@ -1,5 +1,7 @@
 # RsType
 
+[![CI](https://github.com/ytywxw/RsType/actions/workflows/ci.yml/badge.svg)](https://github.com/ytywxw/RsType/actions/workflows/ci.yml)
+
 > 顺手、安静的 Linux 中文输入法（fcitx5 + Rust）
 
 RsType 是一款面向 Linux 桌面的拼音输入法：**Rust 引擎**（音节切分 / 词库 / 整句解码 / 候选组织 / 用户学习）+ **fcitx5 薄插件**（C++）+ **简约候选窗主题**。本地优先、无账号、无广告；仅自动更新检查会按更新源联网（可在设置中关闭）。
@@ -21,17 +23,17 @@ M0 技术验证完成，v0.1 MVP 的"能日用"主干已跑通：**在银河麒�
 | `addon/`：fcitx5 薄适配层（按键/输入框事件转发、动作执行、候选条/预编辑/auxDown 呈现、状态栏与生命周期；标点/配对/剪贴板/统计/模式/平台能力全部在 Rust 侧） | ✅ 完成，已加载运行 |
 | Rust 服务/平台层：`rstype-clipboardd`（剪贴板服务）、`rstype-inputd`（`org.rstype.Input` D-Bus + addon 模式 IPC）、`rstype-platform-x11`（XTest 注入/UKUI 菜单辅助）、`rstype-stats`（统计独立存储） | ✅ Phase R 完成 |
 | `themes/rstype` 与 `themes/rstype-dark`：简约浅色 / 暗色候选窗主题 | ✅ 第一版 |
-| 端到端实测：独立临时 D-Bus 总线上、经 fcitx5 portal 前端真实上屏（隔离用户词库；开发期测试脚本与用例不随仓库分发） | ✅ 40/40 通过（`cargo test --workspace --release` 126 个单测全过；评测与 demo 见下「评测现状」） |
+| 端到端实测：独立临时 D-Bus 总线上、经 fcitx5 portal 前端真实上屏（隔离用户词库；脚本与用例见 `scripts/e2e-dbus-test.sh`、`tools/e2e/`） | ✅ 40/40 通过（`cargo test --workspace --release` 单测全过；评测与 demo 见下「评测现状」） |
 | `rstype-settings` 设置窗口（PyQt5 卡片式：输入 / 快捷键 / 外观 / 常用语 / 高级 / 关于，快捷键速查页可搜索，配置 JSON 导入导出、首次运行向导，保存即时生效） | ✅ 完成，已实测 |
 | 错键还原、模糊音（16 组）、以词定字 `[ ]`、忘词 `Ctrl+Delete`、日期时间/计算器、emoji 推荐、`v` 工具栏/表情面板、联想（Tab）、状态栏动作 | ✅ 已纳入 v0.1 并实现基础版 |
 | `scripts/package-deb.sh` + `packaging/deb/`：自包含 deb（amd64/arm64，内置补丁版 fcitx5 5.1.12 运行时、插件、主题、词库、设置窗口、系统默认配置与自启动；postinst/prerm/postrm；升级保留用户数据） | ✅ 完成，已构建验证 |
-| Shift 双击互译、翻译/语音/同步等 | ⏳ 待后续里程碑（见规划文档 §9） |
+| Shift 双击互译、翻译/语音/同步等 | ⏳ 待后续里程碑 |
 
 > 已知环境现象：重启 fcitx5 后，之前已打开的 Electron/Chromium 应用（如 WorkBuddy）可能暂时无法输入中文（客户端缓存了旧的 fcitx4 兼容层连接）；开始菜单等新启动应用正常。完全退出重开该应用即可恢复。
 
 ### 评测现状（当前词库 `data/lexicon.bin`，Phase R 2026-12-18 实测基线）
 
-- **回归评测（开发期 196 条用例，不随仓库分发）：首选命中 166/196**。README 与历史记录中的「193/196」「186/189」「93/93」等是评测集/词库多次调整前留下的历史测量值，不代表当前仓库状态。
+- **回归评测（196 条用例见 `tools/eval/cases.tsv`，运行 `scripts/eval-cases.sh`）：首选命中 166/196**。README 与历史记录中的「193/196」「186/189」「93/93」等是评测集/词库多次调整前留下的历史测量值，不代表当前仓库状态。
 - **`rstype-cli demo`：18 个用例 16 个通过**（未通过：`beijingdaxue`、`bjdx`，期望「北京大学」，首选分别为「背景大学」「背景东西」）。
 - 失败集中在：纯声母简拼歧义（`bjdx`、`qhdx`、`rgzn`、`sdxx`、`czxt`、`hd`、`woxuyaobz`、`xianzaichufb` 等）；长句内同音/近音与上下文选词（「会议室/回忆」「北京/背景」「在/再」「写/谢」等）；中英混打与长尾词（连接/链接、登录/登陆、`yongvscodexiedaima`、`yongpythonxiejiaoben`、美团、到处等）。
 - 该基线作为回归下限（`EVAL_MIN=166`）；排序命中恢复与提升列入 v0.2/v0.3 排序专项，后续版本不得低于 166/196。
@@ -78,7 +80,7 @@ M0 技术验证完成，v0.1 MVP 的"能日用"主干已跑通：**在银河麒�
   - 长尾词：启用 rime-ice 的 `tencent.dict.yaml`（腾讯词向量，约 98 万条 3 字以上词，原文件只有词+权重两列，由 `scripts/annotate-tencent.py` 调用 pypinyin 补全拼音列后经 `--tencent-dict` 传入）。抽样 80 个长尾词首选命中从 55（旧词库）提升到 78；豆瓣留出集 87→88/150；当时 `tools/eval` 93 条仍 93/93；词库体积 88→134 MB、加载约 +60 ms、单键延迟仍 P50 ≈1.3 ms / P99 ≈7 ms。
   - 语料由 `scripts/fetch-corpus.sh` 获取（维基百科摘要 CC-BY-SA 样本 + SFT 中文语料 CC-BY-SA + LCCC 微博口语对话 base_train 前 128MB/约 8500 万字 + DuConv/NaturalConv/KDConv 多轮对话 + 豆瓣对话第 6–116MB/约 3100 万字 + 本地可选现代小说文本，当前约 1.44 亿汉字），**语料本身不进仓库**，只有统计结果进入 `lexicon.bin`。
   - 口语长句/短语示例（当前词库）：`qingchuli → 请处理`、`qingchuliyixia → 请处理一下`、`mingtiangaishangbanle → 明天该上班了`、`bangwochongyixiadian → 帮我充一下电`、`haimanguiyi → 还蛮诡异`、`qingshuruzhengquedeshoujihaoma → 请输入正确的手机号码`。
-  - 回归评测（开发期 196 条用例，不随仓库分发）：口语/长句/简拼/中英混打/多音词/品牌/英文前缀；**当前首选命中 166/196**，失败类别见上方「评测现状」，回归下限 166 不退。
+  - 回归评测（196 条用例见 `tools/eval/cases.tsv`）：口语/长句/简拼/中英混打/多音词/品牌/英文前缀；**当前首选命中 166/196**，失败类别见上方「评测现状」，回归下限 166 不退。
 - **候选组织**：中英混打（拼音前缀 + 英文后缀，`woaigithub` → 我爱GitHub / 我爱github；末尾残留若是合法拼音前缀如 `kais` 的 `s`、`hais` 的 `s`、`kaishicaid` 的 `d`，则按半成品拼音处理，不切英文，且两字母英文词如 `is` 不会抢走拼音候选）；单音节输入（如 `nei`）在单字之后补充以该音节开头的常用多字词（`nei` → 内/馁/哪/内容/内部/内心…）→ 整句候选（最多 3 个，分差 > 3.0 丢弃）→ 首词候选（词/单字按分数混排，冷僻**词**低于最佳词候选 9 分裁剪；裁剪基准排除用户学习加成，避免常选词把其他候选整批挤掉；**单字候选不按该阈值裁剪**，输入起点词条上限 48（单音节 512），`nihao` 可翻页看到 30 个候选；**每页默认最多显示 9 个候选**，按候选显示宽度（以行高为单位，汉字≈0.625、ASCII≈0.345）流式装满一行（如 13 字长候选并排 2 个、超长剪贴板 1 个），不再提供候选数量设置项；`hui` 列出「绘」等 49 个同音字；末尾半成品匹配单字额外 -2 分，让同前缀多字词优先）→ 英文整词精确匹配（中文整句明显不成立时置顶并隐藏噪声整句；但输入能完整解释为拼音或末尾是半成品拼音时禁止英文置顶，如 `rug = ru + g → 如果` 不会让英文词 `rug` 排第一）；英文前缀补全（`gith → GitHub`、`goog → Google`、`vscod → vscode`，同时保留原样输入作为次选；纯声母缩写与正常拼音前缀不触发）；任何情况下组合都不会产生 0 个候选（兜底保留原样输入，避免候选框消失）。
 - **用户学习**：选词/选句写入 `~/.local/share/rstype/user.tsv`（30 天半衰期时间衰减，并记录拼音列）；整句会同时学习其构成的词，加成强度足以让选过一次的同音词下次排第一。支持**自动成词与自学新词**：同一次组合里分段上屏的片段（如 `chandao` 先选「禅」再选「道」）或短时间内连续选两个单字，会合成 2–8 字新词并记住拼音；词库外的新词采用**两次确认**（首次进入待确认缓冲，`user.tsv` 以 `pN` 列保存，重复出现两次才转为正式用户词），并过滤纯虚词/纯叠字组合。已确认新词支持**完整拼音精确召回**与**首字母缩写召回**（如 `cd → 禅道`）；完整拼音/缩写命中时若用户跳过了已学候选会触发**负反馈降权**。设置窗口「输入 → 用户词频学习 → 管理个人词库…」可搜索、查看、逐条删除或清空个人词库；自定义词/新词也可在常用语页手动添加。
 - **上文感知（上下文重排）**：同一输入框上一次上屏内容的最后一个词会作为上文（`Engine::prev_word`），下一次输入时首词/候选/整句用 `bigram(上文, 首词) + 0.15×BOS→首词` 打分（未收录不再整额回退 BOS，否则上下文形同虚设）；整句路径中不再叠加单字用户学习加成（避免「的/好/吗」等单字被选过几次后靠 5–12 分加成压过上下文 bigram），单字候选单独输入时仍保留学习加成；无上文时与原排序完全一致。插件还按应用（`program`）跨输入上下文保留上文最后词，防止 Electron/Chromium 重建 IC 丢上下文。例：先上屏「手机」再输入 `haoma` → 首选「号码」（无上文时 `haoma` 首选「好吗」、「号码」第 3）。
@@ -285,6 +287,8 @@ fcitx5（避免丢失未上屏输入）；`postrm` 清理缓存并说明用户�
 远程仓库 <https://github.com/ytywxw/RsType>：`develop` 存放全部开发提交，`main` 只在发版时合并并打 `v<version>` 标签；
 `.deb` 与 `update-<arch>.json` 上传到 GitHub Releases，由 `scripts/release.sh` 自动完成（需 `GITHUB_TOKEN` 或 git 凭据）。
 
+参与贡献见 [`CONTRIBUTING.md`](CONTRIBUTING.md)，版本记录见 [`CHANGELOG.md`](CHANGELOG.md)，详细步骤见 [`docs/GitHub协作与发布流程.md`](docs/GitHub协作与发布流程.md)。CI（`.github/workflows/ci.yml`）在推送与 PR 时运行 Rust 单元测试、脚本语法检查与设置窗口语法检查。
+
 ## 调试与评测
 
 ```bash
@@ -335,11 +339,12 @@ crates/
 addon/           fcitx5 C++ 薄适配层、rstype.h、注册配置、图标
 themes/          配色中心 palette.json + 候选窗主题：rstype（浅色）/ rstype-dark（暗色）及 1x 版本
 settings/        PyQt5 设置窗口（rstype-settings）
-scripts/         build-fcitx5-dev.sh、install-dev.sh、package-deb.sh、release.sh、make-update-manifest.sh、switch-desktop.sh、fetch-lexicon.sh、fetch-corpus.sh、annotate-tencent.py
+scripts/         构建/打包/发布脚本（build-fcitx5-dev.sh、install-dev.sh、package-deb.sh、release.sh、make-update-manifest.sh 等）与测试/门禁脚本（e2e-dbus-test.sh、phase-r-gate.sh、addon-audit.sh 等）
+tools/           评测集（tools/eval/cases.tsv）与 e2e 客户端（tools/e2e/dbus_client.c）
 packaging/deb/   deb 维护脚本与默认配置（postinst/prerm/postrm、profile、classicui.conf、自启动、copyright）
 patches/         fcitx5 5.1.12 补丁（classicui-grid / classicui-menu-grab / frontend-commit-flush / notificationitem-menu-update / classicui-dpi-dark / tray-menu-clean 等）
 data/            词库快照输出目录（*.bin 不入库）
-docs/            快捷键速查（docs/快捷键.md）
+docs/            工程文档（快捷键、自动更新方案、PhaseR 门禁、平台/插件契约、GitHub 发布流程）与界面截图
 ```
 
 ## 开发约束：新增业务不进 addon
@@ -349,12 +354,12 @@ Phase R（最小化 fcitx5）之后，`addon/` 只做 fcitx5 C++ 薄适配与桥
 - **新增功能/业务判定一律写在 Rust 侧**：引擎与输入逻辑进 `crates/rstype-core`，C ABI 进 `crates/rstype-ffi`，独立后台能力做成服务 crate（参考 `rstype-clipboardd` / `rstype-inputd`），平台相关实现进 `crates/rstype-platform-x11` 一类平台 crate；配置默认值/校验/导入导出统一在 `crates/rstype-config`。
 - `addon/rstype.cpp` 允许保留：fcitx5 事件/生命周期/面板/候选列表/状态栏动作、`KeySym`→平台无关码的薄翻译（`punctCode`/`statsKeyCode`）、执行引擎动作（`commitString`/预编辑/候选/auxDown）、平台层与服务的薄 IPC 调用、显示截断/图片标签等呈现辅助、`isUkuiMenuProgram` 程序名策略。
 - 不允许回流：X11/XTest/Xlib/`dlopen` 直接调用、UKUI 窗口查找/点击实现、剪贴板 X11/落盘实现、标点/配对/全角业务分支、更新检查、INI/配置解析或直接拼 fcitx5 配置路径。
-- 约束：`rstype.cpp` 行数预算 ≤ 1600、`rstype.h` ≤ 160；禁止 X11/XTest/Xlib/`dlopen`、UKUI 窗口/点击、剪贴板 X11/落盘、标点/配对/全角业务、更新检查、配置解析回流（开发期审计脚本不随仓库分发）。
+- 约束：`rstype.cpp` 行数预算 ≤ 1600、`rstype.h` ≤ 160；禁止 X11/XTest/Xlib/`dlopen`、UKUI 窗口/点击、剪贴板 X11/落盘、标点/配对/全角业务、更新检查、配置解析回流（审计脚本见 `scripts/addon-audit.sh`）。
 - 不兼容 ABI 变更需递增 `ABI_VERSION` 并同步 `addon/rstype.h`。
 
 ## 配置
 
-配置文件：`~/.config/rstype/rstype.conf`（`$XDG_CONFIG_HOME/rstype/rstype.conf`；旧 `~/.config/fcitx5/conf/rstype.conf` 首次读取时只读复制迁移，旧文件保留；字段见规划文档 §6.8，`rstype-cli doctor` 可查看路径）。
+配置文件：`~/.config/rstype/rstype.conf`（`$XDG_CONFIG_HOME/rstype/rstype.conf`；旧 `~/.config/fcitx5/conf/rstype.conf` 首次读取时只读复制迁移，旧文件保留；字段定义见 `crates/rstype-core/src/options.rs` 与 `crates/rstype-config/src/lib.rs`，`rstype-cli doctor` 可查看路径）。
 常用语：`~/.local/share/rstype/phrases.tsv`（`编码<TAB>词[<TAB>权重]`，支持 `\n` 换行、简拼匹配）。
 用户词库：`~/.local/share/rstype/user.tsv`（自动生成，30 天半衰期衰减；第 4 列为拼音，第 5 列 `pN` 表示待确认新词）。
 
@@ -363,4 +368,4 @@ Phase R（最小化 fcitx5）之后，`addon/` 只做 fcitx5 C++ 薄适配与桥
 
 ## 许可
 
-代码：MIT OR Apache-2.0（见 `LICENSE`）；词库数据：雾凇拼音 rime-ice（GPL-3.0，见规划文档与后续 `DATA-SOURCE` 说明）。
+代码：MIT（见 `LICENSE`）或 Apache-2.0（见 `LICENSE-APACHE`）；词库数据与内置 fcitx5 运行时等第三方许可见 `THIRD_PARTY_NOTICES.md`（词库快照源雾凇拼音 rime-ice，GPL-3.0）。
