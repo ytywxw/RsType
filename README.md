@@ -243,7 +243,10 @@ rstype-config setup
 ## deb 打包与安装（推荐发行/交付方式）
 
 `scripts/package-deb.sh` 生成系统级 `.deb`（`dist/rstype_<version>_<arch>.deb`，Architecture 自动取本机架构；
-arm64 包请在 arm64 机器上执行）。安装包**自包含**：包含 RsType 插件、设置窗口、`rstype-config`/`rstype-cli`、
+arm64 包需在 arm64 机器上原生构建：机器经常更换时用
+`./scripts/package-deb-arm64-remote.sh <user@host>` 一键完成“本机准备依赖 → 远端完整构建 → 取回 arm64 包并更新
+`update-arm64.json`/`SHA256SUMS`”，详见 [`docs/跨架构打包与ARM远程构建.md`](docs/跨架构打包与ARM远程构建.md)）。
+安装包**自包含**：包含 RsType 插件、设置窗口、`rstype-config`/`rstype-cli`、
 浅/暗主题、完整词库，以及应用了 `patches/` 补丁的 fcitx5 5.1.12 运行时（`libFcitx5Core`、classicui、
 notificationitem、dbusfrontend 与必需 addon/数据），适配 Kylin V10 这类只有 fcitx4、apt 没有可用 fcitx5 的系统。
 
@@ -339,7 +342,7 @@ crates/
 addon/           fcitx5 C++ 薄适配层、rstype.h、注册配置、图标
 themes/          配色中心 palette.json + 候选窗主题：rstype（浅色）/ rstype-dark（暗色）及 1x 版本
 settings/        PyQt5 设置窗口（rstype-settings）
-scripts/         构建/打包/发布脚本（build-fcitx5-dev.sh、install-dev.sh、package-deb.sh、release.sh、make-update-manifest.sh 等）与测试/门禁脚本（e2e-dbus-test.sh、phase-r-gate.sh、addon-audit.sh 等）
+scripts/         构建/打包/发布脚本（build-fcitx5-dev.sh、install-dev.sh、package-deb.sh、package-deb-arm64-remote.sh、release.sh、make-update-manifest.sh 等）与测试/门禁脚本（e2e-dbus-test.sh、phase-r-gate.sh、addon-audit.sh 等）
 tools/           评测集（tools/eval/cases.tsv）与 e2e 客户端（tools/e2e/dbus_client.c）
 packaging/deb/   deb 维护脚本与默认配置（postinst/prerm/postrm、profile、classicui.conf、自启动、copyright）
 patches/         fcitx5 5.1.12 补丁（classicui-grid / classicui-menu-grab / frontend-commit-flush / notificationitem-menu-update / classicui-dpi-dark / tray-menu-clean 等）

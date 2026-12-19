@@ -79,6 +79,12 @@ GIT_TERMINAL_PROMPT=0 git push origin develop
 `https://github.com/ytywxw/RsType/releases/latest/download/update-<arch>.json`。
 因此每个 Release 都必须包含对应架构的 `update-<arch>.json`，且其中 `url` 指向同一 Release 下的 `.deb`。
 
+arm64 包不要求构建机与发版机是同一台：`scripts/package-deb-arm64-remote.sh <user@host>`
+会在一台临时指定的 ARM 机器上完成完整构建并把 `rstype_<version>_arm64.deb`、`update-arm64.json`
+取回本机 `dist/`（机器信息与凭据只在当次命令行/环境变量提供，不写入仓库），
+详见 `docs/跨架构打包与ARM远程构建.md`。`dist/` 备齐后按本节发版，`scripts/release.sh <version> [notes] amd64 arm64`
+会把两个架构的资产都上传到同一个 Release。
+
 ## 公开内容范围
 
 - **提交**：源码（`crates/`、`addon/`、`settings/`）、主题与正式图标（`themes/`、`assets/logo/` 正式文件）、打包/发布/开发脚本（`scripts/`）、fcitx5 补丁（`patches/`）、测试脚本、评测集与 e2e 工具（`tools/`）、工程文档（`docs/` 下除内部文档外的内容）、`README.md`、`LICENSE`、`Cargo.toml`。
