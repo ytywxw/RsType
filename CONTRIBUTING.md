@@ -20,7 +20,7 @@
 
 ## 本地构建与测试
 
-构建步骤见 [README.md](README.md) 的「快速开始」「deb 打包与安装」「调试与评测」章节。最小验证：
+构建步骤见 [README.md](README.md) 的「从源码构建」「使用」「开发与贡献」章节。最小验证：
 
 ```bash
 cargo test --workspace --release
