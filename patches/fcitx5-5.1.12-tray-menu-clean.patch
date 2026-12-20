@@ -1,0 +1,173 @@
+--- a/src/ui/classic/xcbtraywindow.h
++++ b/src/ui/classic/xcbtraywindow.h
+@@ -61,7 +61,6 @@
+     SimpleAction groupAction_;
+     SimpleAction separatorActions_[2];
+     SimpleAction configureAction_;
+-    SimpleAction restartAction_;
+     SimpleAction exitAction_;
+ 
+ #if 0
+--- a/src/ui/classic/xcbtraywindow.cpp
++++ b/src/ui/classic/xcbtraywindow.cpp
+@@ -52,26 +52,19 @@
+     }
+     groupAction_.setShortText(_("Group"));
+     groupAction_.setMenu(&groupMenu_);
+-    configureAction_.setShortText(_("Configure"));
+-    restartAction_.setShortText(_("Restart"));
++    configureAction_.setShortText("设置");
+     exitAction_.setShortText(_("Exit"));
+-    menu_.addAction(&groupAction_);
+-    menu_.addAction(&separatorActions_[0]);
+     menu_.addAction(&configureAction_);
+-    menu_.addAction(&restartAction_);
+     menu_.addAction(&exitAction_);
+ 
+     configureAction_.connect<SimpleAction::Activated>(
+         [this](InputContext *) { ui_->parent()->instance()->configure(); });
+-    restartAction_.connect<SimpleAction::Activated>(
+-        [this](InputContext *) { ui_->parent()->instance()->restart(); });
+     exitAction_.connect<SimpleAction::Activated>(
+         [this](InputContext *) { ui_->parent()->instance()->exit(); });
+ 
+     auto &uiManager = ui_->parent()->instance()->userInterfaceManager();
+     uiManager.registerAction(&groupAction_);
+     uiManager.registerAction(&configureAction_);
+-    uiManager.registerAction(&restartAction_);
+     uiManager.registerAction(&exitAction_);
+ 
+ #if 0
+@@ -448,24 +441,23 @@
+ }
+ 
+ void XCBTrayWindow::updateMenu() {
++    // 每次按当前状态重建完整菜单，避免单项输入法列表与首尾多余分隔线。
++    for (auto *action : menu_.actions()) {
++        menu_.removeAction(action);
++    }
+     updateGroupMenu();
+ 
+     auto &imManager = ui_->parent()->instance()->inputMethodManager();
+-    if (imManager.groupCount() > 1) {
+-        menu_.insertAction(&separatorActions_[0], &groupAction_);
+-    } else {
+-        menu_.removeAction(&groupAction_);
++    const bool showGroups = imManager.groupCount() > 1;
++    const auto &imList = imManager.currentGroup().inputMethodList();
++    const bool showImList = imList.size() > 1;
++
++    if (showGroups) {
++        menu_.addAction(&groupAction_);
+     }
+     updateInputMethodMenu();
+-    bool start = false;
+-    for (auto *action : menu_.actions()) {
+-        if (action == &separatorActions_[0]) {
+-            start = true;
+-        } else if (action == &configureAction_) {
+-            break;
+-        } else if (start) {
+-            menu_.removeAction(action);
+-        }
++    if (showGroups || showImList) {
++        menu_.addAction(&separatorActions_[0]);
+     }
+ 
+     bool hasAction = false;
+@@ -476,13 +468,15 @@
+                 // Obviously it's not registered with ui manager.
+                 continue;
+             }
+-            menu_.insertAction(&configureAction_, action);
++            menu_.addAction(action);
+             hasAction = true;
+         }
+     }
+     if (hasAction) {
+-        menu_.insertAction(&configureAction_, &separatorActions_[1]);
++        menu_.addAction(&separatorActions_[1]);
+     }
++    menu_.addAction(&configureAction_);
++    menu_.addAction(&exitAction_);
+ }
+ 
+ void XCBTrayWindow::updateGroupMenu() {
+@@ -511,6 +505,10 @@
+     auto &imManager = ui_->parent()->instance()->inputMethodManager();
+     const auto &list = imManager.currentGroup().inputMethodList();
+     inputMethodActions_.clear();
++    if (list.size() <= 1) {
++        // 只有 RsType 一个输入法时不需要切换列表项
++        return;
++    }
+     auto *ic = ui_->parent()->instance()->mostRecentInputContext();
+     for (size_t i = 0; i < list.size(); i++) {
+         const auto *entry = imManager.entry(list[i].name());
+@@ -533,7 +531,7 @@
+ 
+         auto &uiManager = ui_->parent()->instance()->userInterfaceManager();
+         uiManager.registerAction(&inputMethodAction);
+-        menu_.insertAction(&separatorActions_[0], &inputMethodAction);
++        menu_.addAction(&inputMethodAction);
+     }
+ }
+ } // namespace fcitx::classicui
+--- a/src/modules/notificationitem/dbusmenu.cpp
++++ b/src/modules/notificationitem/dbusmenu.cpp
+@@ -161,19 +161,27 @@
+     requestedMenus_.insert(id);
+     auto &imManager = parent_->instance()->inputMethodManager();
+     if (id == 0) {
+-        // Group
+-        if (imManager.groupCount() > 1) {
++        // RsType 风格精简菜单：只有存在多个分组或多个输入法时才显示切换列表，
++        // 分组里只有 RsType 一项时不再显示多余的「RsType」勾选项；同时去掉「重新启动」。
++        const bool showGroups = imManager.groupCount() > 1;
++        const auto &imList = imManager.currentGroup().inputMethodList();
++        const bool showImList = imList.size() > 1;
++        if (showGroups) {
+             appendSubItem(subLayoutItems, BII_InputMethodGroup, depth,
+                           propertyNames);
+         }
+-        int idx = BII_InputMethodStart;
+-        for (const auto &item : imManager.currentGroup().inputMethodList()) {
+-            FCITX_UNUSED(item);
+-            appendSubItem(subLayoutItems, idx, depth, propertyNames);
+-            idx++;
++        if (showImList) {
++            int idx = BII_InputMethodStart;
++            for (const auto &item : imList) {
++                FCITX_UNUSED(item);
++                appendSubItem(subLayoutItems, idx, depth, propertyNames);
++                idx++;
++            }
++        }
++        if (showGroups || showImList) {
++            // Separator between input method list and actions
++            appendSubItem(subLayoutItems, BII_Separator1, depth, propertyNames);
+         }
+-        // Separator
+-        appendSubItem(subLayoutItems, BII_Separator1, depth, propertyNames);
+         bool hasAction = false;
+         if (auto *ic = lastRelevantIc()) {
+             auto &statusArea = ic->statusArea();
+@@ -191,9 +199,6 @@
+             appendSubItem(subLayoutItems, BII_Separator2, depth, propertyNames);
+         }
+         appendSubItem(subLayoutItems, BII_Configure, depth, propertyNames);
+-        if (parent_->instance()->canRestart()) {
+-            appendSubItem(subLayoutItems, BII_Restart, depth, propertyNames);
+-        }
+         if (parent_->instance()->canRestart() &&
+             getDesktopType() != DesktopType::DEEPIN &&
+             getDesktopType() != DesktopType::UKUI) {
+@@ -252,7 +257,7 @@
+         case BII_Configure:
+             /* this icon sucks on KDE, why configure doesn't have "configure" */
+             appendProperty(properties, propertyNames, "label",
+-                           dbus::Variant(_("Configure")));
++                           dbus::Variant("设置"));
+             if (isKDE()) {
+                 properties.emplace_back("icon-name",
+                                         dbus::Variant("configure"));

@@ -1,0 +1,20 @@
+#!/bin/sh
+# 登录后延迟触发 RsType 自动更新检查（Phase R RF-04：由 XDG autostart 负责，addon 不再 fork）。
+# 每日一次 / 失败约 1 小时重试 / 关闭开关 / RSTYPE_NO_UPDATE_CHECK=1 均由
+# `rstype-config check-update --auto` 的状态机控制；本脚本只负责延迟与定位可执行文件。
+sleep "${RSTYPE_UPDATE_CHECK_DELAY:-8}"
+EXE=""
+if [ -n "${RSTYPE_CONFIG_BIN:-}" ] && [ -x "${RSTYPE_CONFIG_BIN}" ]; then
+    EXE="${RSTYPE_CONFIG_BIN}"
+else
+    for c in "$HOME/.local/bin/rstype-config" /usr/local/bin/rstype-config /usr/bin/rstype-config; do
+        if [ -x "$c" ]; then
+            EXE="$c"
+            break
+        fi
+    done
+fi
+if [ -n "$EXE" ]; then
+    exec "$EXE" check-update --auto --notify >/dev/null 2>&1
+fi
+exit 0

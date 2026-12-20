@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=RsType Clipboard
+Comment=RsType 剪贴板服务（X11 读写与历史管理）
+Exec=@EXEC@
+NoDisplay=true
+X-GNOME-Autostart-enabled=true

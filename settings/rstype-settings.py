@@ -1,10 +1,11 @@
 #!/usr/bin/python3
 # -*- coding: utf-8 -*-
-"""RsType 设置窗口（PyQt5，简约微信输入法风格）。
+"""RsType 设置窗口（PyQt5，简约风格）。
 
-- 配置文件：~/.config/fcitx5/conf/rstype.conf（只改动本窗口管理的键，其余行原样保留）
+- 配置文件：~/.config/rstype/rstype.conf（只改动本窗口管理的键，其余行原样保留；
+  首次运行时若新路径不存在而旧路径 ~/.config/fcitx5/conf/rstype.conf 存在，会自动原样迁移）
 - 常用语：~/.local/share/rstype/phrases.tsv（编码<TAB>文本<TAB>权重）
-- 保存后通过 fcitx5 D-Bus 接口 ReloadAddonConfig("rstype"/"classicui") 立即生效
+- 保存后通过平台适配层 `rstype-config ime reload <addon>` 立即生效（不直接调用 fcitx5 D-Bus）
 
 为什么不使用 Slint：Slint 在 X11（winit 后端）下没有 XIM/输入法客户端支持，
 常用语里的中文无法用输入法输入；系统自带的 PyQt5 可以通过 fcitx 的 Qt 输入法模块
@@ -12,6 +13,7 @@
 """
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -40,12 +42,109 @@ def data_dir():
     return _xdg("XDG_DATA_HOME", ".local/share") / "rstype"
 
 
+def cache_dir():
+    return _xdg("XDG_CACHE_HOME", ".cache") / "rstype"
+
+
+def update_state_path():
+    return cache_dir() / "update-state.json"
+
+
+def load_update_state():
+    """读取后台/设置窗口共用的更新检查缓存（由 rstype-config 写入）。"""
+    try:
+        data = json.loads(update_state_path().read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def parse_version(v):
+    """把语义化版本转成可比较的整数元组（与 rstype-config 的 compare_versions 一致）。"""
+    core = str(v or "").strip().lstrip("vV").split("-")[0].split("+")[0]
+    parts = []
+    for piece in core.split("."):
+        try:
+            parts.append(int(piece))
+        except ValueError:
+            parts.append(0)
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts[:4])
+
+
+def is_newer_version(candidate, current=None):
+    """candidate 是否比当前版本新。"""
+    return parse_version(candidate) > parse_version(current if current is not None else __version__)
+
+
+def load_valid_update_state():
+    """读取可展示的更新缓存。
+
+    只信任来自网络更新源（http/https）且版本严格高于当前版本的缓存；
+    本地测试源（file://）、旧格式缓存或已经升级后的历史残留一律忽略，
+    避免打开设置时凭空出现「下载并安装」。
+    """
+    state = load_update_state()
+    if not state:
+        return {}
+    source = str(state.get("source") or "").strip()
+    if not source.startswith(("http://", "https://")):
+        return {}
+    version = str(state.get("version") or "").strip()
+    if version and not is_newer_version(version):
+        return {}
+    return state
+
+
 def rstype_conf_path():
+    """RsType 自有配置规范路径（RF-03：从 fcitx5 配置目录独立）。"""
+    return config_dir() / "rstype" / "rstype.conf"
+
+
+def legacy_rstype_conf_path():
+    """旧版配置文件路径：仅作为首次运行只读迁移来源，不删除。"""
     return config_dir() / "fcitx5" / "conf" / "rstype.conf"
 
 
-def classicui_conf_path():
-    return config_dir() / "fcitx5" / "conf" / "classicui.conf"
+def ensure_conf_migrated():
+    """新配置不存在而旧配置存在时，原样复制到新路径（保留未知键/注释/废弃键，不动旧文件）。"""
+    new = rstype_conf_path()
+    if new.exists():
+        return False
+    legacy = legacy_rstype_conf_path()
+    try:
+        text = legacy.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    try:
+        atomic_write_text(new, text)
+        return True
+    except OSError:
+        return False
+
+
+def rstype_config_bin():
+    """定位 rstype-config（平台适配层入口），找不到时返回 None。"""
+    env = os.environ.get("RSTYPE_CONFIG_BIN")
+    here = Path(__file__).resolve().parent
+    cands = []
+    if env:
+        cands.append(Path(env))
+    cands.extend([
+        here / "rstype-config",
+        here.parent / "target" / "release" / "rstype-config",
+        Path.home() / ".local" / "bin" / "rstype-config",
+        Path("/usr/local/bin/rstype-config"),
+        Path("/usr/bin/rstype-config"),
+    ])
+    for c in cands:
+        try:
+            if c.is_file() and os.access(c, os.X_OK):
+                return c
+        except OSError:
+            continue
+    return None
 
 
 def phrases_path():
@@ -67,18 +166,172 @@ def lexicon_candidates():
     return out
 
 
+def app_icon_candidates():
+    """应用图标查找顺序：环境变量 → 源码树 → 安装前缀 → 用户/系统图标主题。"""
+    here = Path(__file__).resolve().parent
+    out = []
+    env = os.environ.get("RSTYPE_ICON")
+    if env:
+        out.append(Path(env))
+    out.append(here.parent / "addon" / "data" / "rstype.svg")
+    out.append(here.parent.parent / "share" / "icons" / "hicolor" / "scalable" / "apps" / "rstype.svg")
+    out.append(Path.home() / ".local" / "share" / "icons" / "hicolor" / "scalable" / "apps" / "rstype.svg")
+    out.append(Path("/usr/share/icons/hicolor/scalable/apps/rstype.svg"))
+    out.append(here.parent.parent / "assets" / "logo" / "rstype-logo.svg")
+    out.append(here.parent / "assets" / "logo" / "rstype-logo.svg")
+    return out
+
+
+def app_icon_path():
+    for path in app_icon_candidates():
+        if path.is_file():
+            return path
+    return None
+
+
+def app_icon():
+    """返回应用图标（无可用图标文件时返回空 QIcon）。"""
+    path = app_icon_path()
+    return QtGui.QIcon(str(path)) if path else QtGui.QIcon()
+
+
+# ---------------------------------------------------------------------------
+# 配色（唯一来源：themes/palette.json）
+#
+# 候选窗主题（themes/rstype*）、主题生成脚本（themes/gen_theme_assets.py）、
+# 应用图标（addon/data/rstype.svg）与设置界面都从同一份 palette.json 取色：
+#   - 修改配色：编辑 themes/palette.json，再运行
+#     `python3 themes/gen_theme_assets.py` 重新生成候选窗主题与图标；
+#   - 设置界面运行时直接读取 palette.json 并按主题注入 QSS / 自绘控件，
+#     新增主题只需在 palette.json 的 themes 中增加一个主题条目。
+# ---------------------------------------------------------------------------
+
+_TOKEN_RE = re.compile(r"@\{([a-z0-9_]+)\}")
+_PALETTE = None
+_APP_DARK = False
+# 兜底配色：仅在 palette.json 缺失/损坏时使用，正常安装不会走到这里。
+_FALLBACK_COLORS = {
+    "accent": "#03A9F4",
+    "accent_on": "#FFFFFF",
+    "window_bg": "#F5F6F7",
+    "card_bg": "#FFFFFF",
+    "text": "#1F2329",
+    "text_secondary": "#4E5969",
+    "text_muted": "#86909C",
+}
+
+
+def palette_candidates():
+    """palette.json 查找顺序：环境变量 → 源码树 → 安装前缀 → 用户/系统数据目录。"""
+    out = []
+    env = os.environ.get("RSTYPE_PALETTE")
+    if env:
+        out.append(Path(env))
+    here = Path(__file__).resolve()
+    out.append(here.parent.parent / "themes" / "palette.json")
+    out.append(here.parent.parent / "share" / "rstype" / "palette.json")
+    out.append(data_dir() / "palette.json")
+    out.append(Path("/usr/share/rstype/palette.json"))
+    return out
+
+
+def _resolve_palette_colors(colors):
+    """展开主题内的 @token 引用（如 candidate_highlight -> @accent）。"""
+    out = dict(colors)
+    for key, value in list(out.items()):
+        seen = {key}
+        while isinstance(value, str) and value.startswith("@"):
+            ref = value[1:]
+            if ref in seen or ref not in out:
+                break
+            seen.add(ref)
+            value = out[ref]
+        out[key] = value
+    return out
+
+
+def load_palette():
+    """读取并缓存配色表（含所有主题）。"""
+    global _PALETTE
+    if _PALETTE is not None:
+        return _PALETTE
+    for path in palette_candidates():
+        try:
+            raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        themes = raw.get("themes") if isinstance(raw, dict) else None
+        if not isinstance(themes, dict) or not themes:
+            continue
+        for theme in themes.values():
+            colors = theme.get("colors") if isinstance(theme, dict) else None
+            if isinstance(colors, dict):
+                theme["colors"] = _resolve_palette_colors(colors)
+        _PALETTE = raw
+        return _PALETTE
+    light = dict(_FALLBACK_COLORS)
+    dark = dict(_FALLBACK_COLORS)
+    dark.update({
+        "window_bg": "#17181A",
+        "card_bg": "#232428",
+        "text": "#E6E7EA",
+        "text_secondary": "#B8BCC4",
+        "text_muted": "#9AA0A6",
+        "accent_text": "#38BDF8",
+    })
+    _PALETTE = {
+        "default_theme": "light",
+        "dark_theme": "dark",
+        "themes": {"light": {"colors": light}, "dark": {"colors": dark}},
+    }
+    return _PALETTE
+
+
+def theme_name(dark=None):
+    """当前（或指定深浅）对应的主题名（palette.json themes 中的键）。"""
+    if dark is None:
+        dark = _APP_DARK
+    pal = load_palette()
+    return pal.get("dark_theme", "dark") if dark else pal.get("default_theme", "light")
+
+
+def theme_colors(dark=None):
+    """返回当前（或指定深浅）主题的颜色 token 表。"""
+    pal = load_palette()
+    themes = pal.get("themes", {})
+    name = theme_name(dark)
+    theme = themes.get(name) or themes.get("light") or next(iter(themes.values()))
+    return theme.get("colors", {})
+
+
+def color(token, dark=None):
+    """取主题 token 的值（颜色为十六进制字符串，阴影透明度等为数字；缺失时兜底不抛异常）。"""
+    value = theme_colors(dark).get(token)
+    if value is None or value == "":
+        value = _FALLBACK_COLORS.get(token)
+    if value is None or value == "":
+        return "#808080"
+    return value
+
+
 # ---------------------------------------------------------------------------
 # INI 键值读写（尽量保留注释与其他未知键）
 # ---------------------------------------------------------------------------
 
+# 已移除/废弃的配置键：写回时不再生效，恢复默认设置时清理。
+OBSOLETE_RSTYPE_KEYS = ("PageSize", "CandidateLayout", "OfflineMode", "ToggleKey")
+
+# 配置文件头部说明（与 crates/rstype-config/src/lib.rs 的 to_ini 保持一致）
+RSTYPE_CONF_HEADER = (
+    "# RsType 配置文件（由 RsType 设置窗口或手动编辑）\n"
+    "# 开关只认 True / False；改完保存后立即生效。\n\n"
+)
+
 DEFAULT_RSTYPE = {
-    "CandidateLayout": "Horizontal",
     "ShiftToggle": "Both",
     "PunctuationStyle": "Fullwidth",
-    "ToggleKey": "",
     "ThemeMode": "System",
-    "OfflineMode": "True",
-    "UpdateUrl": "",
+    "CheckUpdate": "True",
     "TypoCorrection": "True",
     "DateTime": "True",
     "Calculator": "True",
@@ -133,8 +386,7 @@ def write_ini_keys(path, updates):
     except OSError:
         lines = []
     if not lines:
-        lines = ["# RsType 配置文件（由 RsType 设置窗口或手动编辑）",
-                 "# 开关只认 True / False；改完保存后立即生效。", ""]
+        lines = RSTYPE_CONF_HEADER.splitlines()
     remaining = dict(updates)
     for i, line in enumerate(lines):
         s = line.strip()
@@ -150,7 +402,34 @@ def write_ini_keys(path, updates):
     os.replace(tmp, path)
 
 
+def remove_ini_keys(path, keys):
+    """删除指定配置键（保留注释与其他键）；文件不存在时忽略。"""
+    path = Path(path)
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return
+    keep = []
+    changed = False
+    for line in lines:
+        s = line.strip()
+        if s and not s.startswith("#") and not s.startswith("[") and "=" in s:
+            if s.split("=", 1)[0].strip() in keys:
+                changed = True
+                continue
+        keep.append(line)
+    if changed:
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text("\n".join(keep) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+
+
+def default_rstype_conf_text():
+    return RSTYPE_CONF_HEADER + "\n".join(f"{k}={v}" for k, v in DEFAULT_RSTYPE.items()) + "\n"
+
+
 def load_settings():
+    ensure_conf_migrated()
     path = rstype_conf_path()
     data = {}
     for k, d in DEFAULT_RSTYPE.items():
@@ -171,7 +450,11 @@ def first_run_marker():
 
 
 def is_first_run():
-    return not first_run_marker().exists() and not rstype_conf_path().exists()
+    return (
+        not first_run_marker().exists()
+        and not rstype_conf_path().exists()
+        and not legacy_rstype_conf_path().exists()
+    )
 
 
 def mark_first_run_done():
@@ -194,12 +477,7 @@ def export_config_bundle(path, include_learning=True):
     """导出设置 / 常用语 /（可选）用户词频为 JSON 迁移备份。"""
     conf_text = read_text_or_empty(rstype_conf_path())
     if not conf_text.strip():
-        conf_text = (
-            "# RsType 配置文件（由 RsType 设置窗口或手动编辑）\n"
-            "# 开关只认 True / False；改完保存后立即生效。\n\n"
-            + "\n".join(f"{k}={v}" for k, v in DEFAULT_RSTYPE.items())
-            + "\n"
-        )
+        conf_text = default_rstype_conf_text()
     bundle = {
         "format": "rstype-backup",
         "version": 1,
@@ -248,25 +526,37 @@ def import_config_bundle(path):
     }
 
 
+def _gsettings_get(schema, key):
+    try:
+        out = subprocess.run(["gsettings", "get", schema, key],
+                             capture_output=True, text=True, timeout=1.0)
+    except Exception:
+        return ""
+    if out.returncode != 0:
+        return ""
+    return out.stdout.strip().lower()
+
+
 def detect_system_dark():
-    """检测桌面当前是否为深色外观：优先 UKUI/GNOME gsettings，其次 xdg-desktop-portal。"""
-    probes = [
-        (["gsettings", "get", "org.ukui.style", "style-name"], True),
-        (["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"], False),
-        (["gsettings", "get", "org.gnome.desktop.interface", "gtk-theme"], True),
-    ]
-    for cmd, light_is_definitive in probes:
-        try:
-            out = subprocess.run(cmd, capture_output=True, text=True, timeout=1.0)
-        except Exception:
-            continue
-        if out.returncode != 0:
-            continue
-        val = out.stdout.strip().lower()
-        if "prefer-dark" in val or "dark" in val or "night" in val or "暗" in val:
+    """检测桌面当前是否为深色外观。
+
+    Kylin V10/V11：读取 org.ukui.style style-name 与 ukui-settings-daemon 的 dark-mode；
+    GNOME 系：color-scheme / gtk-theme；最后再用 xdg-desktop-portal 的 color-scheme 兜底。
+    """
+    if _gsettings_get("org.ukui.SettingsDaemon.plugins.color", "dark-mode") == "true":
+        return True
+    for schema, key in (
+        ("org.ukui.style", "style-name"),
+        ("org.ukui.style", "widget-theme-name"),
+        ("org.mate.interface", "gtk-theme"),
+        ("org.gnome.desktop.interface", "gtk-theme"),
+    ):
+        val = _gsettings_get(schema, key)
+        if val and any(k in val for k in ("dark", "black", "night", "暗")):
             return True
-        if light_is_definitive or "prefer-light" in val or "no-preference" in val:
-            return False
+    cs = _gsettings_get("org.gnome.desktop.interface", "color-scheme")
+    if "prefer-dark" in cs:
+        return True
     try:
         out = subprocess.run([
             "gdbus", "call", "--session",
@@ -283,20 +573,23 @@ def detect_system_dark():
 
 
 def apply_theme_mode(mode):
-    """写入配置：跟随系统时交给 classicui 的 UseDarkTheme/DarkTheme 自动响应系统切换。"""
+    """通过平台适配层写入 classicui 主题配置（跟随系统时交给 UseDarkTheme 自动切换）。"""
+    exe = rstype_config_bin()
     if mode == "System":
-        write_ini_keys(classicui_conf_path(), {
-            "Theme": "rstype",
-            "DarkTheme": "rstype-dark",
-            "UseDarkTheme": "True",
-        })
-        return detect_system_dark()
-    dark = mode == "Dark"
-    write_ini_keys(classicui_conf_path(), {
-        "Theme": "rstype-dark" if dark else "rstype",
-        "DarkTheme": "rstype-dark",
-        "UseDarkTheme": "False",
-    })
+        dark = detect_system_dark()
+    else:
+        dark = mode == "Dark"
+    if exe is None:
+        return dark
+    try:
+        out = subprocess.run([str(exe), "ime", "theme", mode],
+                             capture_output=True, text=True, timeout=3)
+        if out.returncode == 0:
+            for line in out.stdout.splitlines():
+                if line.startswith("dark=") and mode != "System":
+                    return line.split("=", 1)[1].strip() == "true"
+    except Exception:
+        pass
     return dark
 
 
@@ -367,47 +660,91 @@ def save_phrases(items):
     os.replace(tmp, path)
 
 
-def count_learned_words():
+def load_user_entries():
+    """读取 user.tsv，返回 [{word, weight, last, code, pending, hits}]（按权重排序）。"""
     try:
         text = user_model_path().read_text(encoding="utf-8")
     except OSError:
-        return 0
-    n = 0
+        return []
+    out = []
     for line in text.splitlines():
-        if line.strip() and not line.startswith("#"):
-            n += 1
-    return n
+        if not line.strip() or line.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) < 2 or not parts[0]:
+            continue
+        word = parts[0]
+        try:
+            weight = float(parts[1])
+        except ValueError:
+            weight = 0.0
+        try:
+            last = int(parts[2]) if len(parts) > 2 and parts[2].strip() else 0
+        except ValueError:
+            last = 0
+        code = parts[3].strip() if len(parts) > 3 else ""
+        flag = parts[4].strip() if len(parts) > 4 else ""
+        pending = flag.startswith("p") and flag[1:].isdigit()
+        hits = int(flag[1:]) if pending else 0
+        out.append({
+            "word": word, "weight": weight, "last": last, "code": code,
+            "pending": pending, "hits": hits,
+        })
+    out.sort(key=lambda e: (e["pending"], -e["weight"], e["word"]))
+    return out
+
+
+def save_user_entries(entries):
+    """按 engine 识别的 TSV 格式写回 user.tsv（待确认条目保留 pN 标记）。"""
+    lines = []
+    for e in entries:
+        if e["pending"]:
+            lines.append(f"{e['word']}\t0.000\t{e['last']}\t{e['code']}\tp{e['hits']}")
+        elif e["code"]:
+            lines.append(f"{e['word']}\t{e['weight']:.3f}\t{e['last']}\t{e['code']}")
+        else:
+            lines.append(f"{e['word']}\t{e['weight']:.3f}\t{e['last']}")
+    atomic_write_text(user_model_path(), ("\n".join(lines) + "\n") if lines else "")
+
+
+def count_learned_words():
+    return sum(1 for e in load_user_entries() if not e["pending"])
+
+
+def count_pending_words():
+    return sum(1 for e in load_user_entries() if e["pending"])
 
 
 # ---------------------------------------------------------------------------
-# 与 fcitx5 通信
+# 平台适配层（经 rstype-config ime ...，不再直接调用 fcitx5 D-Bus）
 # ---------------------------------------------------------------------------
-
-def _run_busctl(args, timeout=1.5):
-    try:
-        p = subprocess.run(["busctl", "--user"] + args, stdout=subprocess.PIPE,
-                           stderr=subprocess.DEVNULL, timeout=timeout, text=True)
-        return p.stdout.strip() if p.returncode == 0 else ""
-    except Exception:
-        return ""
-
-
-def fcitx_running():
-    out = _run_busctl([
-        "call", "org.freedesktop.DBus", "/org/freedesktop/DBus",
-        "org.freedesktop.DBus", "NameHasOwner", "s", "org.fcitx.Fcitx5",
-    ])
-    return out.endswith("true")
-
 
 def reload_addon(name="rstype"):
-    if not fcitx_running():
+    exe = rstype_config_bin()
+    if exe is None:
         return False
-    out = _run_busctl([
-        "call", "org.fcitx.Fcitx5", "/controller",
-        "org.fcitx.Fcitx.Controller1", "ReloadAddonConfig", "s", name,
-    ])
-    return bool(out)
+    try:
+        p = subprocess.run([str(exe), "ime", "reload", name],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5)
+        return p.returncode == 0
+    except Exception:
+        return False
+
+
+def reload_addon_async(name="rstype"):
+    """后台重载插件配置，不阻塞界面（删除词条等高频操作）。"""
+    exe = rstype_config_bin()
+    if exe is None:
+        return False
+    try:
+        subprocess.Popen(
+            [str(exe), "ime", "reload", name],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return True
+    except Exception:
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -491,144 +828,621 @@ class Stepper(QtWidgets.QWidget):
 
 
 class CandidatePreview(QtWidgets.QWidget):
-    """候选条外观小预览：浅/深圆角卡片 + 微信绿选中胶囊。"""
+    """候选条外观预览：按 classicui 实际渲染参数（1x 主题边距/圆角/字号）绘制，
+    使预览看到的卡片、选中胶囊、序号弱化、候选间距与右侧翻页箭头和真实候选窗一致。"""
+
+    # 与 themes/gen_theme_assets.py 的 1x 主题几何保持一致：
+    # 卡片圆角 10、高亮圆角 6、文本左右边距 6、卡片内水平留白 4、箭头 14×14。
+    _PAD_X = 4
+    _TEXT_MARGIN_X = 6
+    _ARROW = 14
+    _CARD_H = 42
+    _PILL_H = 34
+    _CARD_RADIUS = 10
+    _PILL_RADIUS = 6
+    _CANDIDATES = [
+        ("1 ", "的"), ("2 ", "到"), ("3 ", "道"), ("4 ", "都"), ("5 ", "点"),
+        ("6 ", "对"), ("7 ", "等"), ("8 ", "待"), ("9 ", "打"),
+    ]
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.dark = False
         self.setFixedHeight(104)
 
+    def _shadow_rect(self, p, x, y, w, h, radius, dy, spread, alpha):
+        if alpha <= 0:
+            return
+        p.setPen(QtCore.Qt.NoPen)
+        p.setBrush(QtGui.QColor(0, 0, 0, alpha))
+        p.drawRoundedRect(QtCore.QRectF(x - spread, y - spread + dy,
+                                        w + 2 * spread, h + 2 * spread),
+                          radius + spread, radius + spread)
+
+    def _draw_arrow(self, p, cx, cy, left, alpha, rgb):
+        color = QtGui.QColor(rgb)
+        color.setAlphaF(max(0.0, min(1.0, alpha)))
+        pen = QtGui.QPen(color, 1.6)
+        pen.setCapStyle(QtCore.Qt.RoundCap)
+        pen.setJoinStyle(QtCore.Qt.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(QtCore.Qt.NoBrush)
+        # 与 make_arrow() 的 28×28 折线坐标按 0.5 缩放到 14×14
+        pts = [(5.25, 3.75), (9.25, 7.0), (5.25, 10.25)]
+        if left:
+            pts = [(self._ARROW - px, py) for px, py in pts]
+        path = QtGui.QPainterPath()
+        path.moveTo(cx - self._ARROW / 2 + pts[0][0],
+                    cy - self._ARROW / 2 + pts[0][1])
+        for px, py in pts[1:]:
+            path.lineTo(cx - self._ARROW / 2 + px, cy - self._ARROW / 2 + py)
+        p.drawPath(path)
+
     def paintEvent(self, _event):
         p = QtGui.QPainter(self)
         p.setRenderHint(QtGui.QPainter.Antialiasing, True)
         w = self.width()
-        bg = QtGui.QColor("#F2F3F5" if not self.dark else "#17181A")
-        p.setPen(QtCore.Qt.NoPen)
-        p.setBrush(bg)
-        p.drawRoundedRect(0, 0, w, self.height(), 10, 10)
+        h = self.height()
 
-        card_w = min(w - 60, 470)
-        card_h = 46
-        x = (w - card_w) // 2
-        y = (self.height() - card_h) // 2
-        # 阴影
-        p.setBrush(QtGui.QColor(0, 0, 0, 28 if not self.dark else 90))
-        p.drawRoundedRect(x + 2, y + 3, card_w, card_h, 11, 11)
+        # 预览底板
+        p.setPen(QtCore.Qt.NoPen)
+        p.setBrush(QtGui.QColor(color("preview_bg", self.dark)))
+        p.drawRoundedRect(0, 0, w, h, 10, 10)
+
+        card_w = min(max(w - 56, 280), 500)
+        card_h = self._CARD_H
+        x = (w - card_w) / 2.0
+        y = (h - card_h) / 2.0
+
+        # 柔和阴影（候选窗主题的层叠投影）
+        shadow_alpha = float(color("candidate_shadow_alpha", self.dark) or 0.0)
+        for dy, spread, factor in ((2, 0, 0.45), (3, 2, 0.22), (4, 4, 0.10)):
+            self._shadow_rect(p, x, y, card_w, card_h, self._CARD_RADIUS,
+                              dy, spread, int(255 * shadow_alpha * factor))
+
         # 卡片
-        p.setBrush(QtGui.QColor("#FFFFFF" if not self.dark else "#232428"))
-        p.setPen(QtGui.QPen(QtGui.QColor("#E5E6EB" if not self.dark else "#3A3C41"), 1))
-        p.drawRoundedRect(x, y, card_w, card_h, 11, 11)
+        p.setPen(QtGui.QPen(QtGui.QColor(color("candidate_border", self.dark)), 1))
+        p.setBrush(QtGui.QColor(color("candidate_bg", self.dark)))
+        p.drawRoundedRect(QtCore.QRectF(x, y, card_w, card_h),
+                          self._CARD_RADIUS, self._CARD_RADIUS)
 
-        # 选中胶囊
-        pill_x = x + 12
-        pill_y = y + 8
-        pill_w, pill_h = 66, 30
-        p.setPen(QtCore.Qt.NoPen)
-        p.setBrush(QtGui.QColor("#07C160"))
-        p.drawRoundedRect(pill_x, pill_y, pill_w, pill_h, 9, 9)
-
+        # 字体：与 classicui 的 Noto Sans CJK SC 11pt 完全一致
         font = QtGui.QFont("Noto Sans CJK SC")
-        font.setPixelSize(13)
+        font.setPointSizeF(11)
         p.setFont(font)
-        p.setPen(QtGui.QColor("#FFFFFF"))
-        p.drawText(QtCore.QRect(pill_x, pill_y, pill_w, pill_h), QtCore.Qt.AlignCenter, "1 你好")
+        fm = QtGui.QFontMetricsF(font)
 
-        p.setPen(QtGui.QColor("#1F2329" if not self.dark else "#E8E8E8"))
-        items = [("2 世界", 86), ("3 输入法", 172), ("4 测试", 265)]
-        for text, dx in items:
-            p.drawText(QtCore.QRect(x + 78 + dx - 72, y, 90, card_h), QtCore.Qt.AlignVCenter | QtCore.Qt.AlignLeft, text)
+        text_color = QtGui.QColor(color("candidate_text", self.dark))
+        highlight_bg = QtGui.QColor(color("candidate_highlight", self.dark))
+        highlight_fg = QtGui.QColor(color("candidate_highlight_text", self.dark))
 
-        # 翻页箭头示意
-        p.setPen(QtGui.QPen(QtGui.QColor("#A8ADB5" if not self.dark else "#9AA0A6"), 2))
-        ax = x + card_w - 26
-        ay = y + card_h // 2
-        p.drawLine(ax - 4, ay - 5, ax + 1, ay)
-        p.drawLine(ax + 1, ay, ax - 4, ay + 5)
+        # 横向布局：与 classicui 相同——总宽固定，扣掉箭头后把剩余空间均分给各候选
+        pad = self._PAD_X
+        arrow_reserve = self._ARROW * 2
+        avail = card_w - pad * 2 - arrow_reserve
+        extra_w = self._TEXT_MARGIN_X * 2
+        widths = []
+        natural = 0.0
+        for label, text in self._CANDIDATES:
+            lw = fm.horizontalAdvance(label)
+            cw = fm.horizontalAdvance(text)
+            widths.append((lw, cw))
+            natural += lw + cw + extra_w
+        gap = max(0.0, (avail - natural) / len(self._CANDIDATES))
+
+        pill_y = y + (card_h - self._PILL_H) / 2.0
+        slot_x = x + pad
+        for idx, ((label, text), (lw, cw)) in enumerate(zip(self._CANDIDATES, widths)):
+            selected = idx == 0
+            if selected:
+                p.setPen(QtCore.Qt.NoPen)
+                p.setBrush(highlight_bg)
+                pill_w = lw + cw + extra_w
+                p.drawRoundedRect(QtCore.QRectF(slot_x, pill_y, pill_w, self._PILL_H),
+                                  self._PILL_RADIUS, self._PILL_RADIUS)
+            text_x = slot_x + self._TEXT_MARGIN_X
+            label_rect = QtCore.QRectF(text_x, y, lw + 2, card_h)
+            cand_rect = QtCore.QRectF(text_x + lw, y, cw + 2, card_h)
+            if selected:
+                p.setPen(highlight_fg)
+            else:
+                dim = QtGui.QColor(text_color)
+                dim.setAlphaF(0.5)  # 与 classicui 候选序号 dim 半透明一致
+                p.setPen(dim)
+            p.drawText(label_rect, QtCore.Qt.AlignVCenter | QtCore.Qt.AlignLeft, label)
+            p.setPen(highlight_fg if selected else text_color)
+            p.drawText(cand_rect, QtCore.Qt.AlignVCenter | QtCore.Qt.AlignLeft, text)
+            slot_x += lw + cw + extra_w + gap
+
+        # 右侧翻页箭头（首页：上一页弱化、下一页正常，与真实候选窗一致）
+        arrow_rgb = color("candidate_arrow", self.dark)
+        cy = y + card_h / 2.0
+        next_cx = x + card_w - pad - self._ARROW / 2.0
+        prev_cx = next_cx - self._ARROW
+        self._draw_arrow(p, prev_cx, cy, True, 0.35, arrow_rgb)
+        self._draw_arrow(p, next_cx, cy, False, 0.85, arrow_rgb)
         p.end()
+
+
+# ---------------------------------------------------------------------------
+# 自绘通用组件（圆角窗框、标题栏、按钮、卡片）
+# ---------------------------------------------------------------------------
+
+def apply_round_mask(widget, radius=12):
+    """给无边框窗口应用圆角形状遮罩，避免 X11 透明背景产生残影。"""
+    path = QtGui.QPainterPath()
+    path.addRoundedRect(QtCore.QRectF(widget.rect()), radius, radius)
+    widget.setMask(QtGui.QRegion(path.toFillPolygon().toPolygon()))
+
+
+def make_title_close(slot, parent=None, tip="关闭"):
+    """标题右上角关闭按钮（自绘窗口统一尺寸、样式与悬浮效果）。"""
+    btn = QtWidgets.QPushButton("✕", parent)
+    btn.setObjectName("titleClose")
+    btn.setFixedSize(28, 28)
+    btn.setCursor(QtCore.Qt.PointingHandCursor)
+    btn.setFocusPolicy(QtCore.Qt.NoFocus)
+    btn.setToolTip(tip)
+    btn.clicked.connect(slot)
+    return btn
+
+
+def make_button(text, kind="ghost", slot=None, parent=None):
+    """统一样式的按钮：primary / ghost / danger。"""
+    btn = QtWidgets.QPushButton(text, parent)
+    btn.setObjectName(kind)
+    btn.setCursor(QtCore.Qt.PointingHandCursor)
+    btn.setFocusPolicy(QtCore.Qt.NoFocus)
+    if slot is not None:
+        btn.clicked.connect(slot)
+    return btn
+
+
+def make_card(parent=None, margins=(20, 16, 20, 16), spacing=12):
+    """统一卡片容器，返回 (QFrame, QVBoxLayout)。"""
+    card = QtWidgets.QFrame(parent)
+    card.setObjectName("card")
+    lay = QtWidgets.QVBoxLayout(card)
+    lay.setContentsMargins(*margins)
+    lay.setSpacing(spacing)
+    return card, lay
+
+
+class FramedDialog(QtWidgets.QDialog):
+    """自绘弹窗基类：无边框圆角、标准「标题 + 关闭」标题行、顶部拖动区。"""
+
+    DRAG_TOP = 56
+
+    def __init__(self, parent=None, title="", object_name="resultDialog", spacing=12):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.setObjectName(object_name)
+        self.setWindowFlags(QtCore.Qt.Dialog | QtCore.Qt.FramelessWindowHint)
+        self.setModal(True)
+        self._drag_offset = None
+        self.root_layout = QtWidgets.QVBoxLayout(self)
+        self.root_layout.setContentsMargins(22, 16, 22, 16)
+        self.root_layout.setSpacing(spacing)
+
+    def add_header(self, title, on_close=None):
+        """添加标准标题行：左侧标题 + 右侧关闭按钮。"""
+        head = QtWidgets.QHBoxLayout()
+        head.setSpacing(8)
+        t = QtWidgets.QLabel(title)
+        t.setObjectName("dialogTitle")
+        head.addWidget(t, 1, QtCore.Qt.AlignVCenter)
+        self.btn_close_title = make_title_close(on_close or self.reject, self)
+        head.addWidget(self.btn_close_title, 0, QtCore.Qt.AlignVCenter)
+        self.root_layout.addLayout(head)
+        return head
+
+    def _update_round_mask(self):
+        apply_round_mask(self)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._update_round_mask()
+
+    def mousePressEvent(self, event):
+        if event.button() == QtCore.Qt.LeftButton and event.pos().y() <= self.DRAG_TOP:
+            self._drag_offset = event.globalPos() - self.frameGeometry().topLeft()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._drag_offset is not None and (event.buttons() & QtCore.Qt.LeftButton):
+            self.move(event.globalPos() - self._drag_offset)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        self._drag_offset = None
+        super().mouseReleaseEvent(event)
 
 
 # ---------------------------------------------------------------------------
 # 主窗口
 # ---------------------------------------------------------------------------
 
+class LexiconListModel(QtCore.QAbstractListModel):
+    """个人词库列表模型：数据直接放模型里，避免上千行控件重建卡顿。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._entries = []
+
+    def set_entries(self, entries):
+        self.beginResetModel()
+        self._entries = list(entries)
+        self.endResetModel()
+
+    def rowCount(self, parent=QtCore.QModelIndex()):
+        return 0 if parent.isValid() else len(self._entries)
+
+    def data(self, index, role=QtCore.Qt.DisplayRole):
+        if not index.isValid() or not (0 <= index.row() < len(self._entries)):
+            return None
+        if role == QtCore.Qt.UserRole:
+            return self._entries[index.row()]
+        if role == QtCore.Qt.SizeHintRole:
+            return QtCore.QSize(120, 44)
+        return None
+
+
+class LexiconDelegate(QtWidgets.QStyledItemDelegate):
+    """个人词库列表的自绘行：词条 + 编码徽标 + 权重 + 删除按钮。"""
+
+    deleteClicked = QtCore.pyqtSignal(int)
+
+    BTN_W, BTN_H = 54, 28
+
+    def _row_rect(self, rect):
+        return rect.adjusted(0, 2, 0, -2)
+
+    def _btn_rect(self, rect):
+        row = self._row_rect(rect)
+        return QtCore.QRect(row.right() - self.BTN_W - 8,
+                            row.center().y() - self.BTN_H // 2,
+                            self.BTN_W, self.BTN_H)
+
+    def paint(self, painter, option, index):
+        painter.save()
+        painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
+        row = self._row_rect(option.rect)
+        hover = bool(option.state & QtWidgets.QStyle.State_MouseOver)
+        painter.setPen(QtCore.Qt.NoPen)
+        if hover:
+            painter.setBrush(QtGui.QColor(color("phrase_hover_bg")))
+        else:
+            painter.setBrush(QtGui.QColor(color("phrase_bg")))
+        painter.drawRoundedRect(row, 9, 9)
+
+        entry = index.data(QtCore.Qt.UserRole) or {}
+        fg = QtGui.QColor(color("text"))
+        muted = QtGui.QColor(color("text_muted"))
+        accent = QtGui.QColor(color("accent_text"))
+        pill_bg = QtGui.QColor(color("accent_soft"))
+        x = row.left() + 12
+        cy = row.center().y()
+
+        word_font = QtGui.QFont(option.font)
+        word_font.setPointSizeF(max(9.0, word_font.pointSizeF() + 1.0))
+        word_font.setBold(True)
+        word_fm = QtGui.QFontMetrics(word_font)
+        painter.setFont(word_font)
+        painter.setPen(fg)
+        word = entry.get("word", "")
+        word_w = word_fm.horizontalAdvance(word)
+        painter.drawText(QtCore.QRect(x, row.top(), word_w + 4, row.height()),
+                         QtCore.Qt.AlignVCenter | QtCore.Qt.AlignLeft, word)
+        x += word_w + 10
+
+        font = option.font
+        fm = QtGui.QFontMetrics(font)
+        painter.setFont(font)
+        if entry.get("pending"):
+            pill = f"待确认 {entry.get('hits', 0)}/2"
+            sub = "再次选择后转为正式用户词"
+        else:
+            pill = entry.get("code", "")
+            sub = f"权重 {entry.get('weight', 0.0):.2f}"
+        if pill:
+            pw = fm.horizontalAdvance(pill) + 16
+            ph = 22
+            prect = QtCore.QRect(x, cy - ph // 2, pw, ph)
+            painter.setPen(QtCore.Qt.NoPen)
+            painter.setBrush(pill_bg)
+            painter.drawRoundedRect(prect, 6, 6)
+            painter.setPen(accent)
+            painter.drawText(prect, QtCore.Qt.AlignCenter, pill)
+            x += pw + 8
+
+        btn_rect = self._btn_rect(option.rect)
+        avail = btn_rect.left() - 8 - x
+        if avail > 24:
+            painter.setPen(muted)
+            text = fm.elidedText(sub, QtCore.Qt.ElideRight, avail)
+            painter.drawText(QtCore.QRect(x, row.top(), avail, row.height()),
+                             QtCore.Qt.AlignVCenter | QtCore.Qt.AlignLeft, text)
+
+        pen = QtGui.QPen(QtGui.QColor(color("danger_border")))
+        pen.setWidthF(1.0)
+        painter.setPen(pen)
+        painter.setBrush(QtGui.QColor(color("secondary_bg")))
+        painter.drawRoundedRect(btn_rect, 8, 8)
+        painter.setPen(QtGui.QColor(color("danger")))
+        painter.drawText(btn_rect, QtCore.Qt.AlignCenter, "删除")
+        painter.restore()
+
+    def sizeHint(self, option, index):
+        return QtCore.QSize(120, 44)
+
+    def editorEvent(self, event, model, option, index):
+        etype = event.type()
+        if etype == QtCore.QEvent.MouseButtonRelease and event.button() == QtCore.Qt.LeftButton:
+            if self._btn_rect(option.rect).contains(event.pos()):
+                self.deleteClicked.emit(index.row())
+                return True
+        return False
+
+
+class UserLexiconDialog(FramedDialog):
+    """个人词库管理：自绘圆角窗口，查看、搜索、删除已学新词/词频条目。"""
+
+    def __init__(self, parent=None, on_changed=None):
+        super().__init__(parent, title="个人词库", object_name="lexDialog", spacing=10)
+        self.resize(600, 580)
+        self.setMinimumSize(480, 380)
+        self._on_changed = on_changed
+        self._entries = []
+        self._shown = []
+        self._build()
+        self._reload()
+        self._update_round_mask()
+
+    def _build(self):
+        lay = self.root_layout
+        self.add_header("个人词库", self.accept)
+
+        self.lbl_summary = QtWidgets.QLabel("")
+        self.lbl_summary.setObjectName("hint")
+        lay.addWidget(self.lbl_summary)
+
+        self.edit_search = QtWidgets.QLineEdit()
+        self.edit_search.setPlaceholderText("搜索词或拼音…")
+        self.edit_search.setClearButtonEnabled(True)
+        self.edit_search.setAttribute(QtCore.Qt.WA_InputMethodEnabled, False)
+        self._search_timer = QtCore.QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(140)
+        self._search_timer.timeout.connect(self._refresh_list)
+        self.edit_search.textChanged.connect(lambda _t: self._search_timer.start())
+        lay.addWidget(self.edit_search)
+
+        card, cl = make_card(self, margins=(8, 8, 8, 8), spacing=0)
+        self.list = QtWidgets.QListView()
+        self.list.setObjectName("lexList")
+        self._model = LexiconListModel(self)
+        self.list.setModel(self._model)
+        self.list.setFrameShape(QtWidgets.QFrame.NoFrame)
+        self.list.setSelectionMode(QtWidgets.QAbstractItemView.NoSelection)
+        self.list.setFocusPolicy(QtCore.Qt.NoFocus)
+        self.list.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        self.list.setVerticalScrollMode(QtWidgets.QAbstractItemView.ScrollPerPixel)
+        self.list.setUniformItemSizes(True)
+        self.list.setMouseTracking(True)
+        self.list.viewport().setAttribute(QtCore.Qt.WA_Hover, True)
+        self._delegate = LexiconDelegate(self.list)
+        self._delegate.deleteClicked.connect(self._on_delete_row)
+        self.list.setItemDelegate(self._delegate)
+        cl.addWidget(self.list, 1)
+        self.empty_label = QtWidgets.QLabel("")
+        self.empty_label.setObjectName("emptyHint")
+        self.empty_label.setAlignment(QtCore.Qt.AlignCenter)
+        self.empty_label.setVisible(False)
+        cl.addWidget(self.empty_label, 1)
+        lay.addWidget(card, 1)
+
+        btns = QtWidgets.QHBoxLayout()
+        btns.setSpacing(10)
+        self.btn_clear = make_button("清空全部", "danger", self._on_clear_all)
+        btns.addWidget(self.btn_clear)
+        btns.addStretch(1)
+        btns.addWidget(make_button("关闭", "ghost", self.accept))
+        lay.addLayout(btns)
+
+    def _reload(self):
+        self._entries = load_user_entries()
+        self._refresh_list()
+
+    def _refresh_list(self):
+        confirmed = sum(1 for e in self._entries if not e["pending"])
+        pending = sum(1 for e in self._entries if e["pending"])
+        total_txt = f"共 {len(self._entries)} 条（{confirmed} 个已学词"
+        if pending:
+            total_txt += f"，{pending} 个待确认"
+        total_txt += "）"
+        q = self.edit_search.text().strip().lower()
+        if q:
+            shown = [e for e in self._entries
+                     if q in e["word"].lower() or q in e["code"].lower()]
+            total_txt += f" · 匹配 {len(shown)} 条"
+        else:
+            shown = list(self._entries)
+        self._shown = shown
+        self.lbl_summary.setText(total_txt)
+        self.btn_clear.setEnabled(bool(self._entries))
+
+        self._model.set_entries(shown)
+
+        if not shown:
+            self.empty_label.setText("没有匹配的词条" if q else "还没有个人词库记录")
+            self.empty_label.setVisible(True)
+            self.list.setVisible(False)
+        else:
+            self.empty_label.setVisible(False)
+            self.list.setVisible(True)
+            if q:
+                self.list.scrollToTop()
+
+    def _persist(self):
+        try:
+            save_user_entries(self._entries)
+        except OSError as e:
+            ConfirmDialog.alert(self, "个人词库", f"保存失败：{e}")
+            return False
+        reload_addon_async("rstype")
+        if self._on_changed:
+            self._on_changed()
+        return True
+
+    def _on_delete_row(self, row):
+        if row < 0 or row >= len(self._shown):
+            return
+        word = self._shown[row]["word"]
+        self._entries = [e for e in self._entries if e["word"] != word]
+        if self._persist():
+            self._refresh_list()
+
+    def _on_clear_all(self):
+        if not self._entries:
+            return
+        ok = ConfirmDialog.ask(
+            self, "清空个人词库",
+            f"将删除全部 {len(self._entries)} 条个人词库记录（已学词与待确认词），确定继续？",
+            confirm_label="清空全部",
+        )
+        if not ok:
+            return
+        self._entries = []
+        if self._persist():
+            self._refresh_list()
+
+
 NAV_ITEMS = [("input", "输入"), ("shortcuts", "快捷键"), ("appearance", "外观"),
              ("phrases", "常用语"), ("advanced", "高级"), ("about", "关于")]
 
-STYLE_SHEET = """
-QWidget { font-family: "Noto Sans CJK SC"; font-size: 13px; color: #1F2329; }
-#root { background: #F5F6F7; }
-#sidebar { background: #FAFAFB; border-right: 1px solid #E9EBEF; }
-#appLogo { background: #07C160; color: white; border-radius: 9px; font-size: 17px; font-weight: 700; }
+# 样式表模板：颜色用 @{token} 占位，由 palette.json 按主题注入，
+# 浅色 / 暗色 / 以后新增的主题共用这一套规则。
+STYLE_SHEET_TEMPLATE = """
+QWidget { font-family: "Noto Sans CJK SC"; font-size: 13px; color: @{text}; }
+#root { background: @{window_bg}; border-radius: 12px; }
+#sidebar { background: @{sidebar_bg}; border-right: 1px solid @{sidebar_border};
+           border-top-left-radius: 12px; border-bottom-left-radius: 12px; }
+#appLogo { background: @{accent}; color: @{accent_on}; border-radius: 9px; font-size: 17px; font-weight: 700; }
 #appName { font-size: 19px; font-weight: 700; }
-#appSub { font-size: 12px; color: #86909C; }
+#appSub { font-size: 12px; color: @{text_muted}; }
 #nav { text-align: left; padding: 9px 14px; border: none; border-radius: 9px;
-       background: transparent; color: #4E5969; font-size: 14px; }
-#nav:hover { background: #F0F1F3; }
-#nav:checked { background: #E8F8EF; color: #07C160; font-weight: 700; }
-#version { color: #A0A6AE; font-size: 11px; }
+       background: transparent; color: @{text_secondary}; font-size: 14px; }
+#nav:hover { background: @{nav_hover_bg}; }
+#nav:checked { background: @{accent_soft}; color: @{accent_text}; font-weight: 700; }
+#version { color: @{text_faint}; font-size: 11px; }
 #pageTitle { font-size: 20px; font-weight: 700; }
-#pageDesc { font-size: 12px; color: #86909C; }
-#card { background: #FFFFFF; border: 1px solid #E9EBEF; border-radius: 12px; }
+#pageDesc { font-size: 12px; color: @{text_muted}; }
+#card { background: @{card_bg}; border: 1px solid @{card_border}; border-radius: 12px; }
 #cardTitle { font-size: 14px; font-weight: 700; }
 #rowTitle { font-size: 13px; font-weight: 500; }
-#rowDesc { font-size: 12px; color: #86909C; }
-#hint { font-size: 12px; color: #86909C; }
-#keycap { background: #F2F3F5; border: 1px solid #E5E6EB; border-radius: 5px;
-          padding: 2px 7px; font-size: 12px; font-weight: 600; color: #1F2329; }
-#keyPlus { color: #86909C; font-size: 11px; }
-#shortcutDesc { font-size: 13px; color: #1F2329; }
-#status { font-size: 12px; color: #07C160; }
-QLineEdit { background: #F7F8FA; border: 1px solid #E5E6EB; border-radius: 8px;
-            padding: 7px 10px; font-size: 13px; selection-background-color: #07C160; }
-QLineEdit:focus { border: 1px solid #07C160; background: #FFFFFF; }
-QPushButton#primary { background: #07C160; color: white; border: none; border-radius: 8px;
-                      padding: 8px 18px; font-weight: 600; }
-QPushButton#primary:hover { background: #06AD56; }
-QPushButton#primary:pressed { background: #059B4D; }
-QPushButton#ghost { background: #FFFFFF; color: #4E5969; border: 1px solid #E5E6EB;
+#rowDesc { font-size: 12px; color: @{text_muted}; }
+#hint { font-size: 12px; color: @{text_muted}; }
+#keycap { background: @{keycap_bg}; border: 1px solid @{keycap_border}; border-radius: 5px;
+          padding: 2px 7px; font-size: 12px; font-weight: 600; color: @{text}; }
+#keyPlus { color: @{key_plus}; font-size: 11px; }
+#shortcutDesc { font-size: 13px; color: @{text}; }
+#status { font-size: 12px; color: @{accent_text}; background: @{status_bg}; border: 1px solid @{status_border};
+          border-radius: 8px; padding: 5px 12px; }
+QLineEdit { background: @{control_bg}; border: 1px solid @{control_border}; border-radius: 8px;
+            padding: 7px 10px; font-size: 13px; color: @{text}; selection-background-color: @{accent};
+            selection-color: @{accent_on}; }
+QLineEdit:focus { border: 1px solid @{accent}; background: @{control_focus_bg}; }
+QPushButton#primary { background: @{accent}; color: @{accent_on}; border: none; border-radius: 8px;
+                      padding: 7px 18px; font-weight: 600; }
+QPushButton#primary:hover { background: @{accent_hover}; }
+QPushButton#primary:pressed { background: @{accent_pressed}; }
+QPushButton#ghost { background: @{secondary_bg}; color: @{ghost_text}; border: 1px solid @{control_border};
                     border-radius: 8px; padding: 7px 14px; }
-QPushButton#ghost:hover { background: #F7F8FA; }
-QPushButton#danger { background: #FFFFFF; color: #F53F3F; border: 1px solid #FFD6D6;
+QPushButton#ghost:hover { background: @{ghost_hover_bg}; }
+QPushButton#ghost:disabled, QPushButton#danger:disabled { color: @{text_disabled}; background: @{control_disabled_bg}; border-color: @{control_disabled_border}; }
+QLineEdit:disabled { color: @{input_disabled_text}; background: @{control_disabled_bg}; border-color: @{control_disabled_border}; }
+QPushButton#danger { background: @{secondary_bg}; color: @{danger}; border: 1px solid @{danger_border};
                      border-radius: 8px; padding: 7px 14px; }
-QPushButton#danger:hover { background: #FFF3F3; }
-QPushButton[seg="true"] { background: #F2F3F5; color: #4E5969; border: none;
+QPushButton#danger:hover { background: @{danger_hover_bg}; }
+QPushButton[seg="true"] { background: @{seg_bg}; color: @{seg_text}; border: none;
                           border-radius: 8px; padding: 7px 16px; font-size: 13px; }
-QPushButton[seg="true"]:hover { background: #E8EAEE; }
-QPushButton[seg="true"]:checked { background: #07C160; color: white; font-weight: 600; }
-QPushButton#stepBtn { background: #F2F3F5; color: #4E5969; border: none; border-radius: 14px;
+QPushButton[seg="true"]:hover { background: @{seg_hover_bg}; }
+QPushButton[seg="true"]:checked { background: @{accent}; color: @{accent_on}; font-weight: 600; }
+QPushButton#stepBtn { background: @{seg_bg}; color: @{seg_text}; border: none; border-radius: 14px;
                       font-size: 16px; font-weight: 600; }
-QPushButton#stepBtn:hover { background: #E4E7EB; }
-QPushButton#stepBtn:disabled { color: #C2C7CF; }
+QPushButton#stepBtn:hover { background: @{step_hover_bg}; }
+QPushButton#stepBtn:disabled { color: @{text_disabled}; }
 #stepValue { font-size: 15px; font-weight: 700; }
 QScrollArea { border: none; background: transparent; }
 QPushButton#titleBtn, QPushButton#titleClose {
-    background: transparent; color: #86909C; border: none; border-radius: 6px;
+    background: transparent; color: @{text_muted}; border: none; border-radius: 6px;
     font-size: 13px; padding: 0;
 }
-QPushButton#titleBtn:hover { background: #E9EBEF; color: #1F2329; }
-QPushButton#titleClose:hover { background: #F53F3F; color: #FFFFFF; }
+QPushButton#titleBtn:hover { background: @{title_hover_bg}; color: @{text}; }
+QPushButton#titleClose:hover { background: @{danger_solid}; color: @{accent_on}; }
 QSizeGrip { background: transparent; width: 16px; height: 16px; }
 #listHost { background: transparent; }
-#phraseRow { background: #F7F8FA; border-radius: 9px; }
-#phraseRow:hover { background: #F1F3F5; }
-#codePill { background: #E8F8EF; color: #07C160; border-radius: 6px; padding: 2px 8px;
+#phraseRow { background: @{phrase_bg}; border-radius: 9px; }
+#phraseRow:hover { background: @{phrase_hover_bg}; }
+#codePill { background: @{accent_soft}; color: @{accent_text}; border-radius: 6px; padding: 2px 8px;
             font-size: 12px; font-weight: 600; }
-#emptyHint { color: #A0A6AE; font-size: 12px; padding: 18px 0; }
+#emptyHint { color: @{text_faint}; font-size: 12px; padding: 18px 0; }
 #scrollHost { background: transparent; }
-#kvKey { color: #86909C; font-size: 12px; }
-#kvVal { color: #1F2329; font-size: 12px; }
-#kvSub { color: #A0A6AE; font-size: 11px; }
-QCheckBox { spacing: 7px; font-size: 13px; color: #1F2329; }
+#kvKey { color: @{text_muted}; font-size: 12px; }
+#kvVal { color: @{text}; font-size: 12px; }
+#kvSub { color: @{text_faint}; font-size: 11px; }
+QFrame#separator { background: @{separator}; border: none; }
+QCheckBox { spacing: 7px; font-size: 13px; color: @{text}; }
 QCheckBox::indicator { width: 16px; height: 16px; }
-QCheckBox:disabled { color: #A0A6AE; }
-QMessageBox { background: #FFFFFF; }
-QDialog { background: #F5F6F7; }
+QCheckBox:disabled { color: @{input_disabled_text}; }
+QDialog { background: @{window_bg}; }
+QDialog#wizard { background: @{window_bg}; border-radius: 12px; }
+QDialog#resultDialog, QDialog#lexDialog, QDialog#confirmDialog { background: @{window_bg}; border-radius: 12px; }
+#dialogTitle { font-size: 18px; font-weight: 700; }
+#dialogMsg { font-size: 13px; color: @{dialog_text}; }
+QListWidget#lexList { background: transparent; border: none; outline: none; }
+QListWidget#lexList::item { border: none; background: transparent; }
+QListWidget#lexList QScrollBar:vertical { background: transparent; width: 6px; margin: 2px 0; }
+QListWidget#lexList QScrollBar::handle:vertical { background: @{scrollbar}; border-radius: 3px; min-height: 28px; }
+QListWidget#lexList QScrollBar::add-line:vertical, QListWidget#lexList QScrollBar::sub-line:vertical { height: 0; }
+QListWidget#lexList QScrollBar::add-page:vertical, QListWidget#lexList QScrollBar::sub-page:vertical { background: transparent; }
+QPlainTextEdit#resultText { background: transparent; border: none; color: @{text};
+                            selection-background-color: @{accent}; selection-color: @{accent_on}; }
+QPlainTextEdit#resultText QScrollBar:vertical { background: transparent; width: 6px; margin: 0; }
+QPlainTextEdit#resultText QScrollBar::handle:vertical { background: @{scrollbar}; border-radius: 3px; min-height: 28px; }
+QPlainTextEdit#resultText QScrollBar::add-line:vertical, QPlainTextEdit#resultText QScrollBar::sub-line:vertical { height: 0; }
+QPlainTextEdit#resultText QScrollBar::add-page:vertical, QPlainTextEdit#resultText QScrollBar::sub-page:vertical { background: transparent; }
 #wizardTitle { font-size: 22px; font-weight: 700; }
-#wizardSub { font-size: 13px; color: #86909C; }
-#checkOk { color: #07C160; font-size: 13px; }
-#checkWarn { color: #D97706; font-size: 13px; }
-#wizardSummary { color: #4E5969; font-size: 13px; }
+#wizardSub { font-size: 13px; color: @{text_muted}; }
+#checkOk { color: @{accent}; font-size: 13px; }
+#checkWarn { color: @{warn}; font-size: 13px; }
+#wizardSummary { color: @{text_secondary}; font-size: 13px; }
+QToolTip { background: @{tooltip_bg}; color: @{tooltip_text}; border: 1px solid @{tooltip_border}; }
 """
+
+
+def build_style_sheet(dark=False):
+    """把当前（或指定深浅）主题的颜色注入样式表模板。"""
+    tokens = theme_colors(bool(dark))
+
+    def repl(match):
+        value = tokens.get(match.group(1))
+        return str(value) if value is not None else "#808080"
+
+    return _TOKEN_RE.sub(repl, STYLE_SHEET_TEMPLATE)
+
+
+def apply_app_theme(dark):
+    """给整个 Qt 应用（设置窗口/对话框/向导）应用当前主题样式。"""
+    global _APP_DARK
+    _APP_DARK = bool(dark)
+    app = QtWidgets.QApplication.instance()
+    if app is not None:
+        app.setStyleSheet(build_style_sheet(_APP_DARK))
 
 
 class HiddenScrollArea(QtWidgets.QScrollArea):
@@ -656,6 +1470,132 @@ class HiddenScrollArea(QtWidgets.QScrollArea):
                 event.accept()
                 return
         super().wheelEvent(event)
+
+
+class ResultDialog(FramedDialog):
+    """自绘结果窗口：圆角无边框、卡片式文本区，风格与设置窗口一致。"""
+
+    def __init__(self, parent, title, content, copy_label="复制全部"):
+        super().__init__(parent, title=title, object_name="resultDialog", spacing=12)
+        self.resize(640, 520)
+        self.setMinimumSize(520, 380)
+        self._content = content
+        self._copy_label = copy_label
+        self._build_ui(title)
+        self._update_round_mask()
+
+    def _build_ui(self, title):
+        lay = self.root_layout
+        self.add_header(title, self.accept)
+
+        card, cl = make_card(self, margins=(12, 10, 12, 10), spacing=0)
+        self.text = QtWidgets.QPlainTextEdit()
+        self.text.setObjectName("resultText")
+        self.text.setReadOnly(True)
+        self.text.setFrameShape(QtWidgets.QFrame.NoFrame)
+        self.text.setLineWrapMode(QtWidgets.QPlainTextEdit.WidgetWidth)
+        self.text.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        self.text.setTextInteractionFlags(
+            QtCore.Qt.TextSelectableByMouse | QtCore.Qt.TextSelectableByKeyboard)
+        self.text.setCursorWidth(0)
+        self.text.setPlainText(self._content)
+        self.text.moveCursor(QtGui.QTextCursor.Start)
+        cl.addWidget(self.text, 1)
+        lay.addWidget(card, 1)
+
+        btns = QtWidgets.QHBoxLayout()
+        btns.setSpacing(10)
+        self.btn_copy = make_button(self._copy_label, "ghost", self._on_copy)
+        btns.addWidget(self.btn_copy)
+        btns.addStretch(1)
+        self.btn_ok = make_button("关闭", "primary", self.accept)
+        self.btn_ok.setDefault(True)
+        btns.addWidget(self.btn_ok)
+        lay.addLayout(btns)
+
+    def _on_copy(self):
+        QtWidgets.QApplication.clipboard().setText(self._content)
+        self.btn_copy.setText("已复制")
+        QtCore.QTimer.singleShot(
+            1400, lambda: self.btn_copy.setText(self._copy_label) if hasattr(self, "btn_copy") else None)
+
+
+class ConfirmDialog(FramedDialog):
+    """自绘确认/提示弹窗：圆角无边框，浅/暗主题与设置窗口一致。"""
+
+    def __init__(self, parent, title, message, confirm_label="确定", danger=True, show_cancel=True):
+        super().__init__(parent, title=title, object_name="confirmDialog", spacing=12)
+        self._accepted = False
+        self._build_ui(title, message, confirm_label, danger, show_cancel)
+        self.setFixedWidth(440)
+        self.adjustSize()
+        self._update_round_mask()
+
+    def _build_ui(self, title, message, confirm_label, danger, show_cancel):
+        lay = self.root_layout
+        lay.setContentsMargins(22, 16, 22, 18)
+        self.add_header(title, self._on_cancel)
+
+        card, cl = make_card(self, margins=(16, 14, 16, 14), spacing=0)
+        msg = QtWidgets.QLabel(message)
+        msg.setObjectName("dialogMsg")
+        msg.setWordWrap(True)
+        msg.setFixedWidth(360)
+        cl.addWidget(msg)
+        lay.addWidget(card)
+
+        btns = QtWidgets.QHBoxLayout()
+        btns.setSpacing(10)
+        btns.addStretch(1)
+        if show_cancel:
+            self.btn_cancel = make_button("取消", "ghost", self._on_cancel)
+            btns.addWidget(self.btn_cancel)
+        self.btn_ok = make_button(confirm_label, "danger" if danger else "primary", self._on_ok)
+        btns.addWidget(self.btn_ok)
+        lay.addLayout(btns)
+
+    def _on_ok(self):
+        self._accepted = True
+        self.accept()
+
+    def _on_cancel(self):
+        self._accepted = False
+        self.reject()
+
+    @staticmethod
+    def ask(parent, title, message, confirm_label="确定", danger=True):
+        dlg = ConfirmDialog(parent, title, message, confirm_label=confirm_label,
+                            danger=danger, show_cancel=True)
+        dlg.exec_()
+        return dlg._accepted
+
+    @staticmethod
+    def alert(parent, title, message):
+        dlg = ConfirmDialog(parent, title, message, confirm_label="知道了",
+                            danger=False, show_cancel=False)
+        dlg.exec_()
+
+
+class LogoWidget(QtWidgets.QWidget):
+    """使用 QIcon 矢量绘制品牌图标，按设备像素比自动清晰渲染且不会被控件边界裁切。"""
+
+    def __init__(self, icon, size=38, parent=None):
+        super().__init__(parent)
+        self._icon = icon
+        self.setFixedSize(size, size)
+        self.setObjectName("appLogoImage")
+        self.setToolTip("RsType")
+        self.setAttribute(QtCore.Qt.WA_TranslucentBackground, True)
+
+    def paintEvent(self, _event):
+        if self._icon.isNull():
+            return
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
+        painter.setRenderHint(QtGui.QPainter.SmoothPixmapTransform, True)
+        # 四边各留 1px，避免抗锯齿边缘贴住控件边界看起来像被裁掉
+        rect = self.rect().adjusted(1, 1, -1, -1)
+        self._icon.paint(painter, rect, QtCore.Qt.AlignCenter, QtGui.QIcon.Normal)
 
 
 class TitleBar(QtWidgets.QWidget):
@@ -710,30 +1650,76 @@ class SettingsWindow(QtWidgets.QWidget):
         self.setWindowTitle("RsType 设置")
         self.setObjectName("root")
         self.setWindowFlags(QtCore.Qt.Window | QtCore.Qt.FramelessWindowHint)
-        self.resize(920, 640)
-        self.setMinimumSize(860, 600)
+        # 固定窗口尺寸，不随页面内容变化；按可用工作区（已包含系统 DPI 缩放后的逻辑像素）
+        # 计算，低分辨率/高缩放下等比缩小，避免超出屏幕。
+        w, h = self._fixed_window_size()
+        self.setFixedSize(w, h)
 
         self.cfg = load_settings()
         self._build_ui()
         self.title_bar = TitleBar(self)
         self.title_bar.setGeometry(0, 0, self.width(), 44)
         self.title_bar.raise_()
-        self.size_grip = QtWidgets.QSizeGrip(self)
-        self.size_grip.setFixedSize(16, 16)
-        self.size_grip.raise_()
+        self._update_round_mask()
+        self._dark_theme = False
         self._sync_from_config()
         self._refresh_phrase_list()
         self._refresh_about()
         self._refresh_learn_count()
+        # 跟随系统时监听系统深浅色切换，实时刷新设置窗口与预览
+        self._theme_watch = QtCore.QTimer(self)
+        self._theme_watch.setInterval(1000)
+        self._theme_watch.timeout.connect(self._watch_system_theme)
+        self._theme_watch.start()
+        self._update_proc = None
+        self._install_proc = None
+        if os.environ.get("RSTYPE_SKIP_AUTO_UPDATE") != "1":
+            QtCore.QTimer.singleShot(900, self._auto_check_update)
+
+    @staticmethod
+    def _fixed_window_size():
+        """固定逻辑尺寸：基准 920×640，按当前屏幕可用工作区与缩放比例收缩，不随页面内容改变。"""
+        base_w, base_h = 920, 640
+        app = QtWidgets.QApplication.instance()
+        screen = app.primaryScreen() if app is not None else None
+        if screen is None:
+            return base_w, base_h
+        avail = screen.availableGeometry()
+        aw, ah = max(1, avail.width()), max(1, avail.height())
+        # Qt 已按系统缩放率（AA_EnableHighDpiScaling）换算逻辑像素；这里只负责在小工作区等比收缩
+        scale = min(1.0, aw / 1280.0, ah / 800.0)
+        w = round(base_w * scale)
+        h = round(base_h * scale)
+        w = min(max(720, w), max(640, int(aw * 0.94)))
+        h = min(max(480, h), max(420, int(ah * 0.92)))
+        return int(w), int(h)
+
+    def _apply_dark_theme(self, dark):
+        dark = bool(dark)
+        self._dark_theme = dark
+        if hasattr(self, "preview"):
+            self.preview.dark = dark
+            self.preview.update()
+        apply_app_theme(dark)
+
+    def _watch_system_theme(self):
+        if self.cfg.get("ThemeMode", "System") != "System":
+            return
+        dark = detect_system_dark()
+        if dark != getattr(self, "_dark_theme", dark):
+            self._apply_dark_theme(dark)
+
+    def _update_round_mask(self):
+        """无边框窗口用圆角形状遮罩，避免 X11 透明背景在部分桌面产生残影。"""
+        apply_round_mask(self)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        self._update_round_mask()
         if hasattr(self, "title_bar"):
             self.title_bar.setGeometry(0, 0, self.width(), 44)
             self.title_bar.raise_()
-        if hasattr(self, "size_grip"):
-            self.size_grip.move(self.width() - 16, self.height() - 16)
-            self.size_grip.raise_()
+        self._position_status()
 
     # ---------------- UI 骨架 ----------------
     def _build_ui(self):
@@ -746,28 +1732,27 @@ class SettingsWindow(QtWidgets.QWidget):
         sidebar.setObjectName("sidebar")
         sidebar.setFixedWidth(206)
         sb = QtWidgets.QVBoxLayout(sidebar)
-        sb.setContentsMargins(16, 48, 16, 16)
+        sb.setContentsMargins(16, 14, 16, 16)
         sb.setSpacing(6)
 
         brand = QtWidgets.QHBoxLayout()
         brand.setSpacing(10)
-        logo = QtWidgets.QLabel("Rs")
-        logo.setObjectName("appLogo")
-        logo.setAlignment(QtCore.Qt.AlignCenter)
-        logo.setFixedSize(38, 38)
+        icon = app_icon()
+        if icon.isNull():
+            # 图标资源缺失时退回文字标识
+            logo = QtWidgets.QLabel("Rs")
+            logo.setObjectName("appLogo")
+            logo.setAlignment(QtCore.Qt.AlignCenter)
+            logo.setFixedSize(38, 38)
+        else:
+            logo = LogoWidget(icon, 38)
         brand.addWidget(logo)
-        bt = QtWidgets.QVBoxLayout()
-        bt.setSpacing(0)
         name = QtWidgets.QLabel("RsType")
         name.setObjectName("appName")
-        sub = QtWidgets.QLabel("输入法设置")
-        sub.setObjectName("appSub")
-        bt.addWidget(name)
-        bt.addWidget(sub)
-        brand.addLayout(bt)
+        brand.addWidget(name)
         brand.addStretch(1)
         sb.addLayout(brand)
-        sb.addSpacing(18)
+        sb.addSpacing(14)
 
         self.nav_group = QtWidgets.QButtonGroup(self)
         self.nav_group.setExclusive(True)
@@ -791,8 +1776,9 @@ class SettingsWindow(QtWidgets.QWidget):
 
         # 右侧内容
         right = QtWidgets.QWidget()
+        self._right_panel = right
         rl = QtWidgets.QVBoxLayout(right)
-        rl.setContentsMargins(28, 48, 20, 16)
+        rl.setContentsMargins(24, 16, 18, 14)
         rl.setSpacing(12)
         self.pages = QtWidgets.QStackedWidget()
         self.pages.addWidget(self._build_input_page())
@@ -803,15 +1789,14 @@ class SettingsWindow(QtWidgets.QWidget):
         self.pages.addWidget(self._build_about_page())
         rl.addWidget(self.pages, 1)
 
-        bottom = QtWidgets.QHBoxLayout()
-        self.status_label = QtWidgets.QLabel("")
+        # 状态提示浮层（不占布局高度，避免右侧底部常驻一条空白）
+        self.status_label = QtWidgets.QLabel("", right)
         self.status_label.setObjectName("status")
-        bottom.addStretch(1)
-        bottom.addWidget(self.status_label)
-        rl.addLayout(bottom)
+        self.status_label.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents, True)
+        self.status_label.hide()
         self._status_timer = QtCore.QTimer(self)
         self._status_timer.setSingleShot(True)
-        self._status_timer.timeout.connect(lambda: self.status_label.setText(""))
+        self._status_timer.timeout.connect(self.status_label.hide)
         root.addWidget(right, 1)
         QtWidgets.QApplication.instance().focusChanged.connect(self._on_focus_changed)
 
@@ -821,27 +1806,48 @@ class SettingsWindow(QtWidgets.QWidget):
         w = QtWidgets.QWidget()
         lay = QtWidgets.QVBoxLayout(w)
         lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(0)
+        lay.setSpacing(2)
         t = QtWidgets.QLabel(title)
         t.setObjectName("pageTitle")
         lay.addWidget(t)
+        if desc:
+            d = QtWidgets.QLabel(desc)
+            d.setObjectName("pageDesc")
+            d.setWordWrap(True)
+            lay.addWidget(d)
         return w, lay
 
-    def _new_page(self, title, desc):
+    def _new_page(self, title, desc=""):
         page = QtWidgets.QWidget()
         lay = QtWidgets.QVBoxLayout(page)
         lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(14)
+        lay.setSpacing(12)
         header, _hl = self._page_header(title, desc)
         lay.addWidget(header)
         return page, lay
 
+    def _scroll_page(self, title, desc=""):
+        """带页头与隐藏滚动条的统一页面骨架，返回 (page, 内容布局)。内容末尾请调用 addStretch(1)。"""
+        page = QtWidgets.QWidget()
+        outer = QtWidgets.QVBoxLayout(page)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        header, _hl = self._page_header(title, desc)
+        outer.addWidget(header)
+        outer.addSpacing(12)
+        scroll = HiddenScrollArea()
+        scroll.setWidgetResizable(True)
+        inner = QtWidgets.QWidget()
+        inner.setObjectName("scrollHost")
+        lay = QtWidgets.QVBoxLayout(inner)
+        lay.setContentsMargins(0, 0, 6, 4)
+        lay.setSpacing(12)
+        scroll.setWidget(inner)
+        outer.addWidget(scroll, 1)
+        return page, lay
+
     def _new_card(self, lay, title=None):
-        card = QtWidgets.QFrame()
-        card.setObjectName("card")
-        cl = QtWidgets.QVBoxLayout(card)
-        cl.setContentsMargins(20, 16, 20, 16)
-        cl.setSpacing(12)
+        card, cl = make_card()
         if title:
             t = QtWidgets.QLabel(title)
             t.setObjectName("cardTitle")
@@ -849,7 +1855,7 @@ class SettingsWindow(QtWidgets.QWidget):
         lay.addWidget(card)
         return cl
 
-    def _add_row(self, card_lay, title, desc, control):
+    def _add_row(self, card_lay, title, desc, control=None):
         row = QtWidgets.QHBoxLayout()
         row.setSpacing(16)
         left = QtWidgets.QVBoxLayout()
@@ -861,7 +1867,6 @@ class SettingsWindow(QtWidgets.QWidget):
             d = QtWidgets.QLabel(desc)
             d.setObjectName("rowDesc")
             d.setWordWrap(True)
-            d.setMaximumWidth(400)
             left.addWidget(d)
         row.addLayout(left, 1)
         if control is not None:
@@ -871,32 +1876,13 @@ class SettingsWindow(QtWidgets.QWidget):
 
     def _add_separator(self, card_lay):
         line = QtWidgets.QFrame()
+        line.setObjectName("separator")
         line.setFixedHeight(1)
-        line.setStyleSheet("background: #F0F1F3; border: none;")
         card_lay.addWidget(line)
 
     # ---------------- 输入页 ----------------
     def _build_input_page(self):
-        # 输入页内容较多，放进滚动区避免小窗口下各行被垂直压缩/裁切
-        page = QtWidgets.QWidget()
-        outer = QtWidgets.QVBoxLayout(page)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(0)
-        scroll = HiddenScrollArea()
-        scroll.setWidgetResizable(True)
-        inner = QtWidgets.QWidget()
-        inner.setObjectName("scrollHost")
-        lay = QtWidgets.QVBoxLayout(inner)
-        lay.setContentsMargins(0, 0, 6, 0)
-        lay.setSpacing(14)
-        header, _hl = self._page_header("输入", "候选数量、排列方向与中英文切换方式")
-        lay.addWidget(header)
-
-        cl = self._new_card(lay, "候选条")
-        self._add_separator(cl)
-        self.seg_layout = Segmented(["横排候选条", "竖排列表"])
-        self.seg_layout.changed.connect(self._on_layout)
-        self._add_row(cl, "候选排列", "", self.seg_layout)
+        page, lay = self._scroll_page("输入", "按键习惯、辅助功能与用户词频学习")
 
         cl = self._new_card(lay, "按键")
         self.seg_shift = Segmented(["左右 Shift", "仅左 Shift", "仅右 Shift", "关闭"])
@@ -906,20 +1892,6 @@ class SettingsWindow(QtWidgets.QWidget):
         self.seg_punct = Segmented(["全角标点", "半角标点"])
         self.seg_punct.changed.connect(self._on_punctuation_style)
         self._add_row(cl, "中文标点样式", "", self.seg_punct)
-        self._add_separator(cl)
-        self.edit_toggle_key = QtWidgets.QLineEdit()
-        self.edit_toggle_key.setPlaceholderText("留空只用 Shift；示例：Ctrl+Shift+Space、Alt+A、F9")
-        self.edit_toggle_key.setAttribute(QtCore.Qt.WA_InputMethodEnabled, False)
-        self.edit_toggle_key.editingFinished.connect(self._on_toggle_key_changed)
-        self._add_row(cl, "自定义切中英快捷键", "", self.edit_toggle_key)
-        self._add_separator(cl)
-        hint = QtWidgets.QLabel("· 切换中英文：单按 Shift、Ctrl+Space 或自定义快捷键\n"
-                                "· 选词 1–9 · 翻页 - = / Tab / PgUp PgDn · Esc 取消 · [ ] 取首尾字 · Ctrl+Delete 忘词\n"
-                                "· v 工具栏（数字选分类）· v=1+2*3 计算器 · Super+. 表情 · 上屏后 Tab 联想\n"
-                                "· 完整快捷键列表见左侧「快捷键」页，可搜索")
-        hint.setObjectName("hint")
-        hint.setWordWrap(True)
-        cl.addWidget(hint)
 
         cl = self._new_card(lay, "功能")
         features = [
@@ -933,8 +1905,10 @@ class SettingsWindow(QtWidgets.QWidget):
             ("ClipboardHistory", "剪贴板历史"),
         ]
         grid = QtWidgets.QGridLayout()
-        grid.setHorizontalSpacing(28)
+        grid.setHorizontalSpacing(24)
         grid.setVerticalSpacing(10)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
         self.feature_checks = {}
         for i, (key, label) in enumerate(features):
             cb = QtWidgets.QCheckBox(label)
@@ -952,14 +1926,8 @@ class SettingsWindow(QtWidgets.QWidget):
         cbl = QtWidgets.QHBoxLayout(clip_box)
         cbl.setContentsMargins(0, 0, 0, 0)
         cbl.setSpacing(10)
-        clip_tip = QtWidgets.QLabel("剪贴板历史仅保存在本机，最多 50 条，Ctrl+P 可在 v 剪贴板面板置顶；不联网、不上传。")
-        clip_tip.setObjectName("hint")
-        clip_tip.setWordWrap(True)
-        cbl.addWidget(clip_tip, 1)
-        btn_clear_clip = QtWidgets.QPushButton("清空剪贴板历史")
-        btn_clear_clip.setObjectName("danger")
-        btn_clear_clip.setCursor(QtCore.Qt.PointingHandCursor)
-        btn_clear_clip.clicked.connect(self._on_clear_clipboard)
+        cbl.addStretch(1)
+        btn_clear_clip = make_button("清空剪贴板历史", "danger", self._on_clear_clipboard)
         cbl.addWidget(btn_clear_clip)
         cl.addWidget(clip_box)
 
@@ -975,8 +1943,10 @@ class SettingsWindow(QtWidgets.QWidget):
             ("FuzzyAnAi", "an / ai"), ("FuzzyHuangWang", "huang / wang"), ("FuzzyUnIong", "un / iong"), ("FuzzyEngOng", "eng / ong"),
         ]
         fgrid = QtWidgets.QGridLayout()
-        fgrid.setHorizontalSpacing(18)
-        fgrid.setVerticalSpacing(8)
+        fgrid.setHorizontalSpacing(16)
+        fgrid.setVerticalSpacing(9)
+        for col in range(4):
+            fgrid.setColumnStretch(col, 1)
         self.fuzzy_checks = {}
         for i, (key, label) in enumerate(fuzzy_groups):
             cb = QtWidgets.QCheckBox(label)
@@ -988,47 +1958,28 @@ class SettingsWindow(QtWidgets.QWidget):
 
         cl = self._new_card(lay, "用户词频学习")
         self.lbl_learn = QtWidgets.QLabel("已学习 0 个词")
-        self.lbl_learn.setObjectName("hint")
-        box = QtWidgets.QWidget()
-        bl = QtWidgets.QHBoxLayout(box)
-        bl.setContentsMargins(0, 0, 0, 0)
-        bl.setSpacing(12)
-        bl.addWidget(self.lbl_learn)
-        btn_clear_learn = QtWidgets.QPushButton("清空学习记录")
-        btn_clear_learn.setObjectName("danger")
-        btn_clear_learn.setCursor(QtCore.Qt.PointingHandCursor)
-        btn_clear_learn.clicked.connect(self._on_clear_learning)
-        bl.addWidget(btn_clear_learn)
-        self._add_row(cl, "个人词频", "", box)
+        self.lbl_learn.setObjectName("rowDesc")
+        self.lbl_learn.setWordWrap(True)
+        cl.addWidget(self.lbl_learn)
+        row_learn = QtWidgets.QHBoxLayout()
+        row_learn.setSpacing(10)
+        row_learn.addWidget(make_button("管理个人词库…", "ghost", self._on_manage_learning))
+        row_learn.addWidget(make_button("清空学习记录", "danger", self._on_clear_learning))
+        row_learn.addStretch(1)
+        cl.addLayout(row_learn)
 
         lay.addStretch(1)
-        scroll.setWidget(inner)
-        outer.addWidget(scroll)
         return page
 
     # ---------------- 快捷键页 ----------------
     def _shortcut_groups(self):
         shift_map = {"Both": "左右 Shift", "Left": "仅左 Shift", "Right": "仅右 Shift", "Off": "已关闭"}
         shift_now = shift_map.get(self.cfg.get("ShiftToggle", "Both"), "左右 Shift")
-        toggle = self.cfg.get("ToggleKey", "").strip()
-        if toggle:
-            toggle_keys = [k.strip() for k in toggle.split("+") if k.strip()] or [toggle]
-            toggle_desc = (
-                "自定义切中英快捷键（当前："
-                + " + ".join(toggle_keys)
-                + "；可在“输入”页修改，示例：Ctrl+Shift+Space、Alt+A、F9）"
-            )
-        else:
-            toggle_keys = ["未设置"]
-            toggle_desc = "自定义切中英快捷键（当前未设置；可在“输入”页填写，如 Ctrl+Shift+Space、Alt+A、F9）"
         return [
             ("中英文与输入模式", [
                 ([["Shift"]],
-                 f"单按 Shift 切换中英文（当前：{shift_now}；可在“输入”页设为左右 / 仅左 / 仅右 / 关闭）",
+                 f"单按 Shift 切换中英文（当前：{shift_now}；可在“输入”页设为左右 / 仅左 / 仅右 / 关闭）；组合中先上屏已输入的原始字母",
                  "shift 中英 中英文 切换 英文 english"),
-                ([toggle_keys],
-                 toggle_desc,
-                 "togglekey 自定义 中英 切换 组合键 快捷键"),
                 ([["Ctrl", "Space"]],
                  "fcitx5 的输入法切换快捷键（中英文 / 输入法间切换）",
                  "ctrl space fcitx5 输入法 中英 切换 组合键"),
@@ -1120,20 +2071,7 @@ class SettingsWindow(QtWidgets.QWidget):
         return box
 
     def _build_shortcuts_page(self):
-        page = QtWidgets.QWidget()
-        outer = QtWidgets.QVBoxLayout(page)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(0)
-
-        scroll = HiddenScrollArea()
-        scroll.setWidgetResizable(True)
-        inner = QtWidgets.QWidget()
-        inner.setObjectName("scrollHost")
-        lay = QtWidgets.QVBoxLayout(inner)
-        lay.setContentsMargins(0, 0, 6, 0)
-        lay.setSpacing(14)
-        header, _hl = self._page_header("快捷键", "组合键与特色功能速查，支持搜索；常规打字与选词按键不再逐条罗列")
-        lay.addWidget(header)
+        page, lay = self._scroll_page("快捷键", "组合键与特色功能速查，支持搜索；常规打字与选词按键不再逐条罗列")
 
         bar = QtWidgets.QHBoxLayout()
         bar.setSpacing(10)
@@ -1142,24 +2080,14 @@ class SettingsWindow(QtWidgets.QWidget):
         self.edit_shortcut_search.setClearButtonEnabled(True)
         self.edit_shortcut_search.textChanged.connect(self._filter_shortcuts)
         bar.addWidget(self.edit_shortcut_search, 1)
-        btn_input = QtWidgets.QPushButton("修改按键设置")
-        btn_input.setObjectName("ghost")
-        btn_input.setCursor(QtCore.Qt.PointingHandCursor)
-        btn_input.clicked.connect(lambda: self._switch_page(0))
+        btn_input = make_button("修改按键设置", "ghost", lambda: self._switch_page(0))
         bar.addWidget(btn_input)
         lay.addLayout(bar)
-
-        quick_hint = QtWidgets.QLabel(
-            "常规按键：空格上屏当前候选、回车上屏原始字母、1–9 选词、Esc 取消、←→ 移动候选、"
-            "- = / PgUp PgDn / Tab 翻页、标点直接输出。这些通用操作不再逐条列出，下方只列组合键与特色功能键。")
-        quick_hint.setObjectName("hint")
-        quick_hint.setWordWrap(True)
-        lay.addWidget(quick_hint)
 
         self.shortcut_container = QtWidgets.QWidget()
         self.shortcut_layout = QtWidgets.QVBoxLayout(self.shortcut_container)
         self.shortcut_layout.setContentsMargins(0, 0, 0, 0)
-        self.shortcut_layout.setSpacing(14)
+        self.shortcut_layout.setSpacing(12)
         lay.addWidget(self.shortcut_container)
 
         self.shortcut_empty = QtWidgets.QLabel("没有匹配的快捷键，换个关键词试试。")
@@ -1169,8 +2097,6 @@ class SettingsWindow(QtWidgets.QWidget):
         lay.addWidget(self.shortcut_empty)
 
         lay.addStretch(1)
-        scroll.setWidget(inner)
-        outer.addWidget(scroll)
         self._shortcut_rows = []
         self._shortcut_cards = []
         self._populate_shortcuts()
@@ -1186,11 +2112,7 @@ class SettingsWindow(QtWidgets.QWidget):
         self._shortcut_cards = []
         self.cfg = load_settings()
         for title, entries in self._shortcut_groups():
-            card = QtWidgets.QFrame()
-            card.setObjectName("card")
-            cl = QtWidgets.QVBoxLayout(card)
-            cl.setContentsMargins(20, 16, 20, 16)
-            cl.setSpacing(10)
+            card, cl = make_card(margins=(20, 16, 20, 16), spacing=10)
             ct = QtWidgets.QLabel(title)
             ct.setObjectName("cardTitle")
             cl.addWidget(ct)
@@ -1239,15 +2161,16 @@ class SettingsWindow(QtWidgets.QWidget):
 
     # ---------------- 外观页 ----------------
     def _build_appearance_page(self):
-        page, lay = self._new_page("外观", "候选窗浅色 / 暗色主题；强调色固定为微信绿 #07C160")
+        page, lay = self._new_page(
+            "外观", f"候选窗浅色 / 暗色主题；强调色统一为 {color('accent')}")
 
-        cl = self._new_card(lay, "候选窗预览")
+        cl = self._new_card(lay, "主题与预览")
         self.preview = CandidatePreview()
         cl.addWidget(self.preview)
         self._add_separator(cl)
         self.seg_theme = Segmented(["跟随系统", "浅色主题", "暗色主题"])
         self.seg_theme.changed.connect(self._on_theme_changed)
-        self._add_row(cl, "主题模式", "", self.seg_theme)
+        self._add_row(cl, "主题模式", "跟随系统时会实时响应桌面深浅色切换", self.seg_theme)
         lay.addStretch(1)
         return page
 
@@ -1265,24 +2188,16 @@ class SettingsWindow(QtWidgets.QWidget):
         self.edit_code.setAttribute(QtCore.Qt.WA_InputMethodEnabled, False)
         self.edit_text = QtWidgets.QLineEdit()
         self.edit_text.setPlaceholderText("内容，如 身份证号码")
-        self.btn_add = QtWidgets.QPushButton("添加")
-        self.btn_add.setObjectName("primary")
-        self.btn_add.setCursor(QtCore.Qt.PointingHandCursor)
-        self.btn_add.clicked.connect(self._on_add_phrase)
+        self.btn_add = make_button("添加", "primary", self._on_add_phrase)
         self.edit_code.returnPressed.connect(self._on_add_phrase)
         self.edit_text.returnPressed.connect(self._on_add_phrase)
         row.addWidget(self.edit_code)
         row.addWidget(self.edit_text, 1)
         row.addWidget(self.btn_add)
         cl.addLayout(row)
-        hint = QtWidgets.QLabel("编码支持全拼、简拼或字母码（如 mail）。")
-        hint.setObjectName("hint")
-        hint.setWordWrap(True)
-        cl.addWidget(hint)
 
-        cl = self._new_card(lay)
-        list_card = lay.itemAt(lay.count() - 1).widget()
-        list_card.setSizePolicy(QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Expanding)
+        card, cl = make_card()
+        card.setSizePolicy(QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Expanding)
         head = QtWidgets.QHBoxLayout()
         t = QtWidgets.QLabel("我的常用语")
         t.setObjectName("cardTitle")
@@ -1304,45 +2219,23 @@ class SettingsWindow(QtWidgets.QWidget):
         self.phrase_layout.addStretch(1)
         self.scroll.setWidget(host)
         cl.addWidget(self.scroll, 1)
+        lay.addWidget(card, 1)
         return page
 
     # ---------------- 高级页 ----------------
     def _build_advanced_page(self):
-        page = QtWidgets.QWidget()
-        outer = QtWidgets.QVBoxLayout(page)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(0)
-
-        scroll = HiddenScrollArea()
-        scroll.setWidgetResizable(True)
-        inner = QtWidgets.QWidget()
-        inner.setObjectName("scrollHost")
-        lay = QtWidgets.QVBoxLayout(inner)
-        lay.setContentsMargins(0, 0, 6, 0)
-        lay.setSpacing(14)
-        header, _hl = self._page_header("高级", "配置备份与迁移、首次运行向导、更新检查与维护工具")
-        lay.addWidget(header)
+        page, lay = self._scroll_page("高级", "配置备份、首次向导、自动更新与维护工具")
 
         # 配置导入导出
         cl = self._new_card(lay, "配置备份与迁移")
-        hint = QtWidgets.QLabel("导出设置、常用语和用户词频为 JSON 备份；导入会覆盖当前配置并重新加载输入法。")
-        hint.setObjectName("hint")
-        hint.setWordWrap(True)
-        cl.addWidget(hint)
         self.chk_export_learning = QtWidgets.QCheckBox("导出时包含用户词频学习记录")
         self.chk_export_learning.setChecked(True)
         self.chk_export_learning.setCursor(QtCore.Qt.PointingHandCursor)
         cl.addWidget(self.chk_export_learning)
         btns = QtWidgets.QHBoxLayout()
         btns.setSpacing(10)
-        self.btn_export_cfg = QtWidgets.QPushButton("导出配置…")
-        self.btn_export_cfg.setObjectName("primary")
-        self.btn_export_cfg.setCursor(QtCore.Qt.PointingHandCursor)
-        self.btn_export_cfg.clicked.connect(self._on_export_config)
-        self.btn_import_cfg = QtWidgets.QPushButton("导入配置…")
-        self.btn_import_cfg.setObjectName("ghost")
-        self.btn_import_cfg.setCursor(QtCore.Qt.PointingHandCursor)
-        self.btn_import_cfg.clicked.connect(self._on_import_config)
+        self.btn_export_cfg = make_button("导出配置…", "primary", self._on_export_config)
+        self.btn_import_cfg = make_button("导入配置…", "ghost", self._on_import_config)
         btns.addWidget(self.btn_export_cfg)
         btns.addWidget(self.btn_import_cfg)
         btns.addStretch(1)
@@ -1353,48 +2246,39 @@ class SettingsWindow(QtWidgets.QWidget):
         cl.addWidget(self.lbl_backup_status)
 
         # 首次运行向导
-        cl = self._new_card(lay, "首次运行向导")
-        hint = QtWidgets.QLabel("重新打开首次运行向导，可快速检查环境、选择主题与基础输入选项，并加入 fcitx5 输入法列表。")
-        hint.setObjectName("hint")
-        hint.setWordWrap(True)
-        cl.addWidget(hint)
-        btn_wiz = QtWidgets.QPushButton("打开首次运行向导")
-        btn_wiz.setObjectName("ghost")
-        btn_wiz.setCursor(QtCore.Qt.PointingHandCursor)
-        btn_wiz.clicked.connect(self._on_open_wizard)
-        row_wiz = QtWidgets.QHBoxLayout()
-        row_wiz.addWidget(btn_wiz)
-        row_wiz.addStretch(1)
-        cl.addLayout(row_wiz)
+        cl = self._new_card(lay)
+        btn_wiz = make_button("打开首次运行向导", "ghost", self._on_open_wizard)
+        self._add_row(cl, "首次运行向导", "重新检查运行环境，并快速设置主题、候选排列等基础偏好", btn_wiz)
 
-        # 更新检查
-        cl = self._new_card(lay, "软件更新")
-        hint = QtWidgets.QLabel("自动更新默认关闭：仅保留手动检查与提示，不会后台下载或静默安装。检查更新需要关闭单机模式并配置 UpdateUrl。")
-        hint.setObjectName("hint")
-        hint.setWordWrap(True)
-        cl.addWidget(hint)
-        self.chk_check_update = QtWidgets.QCheckBox("允许检查更新（CheckUpdate）")
+        # 自动更新
+        cl = self._new_card(lay, "自动更新")
+        self.chk_check_update = QtWidgets.QCheckBox("有新版本时在后台检查并提醒")
         self.chk_check_update.setCursor(QtCore.Qt.PointingHandCursor)
         self.chk_check_update.stateChanged.connect(
             lambda st: self._on_toggle_flag("CheckUpdate", st))
-        self._add_row(cl, "更新检查", "", self.chk_check_update)
-        self.edit_update_url = QtWidgets.QLineEdit()
-        self.edit_update_url.setPlaceholderText("更新清单地址，例如 https://example.com/rstype/update.json（留空则禁用在线检查）")
-        self.edit_update_url.setAttribute(QtCore.Qt.WA_InputMethodEnabled, False)
-        self.edit_update_url.editingFinished.connect(self._on_update_url_changed)
-        self._add_row(cl, "UpdateUrl", "", self.edit_update_url)
+        cl.addWidget(self.chk_check_update)
+        lbl_update_desc = QtWidgets.QLabel("后台每天检查一次，发现新版本时提醒你确认；不会自动安装。")
+        lbl_update_desc.setObjectName("rowDesc")
+        lbl_update_desc.setWordWrap(True)
+        cl.addWidget(lbl_update_desc)
+        self._add_separator(cl)
         row_upd = QtWidgets.QHBoxLayout()
         row_upd.setSpacing(10)
-        self.btn_check_update = QtWidgets.QPushButton("立即检查更新")
-        self.btn_check_update.setObjectName("ghost")
-        self.btn_check_update.setCursor(QtCore.Qt.PointingHandCursor)
-        self.btn_check_update.clicked.connect(self._on_check_update)
+        self.btn_check_update = make_button("检查更新", "ghost", self._on_check_update)
+        self.btn_install_update = make_button("下载并安装", "primary", self._on_install_update)
+        self.btn_install_update.setVisible(False)
+        row_upd.addWidget(self.btn_check_update)
+        row_upd.addWidget(self.btn_install_update)
+        row_upd.addStretch(1)
+        cl.addLayout(row_upd)
         self.lbl_update_status = QtWidgets.QLabel("")
         self.lbl_update_status.setObjectName("hint")
         self.lbl_update_status.setWordWrap(True)
-        row_upd.addWidget(self.btn_check_update)
-        row_upd.addWidget(self.lbl_update_status, 1)
-        cl.addLayout(row_upd)
+        cl.addWidget(self.lbl_update_status)
+        lbl_update_source = QtWidgets.QLabel("更新源：内置 GitHub Releases，无需配置")
+        lbl_update_source.setObjectName("hint")
+        lbl_update_source.setWordWrap(True)
+        cl.addWidget(lbl_update_source)
 
         # 维护工具
         cl = self._new_card(lay, "维护工具")
@@ -1407,49 +2291,23 @@ class SettingsWindow(QtWidgets.QWidget):
         row_tools = QtWidgets.QHBoxLayout()
         row_tools.setSpacing(10)
         for label, slot in tools:
-            b = QtWidgets.QPushButton(label)
-            b.setObjectName("danger" if label == "恢复默认设置" else "ghost")
-            b.setCursor(QtCore.Qt.PointingHandCursor)
-            b.clicked.connect(slot)
+            b = make_button(label, "danger" if label == "恢复默认设置" else "ghost", slot)
             row_tools.addWidget(b)
         row_tools.addStretch(1)
         cl.addLayout(row_tools)
-        hint = QtWidgets.QLabel("恢复默认设置只重置本应用管理的配置键并同步主题；不会删除常用语、用户词频与剪贴板历史。")
-        hint.setObjectName("hint")
-        hint.setWordWrap(True)
-        cl.addWidget(hint)
 
         lay.addStretch(1)
-        scroll.setWidget(inner)
-        outer.addWidget(scroll)
         return page
 
     # ---------------- 关于页 ----------------
     def _build_about_page(self):
-        page = QtWidgets.QWidget()
-        outer = QtWidgets.QVBoxLayout(page)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(0)
-
-        scroll = HiddenScrollArea()
-        scroll.setWidgetResizable(True)
-        inner = QtWidgets.QWidget()
-        inner.setObjectName("scrollHost")
-        lay = QtWidgets.QVBoxLayout(inner)
-        lay.setContentsMargins(0, 0, 6, 0)
-        lay.setSpacing(14)
-        header, _hl = self._page_header("关于", "RsType —— 像微信输入法一样顺手、安静的 Linux 中文输入法")
-        lay.addWidget(header)
+        page, lay = self._scroll_page("关于", "版本信息、文件位置与开源许可")
 
         cl = self._new_card(lay, "RsType")
-        intro = QtWidgets.QLabel("本地优先、默认不联网、无账号、无广告的 fcitx5 + Rust 拼音输入法。")
-        intro.setObjectName("hint")
-        intro.setWordWrap(True)
-        cl.addWidget(intro)
         kv = QtWidgets.QHBoxLayout()
         kv.addWidget(self._kv("当前版本", f"v{__version__}"))
-        kv.addSpacing(28)
-        kv.addWidget(self._kv("引擎 ABI", "v2"))
+        kv.addSpacing(32)
+        kv.addWidget(self._kv("引擎 ABI", "v3"))
         kv.addStretch(1)
         cl.addLayout(kv)
 
@@ -1475,27 +2333,22 @@ class SettingsWindow(QtWidgets.QWidget):
             row.addLayout(col, 1)
             cl.addLayout(row)
             self.about_rows[key] = (v, sub)
-
+        self._add_separator(cl)
         btns = QtWidgets.QHBoxLayout()
         btns.setSpacing(10)
-        btn_cfg = QtWidgets.QPushButton("打开配置目录")
-        btn_cfg.setObjectName("ghost")
-        btn_cfg.setCursor(QtCore.Qt.PointingHandCursor)
-        btn_cfg.clicked.connect(lambda: self._open_path(config_dir() / "fcitx5" / "conf"))
-        btn_data = QtWidgets.QPushButton("打开数据目录")
-        btn_data.setObjectName("ghost")
-        btn_data.setCursor(QtCore.Qt.PointingHandCursor)
-        btn_data.clicked.connect(lambda: self._open_path(data_dir()))
+        btn_cfg = make_button("打开配置目录", "ghost",
+                              lambda: self._open_path(config_dir() / "rstype"))
+        btn_data = make_button("打开数据目录", "ghost", lambda: self._open_path(data_dir()))
         btns.addWidget(btn_cfg)
         btns.addWidget(btn_data)
         btns.addStretch(1)
-        lay.addLayout(btns)
+        cl.addLayout(btns)
 
-        cl = self._new_card(lay, "单机与隐私")
-        self.chk_offline = QtWidgets.QCheckBox("单机模式（关闭所有联网能力）")
-        self.chk_offline.setCursor(QtCore.Qt.PointingHandCursor)
-        self.chk_offline.stateChanged.connect(self._on_offline_mode_changed)
-        self._add_row(cl, "不联网", "", self.chk_offline)
+        cl = self._new_card(lay, "隐私")
+        priv = QtWidgets.QLabel("输入内容只在本机处理，不上传、不需要账号；只有「自动更新」会按更新源地址发起检查/下载请求，可在「高级 → 自动更新」关闭。")
+        priv.setObjectName("hint")
+        priv.setWordWrap(True)
+        cl.addWidget(priv)
 
         cl = self._new_card(lay, "开源与致谢")
         lic = QtWidgets.QLabel("代码以 MIT OR Apache-2.0 双许可发布；词库基于 rime-ice（雾凇拼音），"
@@ -1504,9 +2357,6 @@ class SettingsWindow(QtWidgets.QWidget):
         lic.setWordWrap(True)
         cl.addWidget(lic)
         lay.addStretch(1)
-
-        scroll.setWidget(inner)
-        outer.addWidget(scroll)
         return page
 
     def _kv(self, k, v):
@@ -1543,30 +2393,33 @@ class SettingsWindow(QtWidgets.QWidget):
         elif idx == 5:
             self._refresh_about()
 
+    def _position_status(self):
+        if not hasattr(self, "status_label") or not hasattr(self, "_right_panel"):
+            return
+        self.status_label.adjustSize()
+        x = max(12, self._right_panel.width() - self.status_label.width() - 22)
+        y = max(12, self._right_panel.height() - self.status_label.height() - 14)
+        self.status_label.move(x, y)
+
     def _toast(self, msg):
         self.status_label.setText(msg)
+        self._position_status()
+        self.status_label.show()
+        self.status_label.raise_()
         self._status_timer.start(2600)
 
     def _sync_from_config(self):
-
-        layout = 0 if self.cfg.get("CandidateLayout", "Horizontal") != "Vertical" else 1
-        self.seg_layout.set_current(layout)
 
         # blocked signals until connections are attached lazily: set current is enough
         shift_map = {"Both": 0, "Left": 1, "Right": 2, "Off": 3}
         self.seg_shift.set_current(shift_map.get(self.cfg.get("ShiftToggle", "Both"), 0))
         self.seg_punct.set_current(1 if self.cfg.get("PunctuationStyle", "Fullwidth") == "Halfwidth" else 0)
-        self.edit_toggle_key.setText(self.cfg.get("ToggleKey", ""))
         if hasattr(self, "shortcut_layout"):
             self._refresh_shortcuts()
 
         mode = self.cfg.get("ThemeMode", "System")
         if mode not in ("System", "Light", "Dark"):
             mode = "System"
-        if hasattr(self, "chk_offline"):
-            self.chk_offline.blockSignals(True)
-            self.chk_offline.setChecked(self.cfg.get("OfflineMode", "True") != "False")
-            self.chk_offline.blockSignals(False)
         for group_name in ("feature_checks", "fuzzy_checks"):
             checks = getattr(self, group_name, {})
             for key, cb in checks.items():
@@ -1595,12 +2448,18 @@ class SettingsWindow(QtWidgets.QWidget):
             dark = mode == "Dark"
             theme_idx = 2 if dark else 1
         self.seg_theme.set_current(theme_idx)
-        self.preview.dark = dark
-        self.preview.update()
+        self._apply_dark_theme(dark)
 
     def _refresh_learn_count(self):
         n = count_learned_words()
-        self.lbl_learn.setText(f"已学习 {n} 个词" if n > 0 else "还没有学习记录")
+        p = count_pending_words()
+        if n > 0 or p > 0:
+            txt = f"已学习 {n} 个词"
+            if p > 0:
+                txt += f"（{p} 个新词待再次确认）"
+            self.lbl_learn.setText(txt)
+        else:
+            self.lbl_learn.setText("还没有学习记录")
 
     def _refresh_phrase_list(self):
         while self.phrase_layout.count():
@@ -1638,12 +2497,16 @@ class SettingsWindow(QtWidgets.QWidget):
         lay.setSpacing(10)
         pill = QtWidgets.QLabel(code)
         pill.setObjectName("codePill")
+        pill.setMaximumWidth(190)
+        pill.setToolTip(code)
         txt = QtWidgets.QLabel(text)
         txt.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
         txt.setWordWrap(True)
+        txt.setMinimumWidth(0)
         del_btn = QtWidgets.QPushButton("删除")
         del_btn.setObjectName("danger")
-        del_btn.setFixedHeight(26)
+        del_btn.setFixedSize(64, 30)
+        del_btn.setStyleSheet("padding: 0 12px;")
         del_btn.setCursor(QtCore.Qt.PointingHandCursor)
         del_btn.clicked.connect(lambda _c, i=idx: self._on_delete_phrase(i))
         lay.addWidget(pill)
@@ -1652,55 +2515,30 @@ class SettingsWindow(QtWidgets.QWidget):
         return row
 
     # ----- 回调 -----
-    def _on_layout(self, idx):
-        val = "Vertical" if idx == 1 else "Horizontal"
-        self.cfg["CandidateLayout"] = val
-        write_ini_keys(rstype_conf_path(), {"CandidateLayout": val})
-        reload_addon("rstype")
-        self._toast("已保存并生效")
-
     def _on_shift_toggle(self, idx):
         val = {0: "Both", 1: "Left", 2: "Right", 3: "Off"}.get(idx, "Both")
         self.cfg["ShiftToggle"] = val
         write_ini_keys(rstype_conf_path(), {"ShiftToggle": val})
         reload_addon("rstype")
-        self._toast("已保存并生效")
 
     def _on_punctuation_style(self, idx):
         val = "Halfwidth" if idx == 1 else "Fullwidth"
         self.cfg["PunctuationStyle"] = val
         write_ini_keys(rstype_conf_path(), {"PunctuationStyle": val})
         reload_addon("rstype")
-        self._toast("已保存并生效")
-
-    def _on_toggle_key_changed(self):
-        val = self.edit_toggle_key.text().strip()
-        if val == self.cfg.get("ToggleKey", ""):
-            return
-        self.cfg["ToggleKey"] = val
-        write_ini_keys(rstype_conf_path(), {"ToggleKey": val})
-        reload_addon("rstype")
-        self._toast("已保存自定义快捷键" if val else "已清空自定义快捷键")
-
-    def _on_offline_mode_changed(self, state):
-        val = "True" if state == QtCore.Qt.Checked else "False"
-        self.cfg["OfflineMode"] = val
-        write_ini_keys(rstype_conf_path(), {"OfflineMode": val})
-        reload_addon("rstype")
-        self._toast("已保存单机模式设置")
 
     def _on_toggle_flag(self, key, state):
         val = "True" if state == QtCore.Qt.Checked else "False"
         self.cfg[key] = val
         write_ini_keys(rstype_conf_path(), {key: val})
         reload_addon("rstype")
-        self._toast("已保存并生效")
+        if key == "CheckUpdate" and hasattr(self, "lbl_update_status"):
+            self._show_update_state(load_valid_update_state())
 
     def _on_clipboard_retention(self, value):
         self.cfg["ClipboardRetentionDays"] = str(value)
         write_ini_keys(rstype_conf_path(), {"ClipboardRetentionDays": str(value)})
         reload_addon("rstype")
-        self._toast(f"剪贴板保留 {value} 天")
 
     def _on_clear_clipboard(self):
         path = data_dir() / "clipboard.tsv"
@@ -1722,30 +2560,38 @@ class SettingsWindow(QtWidgets.QWidget):
         for cb in self.fuzzy_checks.values():
             cb.setEnabled(state == QtCore.Qt.Checked)
         reload_addon("rstype")
-        self._toast("已保存并生效")
 
     def _on_theme_changed(self, idx):
         mode = {0: "System", 1: "Light", 2: "Dark"}.get(idx, "System")
         self.cfg["ThemeMode"] = mode
         write_ini_keys(rstype_conf_path(), {"ThemeMode": mode})
         dark = apply_theme_mode(mode)
-        self.preview.dark = dark
-        self.preview.update()
+        self._apply_dark_theme(dark)
         reload_addon("classicui")
-        self._toast("已保存并生效")
+
+    def _on_manage_learning(self):
+        dlg = UserLexiconDialog(self, on_changed=self._on_user_lexicon_changed)
+        dlg.exec_()
+        self._refresh_learn_count()
+        self._refresh_about()
+
+    def _on_user_lexicon_changed(self):
+        self._refresh_learn_count()
+        self._refresh_about()
 
     def _on_clear_learning(self):
         n = count_learned_words()
-        if n == 0:
+        p = count_pending_words()
+        if n == 0 and p == 0:
             self._toast("没有学习记录需要清空")
             return
-        ret = QtWidgets.QMessageBox.question(
+        extra = f"（另有 {p} 个待确认新词）" if p else ""
+        ok = ConfirmDialog.ask(
             self, "清空学习记录",
-            f"已学习 {n} 个词，清空后这些词会回到默认词频，确定继续？",
-            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
-            QtWidgets.QMessageBox.No,
+            f"已学习 {n} 个词{extra}，清空后这些词会回到默认词频，确定继续？",
+            confirm_label="清空",
         )
-        if ret != QtWidgets.QMessageBox.Yes:
+        if not ok:
             return
         try:
             user_model_path().unlink()
@@ -1801,12 +2647,10 @@ class SettingsWindow(QtWidgets.QWidget):
         self.cfg = load_settings()
         if hasattr(self, "chk_check_update"):
             self.chk_check_update.blockSignals(True)
-            self.chk_check_update.setChecked(self.cfg.get("CheckUpdate", "False") != "False")
+            self.chk_check_update.setChecked(self.cfg.get("CheckUpdate", "True") != "False")
             self.chk_check_update.blockSignals(False)
-        if hasattr(self, "edit_update_url"):
-            self.edit_update_url.blockSignals(True)
-            self.edit_update_url.setText(self.cfg.get("UpdateUrl", ""))
-            self.edit_update_url.blockSignals(False)
+        if hasattr(self, "lbl_update_status"):
+            self._show_update_state(load_valid_update_state())
 
     def _rstype_config_bin(self):
         exe_dir = Path(sys.argv[0]).resolve().parent if sys.argv and sys.argv[0] else None
@@ -1852,13 +2696,12 @@ class SettingsWindow(QtWidgets.QWidget):
         self._import_config_path(path)
 
     def _import_config_path(self, path):
-        ret = QtWidgets.QMessageBox.question(
+        ok = ConfirmDialog.ask(
             self, "导入配置",
             "导入会覆盖当前设置、常用语和备份中包含的用户词频学习记录（原文件会保留 .bak 备份），确定继续？",
-            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
-            QtWidgets.QMessageBox.No,
+            confirm_label="导入并覆盖",
         )
-        if ret != QtWidgets.QMessageBox.Yes:
+        if not ok:
             return
         try:
             info = import_config_bundle(path)
@@ -1886,57 +2729,222 @@ class SettingsWindow(QtWidgets.QWidget):
         self._refresh_about()
         self._refresh_advanced()
 
-    def _on_update_url_changed(self):
-        val = self.edit_update_url.text().strip()
-        if val == self.cfg.get("UpdateUrl", ""):
+    def _show_update_state(self, data, status=None):
+        """根据更新检查结果/缓存刷新更新卡片的状态文字与「下载并安装」按钮。"""
+        if not hasattr(self, "lbl_update_status"):
             return
-        self.cfg["UpdateUrl"] = val
+        data = data or {}
+        cur = data.get("current") or __version__
+        err = (data.get("error") or "").strip()
+        ver = (data.get("version") or "").strip()
+        btn = getattr(self, "btn_install_update", None)
+
+        def hide_btn():
+            if btn is not None:
+                btn.setVisible(False)
+
+        if status in ("skipped", "not_due"):
+            return
+        cfg_enabled = self.cfg.get("CheckUpdate", "True") != "False"
+        if status == "disabled" or (status is None and not cfg_enabled):
+            self.lbl_update_status.setText(f"当前版本 v{cur} · 自动更新已关闭")
+            hide_btn()
+            return
+        if status == "no_source":
+            self.lbl_update_status.setText(f"当前版本 v{cur} · 开发版本暂未发布更新源")
+            hide_btn()
+            return
+        if status is None and not data:
+            # 没有可用的更新缓存：区分「从未检查」与「上次检查已是最新」（忽略本地测试源残留）
+            raw = load_update_state()
+            raw_src = str(raw.get("source") or "").strip()
+            if raw.get("last_success") and raw_src.startswith(("http://", "https://")):
+                self.lbl_update_status.setText(f"当前版本 v{cur} · 已是最新版本")
+            else:
+                self.lbl_update_status.setText(f"当前版本 v{cur} · 尚未检查更新")
+            hide_btn()
+            return
+        if err:
+            self.lbl_update_status.setText(f"当前版本 v{cur} · 检查失败：{err}")
+            hide_btn()
+            return
+        if ver and is_newer_version(ver, cur):
+            notes = (data.get("notes") or "").strip().replace("\n", " ")
+            if len(notes) > 60:
+                notes = notes[:60] + "…"
+            txt = f"发现新版本 v{ver}（当前 v{cur}）"
+            if notes:
+                txt += f" · {notes}"
+            self.lbl_update_status.setText(txt)
+            if btn is not None:
+                btn.setText("下载并安装")
+                btn.setEnabled(True)
+                btn.setVisible(True)
+        elif status == "up_to_date" or ver or data.get("last_success"):
+            # 缓存记录的版本已不高于当前版本：按无更新处理
+            self.lbl_update_status.setText(f"当前版本 v{cur} · 已是最新版本")
+            hide_btn()
+        else:
+            self.lbl_update_status.setText(f"当前版本 v{cur} · 尚未检查更新")
+            hide_btn()
+
+    def _parse_update_json(self, out):
+        for line in reversed((out or "").strip().splitlines()):
+            line = line.strip()
+            if line.startswith("{") and line.endswith("}"):
+                try:
+                    data = json.loads(line)
+                    if isinstance(data, dict) and "status" in data:
+                        return data
+                except ValueError:
+                    pass
+        return None
+
+    def _update_result_text(self, data):
+        cur = data.get("current") or __version__
+        status = data.get("status")
+        if status == "error":
+            return f"检查更新失败：{data.get('error', '未知错误')}"
+        if status == "no_source":
+            return ("当前为开发版本，尚未配置内置更新源；发布后默认从 GitHub Releases 检查更新，无需手动配置。")
+        if status == "update_available":
+            lines = [
+                f"当前版本：v{cur}    最新版本：v{data.get('version', '')}",
+            ]
+            if data.get("published_at"):
+                lines.append(f"发布时间：{data['published_at']}")
+            if data.get("notes"):
+                lines.append(f"\n更新说明：\n{data['notes']}")
+            lines.append("\n点击「下载并安装」可自动下载并校验 SHA256，再通过系统授权安装。")
+            if data.get("url"):
+                lines.append(f"下载地址：{data['url']}")
+            if data.get("sha256"):
+                lines.append(f"SHA256：{data['sha256']}")
+            return "\n".join(lines)
+        return f"当前版本：v{cur}\n已是最新版本。"
+
+    def _auto_check_update(self):
+        """设置窗口打开后后台检查更新：每天最多一次，失败约 1 小时后重试（不阻塞输入）。"""
+        if os.environ.get("RSTYPE_NO_UPDATE_CHECK") in ("1", "true", "True"):
+            return
         try:
-            write_ini_keys(rstype_conf_path(), {"UpdateUrl": val})
-        except OSError as e:
-            self._toast(f"保存失败：{e}")
+            cfg = load_settings()
+        except Exception:
             return
-        self._toast("更新源已保存")
+        if cfg.get("CheckUpdate", "True") == "False":
+            return
+        if self._update_proc is not None:
+            return
+        exe = self._rstype_config_bin()
+        if exe is None:
+            return
+        self.lbl_update_status.setText(f"当前版本 v{__version__} · 正在后台检查更新…")
+        proc = QtCore.QProcess(self)
+        proc.finished.connect(self._on_auto_check_finished)
+        self._update_proc = proc
+        proc.start(str(exe), ["check-update", "--auto", "--json"])
+
+    def _on_auto_check_finished(self, code, _status):
+        proc = self._update_proc
+        self._update_proc = None
+        if proc is None:
+            return
+        out = bytes(proc.readAllStandardOutput()).decode("utf-8", "replace").strip()
+        data = self._parse_update_json(out)
+        if data is not None:
+            self._show_update_state(data, data.get("status"))
+        elif code != 0:
+            err = bytes(proc.readAllStandardError()).decode("utf-8", "replace").strip()
+            if err:
+                self.lbl_update_status.setText(f"当前版本 v{__version__} · 自动检查失败：{err}")
 
     def _on_check_update(self):
-        if self.cfg.get("OfflineMode", "True") != "False":
-            self.lbl_update_status.setText("单机模式已开启：请先在“关于”页关闭单机模式后再检查更新")
-            return
-        self.lbl_update_status.setText("正在检查更新…")
+        self.lbl_update_status.setText(f"当前版本 v{__version__} · 正在检查更新…")
         QtWidgets.QApplication.processEvents()
-        ok, out, err = self._run_config_cmd(["check-update"])
-        text = out or err or ("检查完成" if ok else "检查失败")
-        self.lbl_update_status.setText(text.replace("\n", "  "))
-        if err and not ok:
-            QtWidgets.QMessageBox.information(self, "检查更新", text)
-        elif out:
-            QtWidgets.QMessageBox.information(self, "检查更新", out)
+        ok, out, err = self._run_config_cmd(["check-update", "--json"], timeout=20)
+        data = self._parse_update_json(out)
+        if data is not None:
+            self._show_update_state(data, data.get("status"))
+            text = self._update_result_text(data)
+        else:
+            text = (out or err or ("检查完成" if ok else "检查失败")).strip()
+            self.lbl_update_status.setText(text.replace("\n", " "))
+        ResultDialog(self, "检查更新", text).exec_()
+
+    def _on_install_update(self):
+        state = load_valid_update_state()
+        ver = (state.get("version") or "").strip()
+        if not ver:
+            self._toast("当前没有可用更新，请先检查更新")
+            self._show_update_state(state)
+            return
+        ok = ConfirmDialog.ask(
+            self, "下载并安装更新",
+            f"将下载 RsType v{ver} 更新包，校验 SHA256 后通过系统授权安装（需要管理员密码，安装后会重启 fcitx5）。确定继续？",
+            confirm_label="下载并安装",
+            danger=False,
+        )
+        if not ok:
+            return
+        exe = self._rstype_config_bin()
+        if exe is None:
+            ResultDialog(self, "更新失败", "找不到 rstype-config 命令").exec_()
+            return
+        if self._install_proc is not None:
+            return
+        self.btn_install_update.setEnabled(False)
+        self.btn_install_update.setText("正在更新…")
+        self.lbl_update_status.setText(f"正在下载并安装 v{ver}，如弹出管理员授权窗口请确认…")
+        proc = QtCore.QProcess(self)
+        proc.finished.connect(lambda code, _st: self._on_install_finished(code, ver))
+        self._install_proc = proc
+        proc.start(str(exe), ["update", "--install"])
+
+    def _on_install_finished(self, code, ver):
+        proc = self._install_proc
+        self._install_proc = None
+        out = bytes(proc.readAllStandardOutput()).decode("utf-8", "replace").strip() if proc else ""
+        err = bytes(proc.readAllStandardError()).decode("utf-8", "replace").strip() if proc else ""
+        if hasattr(self, "btn_install_update"):
+            self.btn_install_update.setEnabled(True)
+            self.btn_install_update.setText("下载并安装")
+        if code == 0:
+            if hasattr(self, "btn_install_update"):
+                self.btn_install_update.setVisible(False)
+            self.lbl_update_status.setText(f"当前版本 v{__version__} · 已安装更新 v{ver}")
+            ResultDialog(self, "更新完成", out or f"已安装 RsType v{ver}。").exec_()
+        else:
+            text = "\n".join(x for x in (out, err) if x).strip() or "更新失败"
+            last = text.splitlines()[-1][:90]
+            self.lbl_update_status.setText(f"当前版本 v{__version__} · 更新失败：{last}")
+            ResultDialog(self, "更新失败", text).exec_()
 
     def _on_run_doctor(self):
         ok, out, err = self._run_config_cmd(["doctor"], timeout=20)
-        QtWidgets.QMessageBox.information(self, "环境自检", (out or err or "自检无输出")[:6000])
+        content = (out or err or "自检无输出")[:6000]
+        ResultDialog(self, "环境自检", content).exec_()
 
     def _on_export_logs(self):
         ok, out, err = self._run_config_cmd(["logs"], timeout=20)
         msg = out or err or "导出失败"
         self._toast("诊断日志已导出")
-        QtWidgets.QMessageBox.information(self, "导出诊断日志", msg)
+        ResultDialog(self, "导出诊断日志", msg).exec_()
 
     def _on_reload_addons(self):
         ok, out, err = self._run_config_cmd(["reload"], timeout=10)
         self._toast("输入法配置已重新加载" if ok else "重新加载失败")
 
     def _on_reset_defaults(self):
-        ret = QtWidgets.QMessageBox.question(
+        ok = ConfirmDialog.ask(
             self, "恢复默认设置",
             "将把 RsType 的配置项恢复为默认值（主题按跟随系统重新同步），不会删除常用语、学习记录和剪贴板历史。确定继续？",
-            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
-            QtWidgets.QMessageBox.No,
+            confirm_label="恢复默认",
         )
-        if ret != QtWidgets.QMessageBox.Yes:
+        if not ok:
             return
         try:
             write_ini_keys(rstype_conf_path(), dict(DEFAULT_RSTYPE))
+            remove_ini_keys(rstype_conf_path(), OBSOLETE_RSTYPE_KEYS)
         except OSError as e:
             self._toast(f"恢复失败：{e}")
             return
@@ -1970,7 +2978,11 @@ class SettingsWindow(QtWidgets.QWidget):
         n_phrases = len(load_phrases())
         set_row("phrases", str(pp), f"{n_phrases} 条")
         up = user_model_path()
-        set_row("user", str(up), f"已学习 {count_learned_words()} 个词")
+        pending_n = count_pending_words()
+        about_txt = f"已学习 {count_learned_words()} 个词"
+        if pending_n:
+            about_txt += f"，{pending_n} 个待确认"
+        set_row("user", str(up), about_txt)
 
     def _open_path(self, path):
         path = Path(path)
@@ -1978,44 +2990,43 @@ class SettingsWindow(QtWidgets.QWidget):
         QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(path)))
 
 
-class FirstRunWizard(QtWidgets.QDialog):
+class FirstRunWizard(FramedDialog):
     """首次运行向导：环境检查 → 基础偏好 → 完成并加入 fcitx5 输入法列表。"""
 
     def __init__(self, parent=None, reopened=False):
-        super().__init__(parent)
-        self.setWindowTitle("RsType 首次运行向导")
-        self.setObjectName("wizard")
-        self.setWindowFlags(QtCore.Qt.Dialog | QtCore.Qt.FramelessWindowHint)
-        self.setModal(True)
+        self.reopened = reopened
+        super().__init__(
+            parent,
+            title="RsType 设置向导" if reopened else "RsType 首次运行向导",
+            object_name="wizard",
+            spacing=14,
+        )
         self.resize(640, 520)
         self.setMinimumSize(620, 500)
+        self.root_layout.setContentsMargins(28, 24, 28, 20)
         self.cfg = load_settings()
-        self.reopened = reopened
         self._build_ui()
         self._sync_values()
+        self._update_round_mask()
 
     def _build_ui(self):
-        root = QtWidgets.QVBoxLayout(self)
-        root.setContentsMargins(28, 24, 28, 20)
-        root.setSpacing(14)
+        root = self.root_layout
 
         head = QtWidgets.QHBoxLayout()
         title_col = QtWidgets.QVBoxLayout()
         title_col.setSpacing(4)
-        t = QtWidgets.QLabel("欢迎使用 RsType 输入法")
+        t = QtWidgets.QLabel("调整 RsType 基础设置" if self.reopened else "欢迎使用 RsType 输入法")
         t.setObjectName("wizardTitle")
-        sub = QtWidgets.QLabel("几步完成基础设置：本地词库、无需联网、按你的习惯开始打字。")
+        sub = QtWidgets.QLabel(
+            "修改主题、标点与 Shift 切换，完成后立即生效。" if self.reopened
+            else "几步完成基础设置：本地词库、无需账号、按你的习惯开始打字。"
+        )
         sub.setObjectName("wizardSub")
         sub.setWordWrap(True)
         title_col.addWidget(t)
         title_col.addWidget(sub)
         head.addLayout(title_col, 1)
-        btn_close = QtWidgets.QPushButton("✕")
-        btn_close.setObjectName("titleClose")
-        btn_close.setFixedSize(28, 28)
-        btn_close.setCursor(QtCore.Qt.PointingHandCursor)
-        btn_close.setFocusPolicy(QtCore.Qt.NoFocus)
-        btn_close.clicked.connect(lambda: self._finish(False))
+        btn_close = make_title_close(lambda: self._finish(False), self)
         head.addWidget(btn_close, 0, QtCore.Qt.AlignTop)
         root.addLayout(head)
 
@@ -2042,15 +3053,9 @@ class FirstRunWizard(QtWidgets.QDialog):
         l2 = QtWidgets.QVBoxLayout(p2)
         l2.setContentsMargins(0, 4, 0, 0)
         l2.setSpacing(14)
-        card = QtWidgets.QFrame()
-        card.setObjectName("card")
-        cl = QtWidgets.QVBoxLayout(card)
-        cl.setContentsMargins(20, 16, 20, 16)
-        cl.setSpacing(12)
+        card, cl = make_card(margins=(20, 16, 20, 16), spacing=12)
         self.wiz_theme = Segmented(["跟随系统", "浅色主题", "暗色主题"])
         self._wiz_row(cl, "候选窗主题", self.wiz_theme)
-        self.wiz_layout = Segmented(["横排", "竖排"])
-        self._wiz_row(cl, "候选排列", self.wiz_layout)
         self.wiz_punct = Segmented(["全角标点", "半角标点"])
         self._wiz_row(cl, "中文标点", self.wiz_punct)
         self.wiz_shift = Segmented(["左右 Shift", "仅左 Shift", "仅右 Shift", "关闭"])
@@ -2069,7 +3074,7 @@ class FirstRunWizard(QtWidgets.QDialog):
         self.wiz_summary.setWordWrap(True)
         l3.addWidget(self.wiz_summary)
         self.chk_add_profile = QtWidgets.QCheckBox("将 RsType 加入 fcitx5 输入法列表并设为默认")
-        self.chk_add_profile.setChecked(True)
+        self.chk_add_profile.setChecked(not self.reopened)
         self.chk_add_profile.setCursor(QtCore.Qt.PointingHandCursor)
         l3.addWidget(self.chk_add_profile)
         hint = QtWidgets.QLabel("下一步会写入设置并重载输入法；之后可随时在设置窗口中修改。")
@@ -2080,18 +3085,9 @@ class FirstRunWizard(QtWidgets.QDialog):
         self.stack.addWidget(p3)
 
         foot = QtWidgets.QHBoxLayout()
-        self.btn_skip = QtWidgets.QPushButton("稍后设置")
-        self.btn_skip.setObjectName("ghost")
-        self.btn_skip.setCursor(QtCore.Qt.PointingHandCursor)
-        self.btn_skip.clicked.connect(lambda: self._finish(False))
-        self.btn_prev = QtWidgets.QPushButton("上一步")
-        self.btn_prev.setObjectName("ghost")
-        self.btn_prev.setCursor(QtCore.Qt.PointingHandCursor)
-        self.btn_prev.clicked.connect(self._prev)
-        self.btn_next = QtWidgets.QPushButton("下一步")
-        self.btn_next.setObjectName("primary")
-        self.btn_next.setCursor(QtCore.Qt.PointingHandCursor)
-        self.btn_next.clicked.connect(self._next)
+        self.btn_skip = make_button("稍后设置", "ghost", lambda: self._finish(False))
+        self.btn_prev = make_button("上一步", "ghost", self._prev)
+        self.btn_next = make_button("下一步", "primary", self._next)
         self.lbl_step = QtWidgets.QLabel("1 / 3")
         self.lbl_step.setObjectName("hint")
         foot.addWidget(self.btn_skip)
@@ -2152,7 +3148,6 @@ class FirstRunWizard(QtWidgets.QDialog):
     def _sync_values(self):
         mode = self.cfg.get("ThemeMode", "System")
         self.wiz_theme.set_current({"System": 0, "Light": 1, "Dark": 2}.get(mode, 0))
-        self.wiz_layout.set_current(1 if self.cfg.get("CandidateLayout", "Horizontal") == "Vertical" else 0)
         self.wiz_punct.set_current(1 if self.cfg.get("PunctuationStyle", "Fullwidth") == "Halfwidth" else 0)
         self.wiz_shift.set_current({"Both": 0, "Left": 1, "Right": 2, "Off": 3}.get(self.cfg.get("ShiftToggle", "Both"), 0))
 
@@ -2164,11 +3159,10 @@ class FirstRunWizard(QtWidgets.QDialog):
         self.btn_next.setText("完成并开始使用" if idx == 2 else "下一步")
         if idx == 2:
             theme = {0: "跟随系统", 1: "浅色", 2: "暗色"}.get(self.wiz_theme.current(), "跟随系统")
-            layout = "竖排" if self.wiz_layout.current() == 1 else "横排"
             punct = "半角" if self.wiz_punct.current() == 1 else "全角"
             shift = ["左右 Shift", "仅左 Shift", "仅右 Shift", "关闭"][max(0, min(3, self.wiz_shift.current()))]
             self.wiz_summary.setText(
-                f"即将应用：\n\n· 主题：{theme}\n· 候选排列：{layout}\n· 中文标点：{punct}\n· 单按 Shift 切中英：{shift}"
+                f"即将应用：\n\n· 主题：{theme}\n· 中文标点：{punct}\n· 单按 Shift 切中英：{shift}"
                 + ("\n· 加入 fcitx5 输入法列表并设为默认" if self.chk_add_profile.isChecked() else "")
             )
 
@@ -2188,19 +3182,17 @@ class FirstRunWizard(QtWidgets.QDialog):
     def _finish(self, apply_changes):
         if apply_changes:
             mode = {0: "System", 1: "Light", 2: "Dark"}.get(self.wiz_theme.current(), "System")
-            layout = "Vertical" if self.wiz_layout.current() == 1 else "Horizontal"
             punct = "Halfwidth" if self.wiz_punct.current() == 1 else "Fullwidth"
             shift = {0: "Both", 1: "Left", 2: "Right", 3: "Off"}.get(self.wiz_shift.current(), "Both")
             try:
                 write_ini_keys(rstype_conf_path(), {
                     "ThemeMode": mode,
-                    "CandidateLayout": layout,
                     "PunctuationStyle": punct,
                     "ShiftToggle": shift,
                 })
                 apply_theme_mode(mode)
             except OSError as e:
-                QtWidgets.QMessageBox.warning(self, "保存失败", f"写入配置失败：{e}")
+                ConfirmDialog.alert(self, "保存失败", f"写入配置失败：{e}")
                 return
             exe = None
             for c in (Path(sys.argv[0]).resolve().parent / "rstype-config" if sys.argv and sys.argv[0] else None,
@@ -2223,8 +3215,8 @@ class FirstRunWizard(QtWidgets.QDialog):
         super().closeEvent(event)
 
 
-class GreenCheckStyle(QtWidgets.QProxyStyle):
-    """复选框指示器统一使用微信绿 #07C160（避免系统默认蓝色强调色与界面其他位置不一致）。"""
+class AccentCheckStyle(QtWidgets.QProxyStyle):
+    """复选框指示器统一使用当前主题的强调色（避免系统默认强调色与界面其他位置不一致）。"""
 
     def __init__(self):
         super().__init__(QtWidgets.QStyleFactory.create("Fusion"))
@@ -2238,11 +3230,11 @@ class GreenCheckStyle(QtWidgets.QProxyStyle):
             checked = bool(option.state & QtWidgets.QStyle.State_On)
             hover = bool(option.state & QtWidgets.QStyle.State_MouseOver)
             if checked:
-                fill = QtGui.QColor("#07C160" if enabled else "#A7E8C3")
+                fill = QtGui.QColor(color("accent") if enabled else color("accent_disabled"))
                 painter.setPen(QtCore.Qt.NoPen)
                 painter.setBrush(fill)
                 painter.drawRoundedRect(rect, 4, 4)
-                pen = QtGui.QPen(QtGui.QColor("#FFFFFF"), 1.8)
+                pen = QtGui.QPen(QtGui.QColor(color("accent_on")), 1.8)
                 pen.setCapStyle(QtCore.Qt.RoundCap)
                 pen.setJoinStyle(QtCore.Qt.RoundJoin)
                 painter.setPen(pen)
@@ -2255,8 +3247,8 @@ class GreenCheckStyle(QtWidgets.QProxyStyle):
                 painter.drawPath(path)
             else:
                 painter.setPen(QtGui.QPen(
-                    QtGui.QColor("#07C160" if hover else "#C9CDD4"), 1.4))
-                painter.setBrush(QtGui.QColor("#FFFFFF"))
+                    QtGui.QColor(color("accent") if hover else color("check_unchecked_border")), 1.4))
+                painter.setBrush(QtGui.QColor(color("check_unchecked_bg")))
                 painter.drawRoundedRect(rect, 4, 4)
             painter.restore()
             return
@@ -2295,8 +3287,11 @@ def main():
         return 0
     app = QtWidgets.QApplication(sys.argv)
     app.setApplicationName("RsType 设置")
-    app.setStyle(GreenCheckStyle())
-    app.setStyleSheet(STYLE_SHEET)
+    icon = app_icon()
+    if not icon.isNull():
+        app.setWindowIcon(icon)
+    app.setStyle(AccentCheckStyle())
+    app.setStyleSheet(build_style_sheet(False))
     # 高 DPI（Kylin 桌面常见 2x 缩放）
     w = SettingsWindow()
     # 居中到鼠标所在屏幕（没有则主屏）的可用区域

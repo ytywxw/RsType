@@ -284,7 +284,7 @@ pub fn date_candidates(expr: &str) -> Option<Vec<String>> {
     Some(vec![cn, plain])
 }
 
-/// 微信输入法风格的计算器候选：
+/// 计算器模式的候选：
 /// - 算术：结果、`表达式=结果`、人民币大写（元整）、中文小写（元整）；
 /// - 纯数字：结果、中文大写数字、大写金额、中文小写数字、小写金额；
 /// - 日期格式（M.D）：中文日期、月日格式。
@@ -377,7 +377,7 @@ mod tests {
     }
 
     #[test]
-    fn wechat_style_calculator_candidates() {
+    fn calculator_candidates_cover_formats() {
         let c = super::candidates("22+3");
         assert_eq!(c, vec!["25", "22+3=25", "贰拾伍元整", "二十五元整"]);
         let n = super::candidates("123");

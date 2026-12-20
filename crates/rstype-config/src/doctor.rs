@@ -43,32 +43,6 @@ fn home() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
 }
 
-fn fcitx5_bin() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("RSTYPE_FCITX5_BIN").filter(|v| !v.is_empty()) {
-        let p = PathBuf::from(p);
-        if p.exists() {
-            return Some(p);
-        }
-    }
-    let cands = [
-        home().join(".local/bin/fcitx5"),
-        PathBuf::from("/usr/local/bin/fcitx5"),
-        PathBuf::from("/usr/bin/fcitx5"),
-    ];
-    for p in cands {
-        if p.exists() {
-            return Some(p);
-        }
-    }
-    if let Ok(out) = Command::new("sh").arg("-c").arg("command -v fcitx5").output() {
-        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !s.is_empty() {
-            return Some(PathBuf::from(s));
-        }
-    }
-    None
-}
-
 fn plugin_candidates() -> Vec<PathBuf> {
     let mut v = Vec::new();
     if let Some(p) = std::env::var_os("RSTYPE_ADDON_LIB").filter(|v| !v.is_empty()) {
@@ -113,24 +87,6 @@ fn ini_value(path: &Path, key: &str) -> Option<String> {
     None
 }
 
-fn busctl_has_fcitx() -> Option<bool> {
-    let out = Command::new("busctl")
-        .args([
-            "--user",
-            "call",
-            "org.freedesktop.DBus",
-            "/org/freedesktop/DBus",
-            "org.freedesktop.DBus",
-            "NameHasOwner",
-            "s",
-            "org.fcitx.Fcitx5",
-        ])
-        .output()
-        .ok()?;
-    let s = String::from_utf8_lossy(&out.stdout);
-    Some(s.trim().ends_with("true"))
-}
-
 fn profile_has_rstype(path: &Path) -> (bool, bool) {
     // (profile 存在且含 rstype, DefaultIM 是 rstype)
     let Ok(text) = std::fs::read_to_string(path) else {
@@ -160,21 +116,51 @@ pub fn collect() -> (String, usize) {
     );
 
     // 1) 配置文件与数据路径
-    let conf_path = paths::fcitx5_config_dir().join("conf/rstype.conf");
-    if conf_path.exists() {
-        let cfg = Config::load(&conf_path);
+    let conf_path = paths::config_path();
+    let legacy_conf_path = paths::legacy_config_path();
+    let effective_conf = if conf_path.exists() {
+        Some(conf_path.clone())
+    } else if legacy_conf_path.exists() {
+        r.line(format!(
+            "[·] 配置迁移: 检测到旧配置 {}；运行时将自动只读迁移到 {}（保留未知键、不删除旧文件）",
+            legacy_conf_path.display(),
+            conf_path.display()
+        ));
+        Some(legacy_conf_path.clone())
+    } else {
+        None
+    };
+    if let Some(effective) = effective_conf {
+        let cfg = Config::load(&effective);
         r.ok(
             "配置文件",
             format!(
-                "{}（标点={}，单机模式={}）",
-                conf_path.display(),
+                "{}（标点={}）",
+                effective.display(),
                 match cfg.punctuation_style {
                     PunctuationStyle::Fullwidth => "全角",
                     PunctuationStyle::Halfwidth => "半角",
                 },
-                if cfg.offline_mode { "开（不联网）" } else { "关" },
             ),
         );
+        let text = std::fs::read_to_string(&effective).unwrap_or_default();
+        let obsolete: Vec<&str> = crate::OBSOLETE_KEYS
+            .iter()
+            .copied()
+            .filter(|key| {
+                text.lines().any(|line| {
+                    let s = line.trim();
+                    !s.starts_with('#')
+                        && s.split_once('=').is_some_and(|(k, _)| k.trim() == *key)
+                })
+            })
+            .collect();
+        if !obsolete.is_empty() {
+            r.line(format!(
+                "[·] 配置清理: 检测到已废弃配置键 {}（已不生效，可手动删除或运行设置窗口「恢复默认设置」清理）",
+                obsolete.join("、")
+            ));
+        }
     } else {
         r.warn(
             "配置文件",
@@ -224,7 +210,7 @@ pub fn collect() -> (String, usize) {
     }
 
     // 3) fcitx5 与插件
-    match fcitx5_bin() {
+    match crate::ime::fcitx5_bin() {
         Some(bin) => {
             let ver = Command::new(&bin)
                 .arg("--version")
@@ -269,13 +255,13 @@ pub fn collect() -> (String, usize) {
     // 主题模式与 classicui 配置是否一致（跟随系统依赖 UseDarkTheme=True + DarkTheme=rstype-dark）
     let theme_mode = ini_value(&conf_path, "ThemeMode").unwrap_or_else(|| "System".into());
     let classic_conf = [
-        paths::fcitx5_config_dir().join("conf/classicui.conf"),
+        crate::ime::classicui_conf_path(),
         PathBuf::from("/etc/xdg/fcitx5/conf/classicui.conf"),
         PathBuf::from("/usr/share/fcitx5/conf/classicui.conf"),
     ]
     .into_iter()
     .find(|p| p.exists())
-    .unwrap_or_else(|| paths::fcitx5_config_dir().join("conf/classicui.conf"));
+    .unwrap_or_else(crate::ime::classicui_conf_path);
     let classic_theme = ini_value(&classic_conf, "Theme").unwrap_or_else(|| "rstype".into());
     let classic_dark = ini_value(&classic_conf, "DarkTheme").unwrap_or_else(|| "default-dark".into());
     let use_dark = ini_value(&classic_conf, "UseDarkTheme").unwrap_or_else(|| "False".into());
@@ -295,8 +281,7 @@ pub fn collect() -> (String, usize) {
     }
 
     // 4) fcitx5 配置与运行状态
-    let fcitx_cfg = paths::fcitx5_config_dir();
-    let user_profile = fcitx_cfg.join("profile");
+    let user_profile = crate::ime::profile_path();
     let system_profile = [
         PathBuf::from("/etc/xdg/fcitx5/profile"),
         PathBuf::from("/usr/share/fcitx5/profile"),
@@ -325,7 +310,7 @@ pub fn collect() -> (String, usize) {
             format!("{} 不存在（可运行 rstype-config setup 生成，或检查 /etc/xdg/fcitx5/profile）", user_profile.display()),
         );
     }
-    match busctl_has_fcitx() {
+    match crate::ime::fcitx_running() {
         Some(true) => r.ok("运行状态", "org.fcitx.Fcitx5 已在会话总线运行"),
         Some(false) => r.warn("运行状态", "fcitx5 未运行（可运行 fcitx5 -r -d 或 rstype-config setup）"),
         None => r.line("[·] 运行状态: 无法查询（缺少 busctl）"),
@@ -364,13 +349,21 @@ pub fn collect() -> (String, usize) {
         if xmod.is_empty() { "(未设置)" } else { &xmod }
     ));
 
-    // 6) 单机/隐私与更新检查
+    // 6) 更新检查
     let upd_cfg = Config::load(&conf_path);
-    r.line("[·] 单机模式: 本程序运行期间不发起任何网络请求（引擎/插件/设置窗口均无联网代码），CheckUpdate 默认关闭");
+    let builtin_url = crate::update::default_update_url(crate::update::current_arch());
+    let configured = upd_cfg.update_url.trim();
+    let source = if !configured.is_empty() {
+        format!("配置文件覆盖：{configured}")
+    } else if builtin_url.is_empty() {
+        "内置 GitHub Releases 更新源尚未配置（开发版本）".to_string()
+    } else {
+        format!("内置 GitHub Releases：{builtin_url}")
+    };
     r.line(format!(
-        "[·] 更新检查: CheckUpdate={}，UpdateUrl={}（仅手动检查提示，不自动下载/安装；安全方案见 docs/自动更新方案.md）",
+        "[·] 自动更新: CheckUpdate={}，更新源={}（默认开启，后台每天最多检查一次，失败约 1 小时后重试；发现新版本只提示，由用户在设置中确认后下载并安装；安全方案见 docs/自动更新方案.md）",
         if upd_cfg.check_update { "True" } else { "False" },
-        if upd_cfg.update_url.is_empty() { "未配置".to_string() } else { upd_cfg.update_url.clone() }
+        source
     ));
 
     let issues = r.issues;

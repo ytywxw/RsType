@@ -97,7 +97,7 @@ fn utc_fallback(secs: i64) -> LocalTime {
     }
 }
 
-/// 当前本地日期时间（微信输入法 v1 计算器 `sj`）：`YYYY-MM-DD HH:MM:SS`。
+/// 当前本地日期时间（`sj` 计算器快捷项）：`YYYY-MM-DD HH:MM:SS`。
 pub fn now_datetime_string() -> String {
     let t = now();
     format!(

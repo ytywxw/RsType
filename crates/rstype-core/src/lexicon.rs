@@ -316,8 +316,8 @@ const BUILTIN_EN: &[&str] = &[
     "vscode", "vscodium", "chatgpt", "openai", "claude", "deepseek", "copilot", "k8s",
     "kubernetes", "gitlab", "gitee", "mysql", "redis", "mongodb", "sqlite", "postgresql",
     "javascript", "typescript", "nodejs", "vite", "npm", "pnpm", "yarn", "kotlin", "golang",
-    "cargo", "ubuntu", "debian", "kylin", "uos", "macos", "ios", "iphone", "ipad", "wechat",
-    "weixin", "qq", "tiktok", "douyin", "bilibili", "wps", "office", "excel", "powerpoint",
+    "cargo", "ubuntu", "debian", "kylin", "uos", "macos", "ios", "iphone", "ipad",
+    "qq", "tiktok", "douyin", "bilibili", "wps", "office", "excel", "powerpoint",
     "bluetooth", "usb", "hdmi", "pdf", "ppt", "exe", "api", "sdk", "http", "https", "json",
     "yaml", "toml", "xml", "html", "css", "sql", "bash", "shell", "ssh", "svn", "vim",
     "neovim", "emacs", "idea", "pycharm", "webstorm", "androidstudio", "xcode", "figma",
@@ -558,6 +558,49 @@ impl Lexicon {
         out
     }
 
+    /// 收集拼音以 `syl_prefix` 开头的多字词（如 nei → 内容/内部/内心；a → 爱情/安排…）。
+    /// 用于单音节输入时在单字之后补充常用词候选；按词频降序取前 `max_words` 个。
+    pub fn words_with_syllable_prefix(&self, syl_prefix: &str, max_words: usize) -> Vec<(String, u32)> {
+        if max_words == 0 || syl_prefix.is_empty() {
+            return Vec::new();
+        }
+        let roots = self.children_with_prefix(0, syl_prefix);
+        if roots.is_empty() {
+            return Vec::new();
+        }
+        let mut out: Vec<(String, u32)> = Vec::new();
+        let mut stack: Vec<(u32, usize)> = roots.into_iter().map(|(_, n)| (n, 1)).collect();
+        let collect_limit = (max_words * 40).max(256);
+        let mut budget = 12_000usize;
+        while let Some((node, depth)) = stack.pop() {
+            if budget == 0 || out.len() >= collect_limit {
+                break;
+            }
+            budget -= 1;
+            let take = self.node_entry_count(node).min(64);
+            for i in 0..take {
+                let e = self.node_entry(node, i);
+                let text = self.entry_text(e);
+                if text.chars().count() >= 2 {
+                    out.push((text.to_string(), e.weight));
+                    if out.len() >= collect_limit {
+                        break;
+                    }
+                }
+            }
+            if depth < 4 {
+                let span = self.node_span(node);
+                let start = span.child_start as usize;
+                for j in 0..span.child_len as usize {
+                    stack.push((self.child_at(start + j).node, depth + 1));
+                }
+            }
+        }
+        out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        out.truncate(max_words);
+        out
+    }
+
     #[inline]
     fn en_at(&self, i: usize) -> (u32, u16, u32) {
         let base = self.layout.en_off + i * EN_SIZE;
@@ -596,6 +639,50 @@ impl Lexicon {
             }
         }
         builtin_en_map().get(&key).map(|&weight| EnWord { text: key.clone(), key, weight })
+    }
+
+    /// 前缀匹配英文词（按权重降序，最多 `limit` 条），用于英文输入过程中的补全
+    /// （如 gith → GitHub、jav → Java）。大小写不敏感。
+    pub fn en_prefix(&self, prefix: &str, limit: usize) -> Vec<EnWord> {
+        if prefix.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let key = prefix.to_ascii_lowercase();
+        let mut out: Vec<EnWord> = Vec::new();
+        // 文件词库按 key 升序排列：二分找到首个 >= key 的位置后顺序扫描前缀区间。
+        let mut lo = 0usize;
+        let mut hi = self.layout.en_count;
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let (off, len, _) = self.en_at(mid);
+            let text = self.en_text(off, len);
+            if cmp_ascii_ci(text.as_bytes(), key.as_bytes()) == Ordering::Less {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        for i in lo..self.layout.en_count {
+            let (off, len, weight) = self.en_at(i);
+            let text = self.en_text(off, len);
+            let lower = text.to_ascii_lowercase();
+            if !lower.starts_with(&key) {
+                break;
+            }
+            if lower.len() > key.len() {
+                out.push(EnWord { text: text.to_string(), key: lower, weight });
+            }
+        }
+        // 内置词表补充（文件词库缺失该词时仍能补全），按 key 去重保留更高权重。
+        for (w, &weight) in builtin_en_map().iter() {
+            let w = w.as_str();
+            if w.starts_with(&key) && w.len() > key.len() && !out.iter().any(|x| x.key == w) {
+                out.push(EnWord { text: w.to_string(), key: w.to_string(), weight });
+            }
+        }
+        out.sort_by(|a, b| b.weight.cmp(&a.weight).then_with(|| a.key.cmp(&b.key)));
+        out.truncate(limit);
+        out
     }
 
     /// 常用词列表（权重最高的 900 个 1–4 字词），供联想候选按 bigram 扫描。

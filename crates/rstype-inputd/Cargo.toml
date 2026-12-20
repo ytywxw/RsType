@@ -1,0 +1,13 @@
+[package]
+name = "rstype-inputd"
+description = "RsType 独立输入服务 org.rstype.Input（D-Bus 骨架：SetMode/Mode/Version，经 Unix socket 驱动 addon 适配层）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rstype-core = { path = "../rstype-core" }
+
+[[bin]]
+name = "rstype-inputd"
+path = "src/bin/rstype-inputd.rs"

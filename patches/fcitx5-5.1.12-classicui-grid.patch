@@ -25,7 +25,7 @@
  
 --- a/src/ui/classic/inputwindow.h
 +++ b/src/ui/classic/inputwindow.h
-@@ -80,18 +80,25 @@
+@@ -80,18 +80,24 @@
      void setFontDPI(int dpi);
      void resizeCandidates(size_t n);
      void appendText(std::string &s, PangoAttrList *attrList,
@@ -48,20 +48,21 @@
 +                                  bool dim = false);
      int highlight() const;
  
-+    // 网格布局列数（由候选列表提供；<=0/未设置为默认 6）
-+    int gridColumns_ = 6;
-+    // 展开网格每个候选跨列数（由候选列表提供，与当前页候选一一对应）
++    // 展开网格每个候选的宽度槽位（1 槽 = 0.1 个汉字宽，由候选列表提供，
++    // 与当前页候选一一对应；每行按 220 槽预算流式排布，不再固定列数）
 +    std::vector<int> gridSpans_;
      ClassicUI *parent_;
      GObjectUniquePtr<PangoFontMap> fontMap_;
      double fontMapDefaultDPI_ = 96.0;
-@@ -117,6 +124,25 @@
+@@ -117,6 +123,27 @@
      int hoverIndex_ = -1;
  
  private:
 +    struct GridCell {
 +        int row = 0;
++        // 行内起始槽位（1 槽 = 0.1 个汉字宽）
 +        int col = 0;
++        // 宽度槽位
 +        int span = 1;
 +    };
 +    struct GridLayoutInfo {
@@ -160,7 +161,7 @@
      }
  
      const auto *entry = parent_->instance()->inputMethodEntry(inputContext);
-@@ -325,9 +330,12 @@
+@@ -325,7 +330,7 @@
  
      auto auxDown = instance->outputFilter(inputContext, inputPanel.auxDown());
      setTextToLayout(inputContext, lowerLayout_.get(), nullptr, nullptr,
@@ -168,13 +169,8 @@
 +                    {auxDown}, true);
  
      if (auto candidateList = inputPanel.candidateList()) {
-+        gridColumns_ = candidateList->gridColumns() > 0
-+                           ? candidateList->gridColumns()
-+                           : 6;
          // Count non-placeholder candidates.
-         int count = 0;
- 
-@@ -342,6 +350,7 @@
+@@ -342,6 +347,7 @@
  
          candidateIndex_ = -1;
          int localIndex = 0;
@@ -182,7 +178,7 @@
          for (int i = 0, e = candidateList->size(); i < e; i++) {
              const auto &candidate = candidateList->candidate(i);
              // Skip placeholder.
-@@ -353,13 +362,15 @@
+@@ -353,13 +359,15 @@
                  candidateIndex_ = localIndex;
              }
  
@@ -199,16 +195,15 @@
              auto candidateText = instance->outputFilter(
                  inputContext, candidate.textWithComment());
              setTextToMultilineLayout(
-@@ -376,6 +387,8 @@
+@@ -376,6 +384,7 @@
              hasNext_ = false;
          }
      } else {
-+        gridColumns_ = 6;
 +        gridSpans_.clear();
          nCandidates_ = 0;
          candidateIndex_ = -1;
          hasPrev_ = false;
-@@ -397,6 +410,86 @@
+@@ -397,6 +406,92 @@
      return {width, height};
  }
  
@@ -237,10 +232,15 @@
 +                     : 0;
 +        natural += lw + cw + extraW;
 +    }
++    if (nCandidates_ == 1) {
++        // 单候选也保持固定总宽，避免候选数量变化时面板忽宽忽窄；
++        // 仅当极长候选超出固定宽度时按内容加宽，保证文字不被裁切。
++        info.fixedTotal = std::max(info.fixedTotal, natural + arrowW);
++        return info;
++    }
 +    if (nCandidates_ > 0) {
 +        int extra = avail - natural;
-+        // 参考微信输入法候选条：固定宽度内把剩余空间平均分给所有候选，
-+        // 使候选从左到右均匀铺满整条面板，右侧不留下大片空白。
++        // 固定宽度内把剩余空间平均分给所有候选，使候选从左到右均匀铺满整条面板。
 +        info.extraGap =
 +            extra > 0 ? extra / static_cast<int>(nCandidates_) : 0;
 +    }
@@ -253,22 +253,23 @@
 +    if (nCandidates_ == 0) {
 +        return info;
 +    }
-+    const int cols = std::max(1, gridColumns_);
-+    // 微信输入法风格：展开面板与普通候选条共用固定总宽（约 22 个行高像素，
-+    // 对应 6 列），候选按宽度跨 1..6 列；放不下就换行，长短候选混排时只影响所在行的数量。
++    // 展开面板与普通候选条共用固定总宽（约 22 个行高像素）。
++    // 候选按宽度槽位（1 槽 = 0.1 个汉字宽，由引擎按文本长度估算）流式铺满每行，
++    // 不再固定 6 列：短候选（单字）一行能排约 10 个，长词/长句一行只排 2–4 个。
 +    const int fixedTotal = 22 * fontHeight;
++    constexpr int kRowSlots = 216; // 与引擎 GRID_ROW_SLOTS 保持一致（单字一行最多 9 个）
 +    info.cells.resize(nCandidates_);
 +    int curRow = 0;
-+    int curCol = 0;
++    int usedSlots = 0;
 +    for (size_t i = 0; i < nCandidates_; i++) {
-+        int span = i < gridSpans_.size() ? gridSpans_[i] : 1;
-+        span = std::clamp(span, 1, cols);
-+        if (curCol + span > cols && curCol > 0) {
++        int span = i < gridSpans_.size() ? gridSpans_[i] : 10;
++        span = std::clamp(span, 1, kRowSlots);
++        if (usedSlots + span > kRowSlots && usedSlots > 0) {
 +            curRow++;
-+            curCol = 0;
++            usedSlots = 0;
 +        }
-+        info.cells[i] = {curRow, curCol, span};
-+        curCol += span;
++        info.cells[i] = {curRow, usedSlots, span};
++        usedSlots += span;
 +    }
 +    const size_t rowCount = static_cast<size_t>(curRow + 1);
 +    info.rowHeights.assign(rowCount, 0);
@@ -295,7 +296,7 @@
  std::pair<unsigned int, unsigned int> InputWindow::sizeHint() {
      auto &theme = parent_->theme();
      auto *fontDesc =
-@@ -437,7 +530,8 @@
+@@ -437,7 +532,8 @@
      }
      if (pango_layout_get_character_count(lowerLayout_.get())) {
          pango_layout_get_pixel_size(lowerLayout_.get(), &w, &h);
@@ -305,7 +306,7 @@
          updateIfLarger(width, w + extraW);
      }
  
-@@ -447,9 +541,12 @@
+@@ -447,9 +543,12 @@
      } else if (layoutHint_ == CandidateLayoutHint::Horizontal) {
          vertical = false;
      }
@@ -318,7 +319,7 @@
      for (size_t i = 0; i < nCandidates_; i++) {
          size_t candidateW = 0;
          size_t candidateH = 0;
-@@ -467,14 +564,25 @@
+@@ -467,14 +566,25 @@
          }
          candidateW += extraW;
  
@@ -346,7 +347,7 @@
      updateIfLarger(width, wholeW);
      candidatesHeight_ = wholeH;
      height += wholeH;
-@@ -482,7 +590,7 @@
+@@ -482,7 +592,7 @@
      width += *margin.marginLeft + *margin.marginRight;
      height += *margin.marginTop + *margin.marginBottom;
  
@@ -355,7 +356,7 @@
          const auto &prev = theme.loadAction(*theme.inputPanel->prev);
          const auto &next = theme.loadAction(*theme.inputPanel->next);
          if (prev.valid() && next.valid()) {
-@@ -546,8 +654,8 @@
+@@ -546,8 +656,8 @@
      if (pango_layout_get_character_count(lowerLayout_.get())) {
          renderLayout(cr, lowerLayout_.get(), *textMargin.marginLeft,
                       *textMargin.marginTop + currentHeight);
@@ -366,7 +367,7 @@
      }
  
      bool vertical = parent_->config().verticalCandidateList.value();
-@@ -561,15 +669,53 @@
+@@ -561,6 +671,56 @@
      candidateRegions_.reserve(nCandidates_);
      size_t wholeW = 0;
      size_t wholeH = 0;
@@ -379,6 +380,8 @@
 +    }
 +    GridLayoutInfo gridLayout;
 +    std::vector<int> gridRowY;
++    std::vector<int> gridRowGap;
++    std::vector<int> gridRowUsedX;
 +    int gridLabelW = 0;
 +    if (grid) {
 +        for (size_t i = 0; i < nCandidates_; i++) {
@@ -390,19 +393,38 @@
 +        wholeW = gridLayout.wholeW;
 +        wholeH = gridLayout.wholeH;
 +        gridRowY.resize(gridLayout.rowHeights.size(), 0);
++        gridRowGap.assign(gridLayout.rowHeights.size(), 0);
++        gridRowUsedX.assign(gridLayout.rowHeights.size(), 0);
 +        int acc = static_cast<int>(currentHeight);
 +        for (size_t r = 0; r < gridLayout.rowHeights.size(); r++) {
 +            gridRowY[r] = acc;
 +            acc += gridLayout.rowHeights[r];
 +        }
++        // 每行按自然宽度（统一序号宽 + 候选文本宽 + 间距）从左到右排列，
++        // 把该行剩余宽度平均分给行内候选，与普通候选条风格一致。
++        std::vector<int> rowNatural(gridLayout.rowHeights.size(), 0);
++        std::vector<int> rowCount(gridLayout.rowHeights.size(), 0);
++        for (size_t i = 0; i < nCandidates_; i++) {
++            const auto &cell = gridLayout.cells[i];
++            int cw = gridLabelW +
++                     (candidateLayouts_[i].characterCount()
++                          ? candidateLayouts_[i].width()
++                          : 0) +
++                     static_cast<int>(extraW);
++            rowNatural[cell.row] += cw;
++            rowCount[cell.row]++;
++        }
++        const int gridTotalW = static_cast<int>(wholeW);
++        for (size_t r = 0; r < rowNatural.size(); r++) {
++            int extra = gridTotalW - rowNatural[r];
++            gridRowGap[r] =
++                rowCount[r] > 0 && extra > 0 ? extra / rowCount[r] : 0;
++        }
 +    }
  
      // size of text = textMargin + actual text size.
      // HighLight = HighLight margin + TEXT.
-     // Click region = HighLight - click
- 
-+    const int gridCols = std::max(1, gridColumns_);
-+    const int gridTotalW = static_cast<int>(wholeW);
+@@ -569,7 +729,21 @@
      for (size_t i = 0; i < nCandidates_; i++) {
          int x;
          int y;
@@ -411,17 +433,21 @@
 +        int gridRowH = 0;
 +        if (grid) {
 +            const auto &cell = gridLayout.cells[i];
-+            int cellX = cell.col * gridTotalW / gridCols;
-+            int nextX = (cell.col + cell.span) * gridTotalW / gridCols;
-+            gridSpanW = std::max(1, nextX - cellX);
-+            x = cellX;
++            int itemW = gridLabelW +
++                        (candidateLayouts_[i].characterCount()
++                             ? candidateLayouts_[i].width()
++                             : 0) +
++                        static_cast<int>(extraW) + gridRowGap[cell.row];
++            gridSpanW = std::max(1, itemW);
++            x = gridRowUsedX[cell.row];
++            gridRowUsedX[cell.row] += itemW;
 +            y = gridRowY[cell.row];
 +            gridRowH = gridLayout.rowHeights[cell.row];
 +        } else if (vertical) {
              x = 0;
              y = currentHeight + wholeH;
          } else {
-@@ -590,13 +736,18 @@
+@@ -590,13 +764,18 @@
              candidateW = candidateLayouts_[i].width();
              candidateH = fontHeight * candidateLayouts_[i].size();
          }
@@ -442,7 +468,7 @@
          }
          const auto &highlightMargin = *theme.inputPanel->highlight->margin;
          const auto &clickMargin = *theme.inputPanel->highlight->clickMargin;
-@@ -622,17 +773,24 @@
+@@ -622,17 +801,24 @@
              highlight = true;
          }
          Rect candidateRegion;
@@ -478,7 +504,7 @@
          candidateRegions_.push_back(candidateRegion);
          if (labelLayouts_[i].characterCount()) {
              labelLayouts_[i].render(cr, x, y, fontHeight, highlight);
-@@ -646,7 +804,7 @@
+@@ -646,7 +832,7 @@
  
      prevRegion_ = Rect();
      nextRegion_ = Rect();
@@ -487,7 +513,7 @@
          const auto &prev = theme.loadAction(*theme.inputPanel->prev);
          const auto &next = theme.loadAction(*theme.inputPanel->next);
          if (prev.valid() && next.valid()) {
-@@ -817,14 +975,7 @@
+@@ -817,14 +1003,7 @@
      prevHovered = prevRegion_.contains(x, y);
      if (!prevHovered) {
          nextHovered = nextRegion_.contains(x, y);
@@ -499,7 +525,7 @@
 -                }
 -            }
 -        }
-+        // 参考微信输入法：候选词不显示鼠标悬浮高亮，只有点击才直接上屏该词
++        // 参考主流中文输入法：候选词不显示鼠标悬浮高亮，只有点击才直接上屏该词
      }
  
      needRepaint = needRepaint || prevHovered_ != prevHovered;

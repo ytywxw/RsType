@@ -11,3 +11,5 @@ crate-type = ["staticlib", "cdylib"]
 [dependencies]
 rstype-core = { path = "../rstype-core" }
 rstype-config = { path = "../rstype-config" }
+rstype-platform-x11 = { path = "../rstype-platform-x11" }
+rstype-stats = { path = "../rstype-stats" }

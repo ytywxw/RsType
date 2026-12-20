@@ -15,8 +15,8 @@
 #     常用语、剪贴板历史与学习记录。
 #
 # 前置条件（与 scripts/install-dev.sh 相同）：
-#   1) 已按 M0 流程从源码构建并安装带补丁的 fcitx5 5.1.12 到 ~/.local（提供
-#      pkg-config Fcitx5Core 与修改后的 candidatelist.h 等开发文件）；
+#   1) 已运行 scripts/build-fcitx5-dev.sh 从源码构建并安装带补丁的 fcitx5 5.1.12 到 ~/.local
+#      （提供 pkg-config Fcitx5Core 与修改后的 candidatelist.h 等开发文件）；
 #   2) 本机已安装 rust/cargo、cmake、ninja、dpkg-deb、patchelf、python3。
 #      arm64 包请在 arm64 机器上执行本脚本（Architecture 自动取本机架构）。
 #
@@ -45,6 +45,7 @@ BUILD_DIR="$ROOT/.cache/deb-build"
 FCITX5_SRC="${FCITX5_SRC:-$ROOT/.cache/fcitx5-5.1.12}"
 FCITX5_BUILD="${FCITX5_BUILD:-$ROOT/.cache/build-fcitx5-pkg}"
 FCITX5_TARBALL="${FCITX5_TARBALL:-$ROOT/.cache/fcitx5-5.1.12.tar.gz}"
+SYSROOT="${SYSROOT:-$ROOT/.cache/sysroot}"
 JOBS="${JOBS:-$(nproc 2>/dev/null || echo 4)}"
 
 log() { printf '==> %s\n' "$*"; }
@@ -57,9 +58,9 @@ command -v python3 >/dev/null || die "缺少 python3"
 # ---------------------------------------------------------------------------
 # 1) Rust 组件
 # ---------------------------------------------------------------------------
-log "1/7 构建 Rust 组件（rstype-ffi / rstype-cli / rstype-config）"
+log "1/7 构建 Rust 组件（rstype-ffi / rstype-cli / rstype-config / rstype-clipboardd）"
 cd "$ROOT"
-cargo build --release -p rstype-ffi -p rstype-cli -p rstype-config
+cargo build --release -p rstype-ffi -p rstype-cli -p rstype-config -p rstype-clipboardd -p rstype-inputd
 
 # ---------------------------------------------------------------------------
 # 2) fcitx5 插件（使用带补丁的 Fcitx5Core 头文件）
@@ -84,9 +85,19 @@ if [ ! -d "$FCITX5_SRC/src/lib/fcitx" ]; then
     [ -f "$FCITX5_TARBALL" ] || die "找不到 fcitx5 源码 $FCITX5_SRC 与 $FCITX5_TARBALL"
     log "解压 $FCITX5_TARBALL 并应用补丁"
     tar xzf "$FCITX5_TARBALL" -C "$ROOT/.cache"
-    for p in classicui-grid classicui-menu-grab frontend-commit-flush notificationitem-menu-update; do
+    for p in classicui-grid classicui-menu-grab frontend-commit-flush notificationitem-menu-update classicui-dpi-dark tray-menu-clean; do
         patch -d "$FCITX5_SRC" -p1 --batch < "$ROOT/patches/fcitx5-5.1.12-$p.patch"
     done
+fi
+
+# gettext 0.19.8 的 appdata ITS 规则只匹配 *.appdata.xml，不匹配 *.metainfo.xml.in；
+# 改为直接复制桌面/元数据模板，避免构建期 msgfmt --xml 失败（与 build-fcitx5-dev.sh 一致）。
+if grep -q 'fcitx5_translate_desktop_file(org.fcitx.Fcitx5.metainfo.xml.in' \
+        "$FCITX5_SRC/data/CMakeLists.txt" 2>/dev/null; then
+    pf="$ROOT/patches/fcitx5-5.1.12-skip-msgfmt-xml.patch"
+    [ -f "$pf" ] || die "缺少补丁文件 $pf"
+    log "应用补丁 skip-msgfmt-xml"
+    patch -d "$FCITX5_SRC" -p1 --batch < "$pf" || die "补丁 skip-msgfmt-xml 应用失败"
 fi
 
 if [ ! -f "$FCITX5_BUILD/build.ninja" ] || [ "${RSTYPE_DEB_RECONFIGURE_FCITX5:-0}" = "1" ]; then
@@ -161,22 +172,57 @@ done
 [ -f "$TMP_INSTALL/usr/share/applications/org.fcitx.Fcitx5.desktop" ] && \
     cp -R "$TMP_INSTALL/usr/share/applications/org.fcitx.Fcitx5.desktop" "$STAGE/usr/share/applications/"
 
+# fcitx5 安装树里的 fcitx.png / fcitx.svg 是指向 org.fcitx.Fcitx5 图标的兼容符号链接，
+# 但 Kylin V10 的 fcitx-data 包已拥有同名文件（fcitx4 图标），直接打包会导致
+# dpkg 报「试图覆盖 ... 同时被包含于软件包 fcitx-data」而安装失败；这些只是旧名别名，
+# 删掉即可（fcitx5 自身与我们的 desktop 都用 org.fcitx.Fcitx5 / rstype 图标）。
+find "$STAGE/usr/share/icons" -type l \( -name 'fcitx.png' -o -name 'fcitx.svg' \) -delete 2>/dev/null || true
+
+# libxim.so（XIM 前端，供 Java/xterm 等老式 XIM 客户端使用）依赖 libxcb-imdkit.so.1。
+# 开发机把它装在 ~/.local 里（不在系统 dpkg 库中），若不随包带上，目标机会报
+# 「failed to load addon xim ... libxcb-imdkit.so.1: 无法打开共享对象文件」。
+if [ ! -e "$STAGE/usr/lib/$MULTIARCH/libxcb-imdkit.so.1" ]; then
+    imdkit_src=""
+    for d in "$HOME/.local/lib/$MULTIARCH" "$SYSROOT/usr/lib/$MULTIARCH" "/usr/lib/$MULTIARCH" "$ROOT/.cache/sysroot/usr/lib/$MULTIARCH"; do
+        [ -d "$d" ] || continue
+        cand="$(ls -1 "$d"/libxcb-imdkit.so.1.* 2>/dev/null | head -1 || true)"
+        if [ -n "$cand" ] && [ -f "$cand" ]; then
+            imdkit_src="$cand"
+            break
+        fi
+    done
+    [ -n "$imdkit_src" ] || die "找不到 libxcb-imdkit.so.1（libxim.so 运行依赖），请确认开发环境 ~/.local/lib/$MULTIARCH 已安装"
+    install -Dm644 "$imdkit_src" "$STAGE/usr/lib/$MULTIARCH/$(basename "$imdkit_src")"
+    ln -sf "$(basename "$imdkit_src")" "$STAGE/usr/lib/$MULTIARCH/libxcb-imdkit.so.1"
+fi
+
 # RsType 本体
 install -Dm755 "$ROOT/target/release/rstype-config" "$STAGE/usr/bin/rstype-config"
 install -Dm755 "$ROOT/target/release/rstype-cli" "$STAGE/usr/bin/rstype-cli"
+install -Dm755 "$ROOT/target/release/rstype-clipboardd" "$STAGE/usr/bin/rstype-clipboardd"
+install -Dm755 "$ROOT/target/release/rstype-inputd" "$STAGE/usr/bin/rstype-inputd"
 install -Dm755 "$ROOT/settings/rstype-settings.py" "$STAGE/usr/bin/rstype-settings"
 install -Dm755 "$ROOT/packaging/deb/fcitx5-config-qt" "$STAGE/usr/bin/fcitx5-config-qt"
+# fcitx5 classicui 托盘菜单实际调用 fcitx5-configtool（不是 fcitx5-config-qt），
+# 两个名字都提供包装脚本，右键「配置」才能打开 RsType 设置窗口。
+install -Dm755 "$ROOT/packaging/deb/fcitx5-config-qt" "$STAGE/usr/bin/fcitx5-configtool"
 install -Dm755 "$ADDON_BUILD/librstype.so" "$STAGE/usr/lib/$MULTIARCH/fcitx5/librstype.so"
 
 install -Dm644 "$ROOT/addon/data/rstype-addon.conf" "$STAGE/usr/share/fcitx5/addon/rstype.conf"
 install -Dm644 "$ROOT/addon/data/rstype-inputmethod.conf" "$STAGE/usr/share/fcitx5/inputmethod/rstype.conf"
 mkdir -p "$STAGE/usr/share/fcitx5/themes"
-cp -R "$ROOT/themes/rstype" "$ROOT/themes/rstype-dark" "$STAGE/usr/share/fcitx5/themes/"
+cp -R "$ROOT/themes/rstype" "$ROOT/themes/rstype-dark" \
+    "$ROOT/themes/rstype-1x" "$ROOT/themes/rstype-dark-1x" \
+    "$STAGE/usr/share/fcitx5/themes/"
 install -Dm644 "$ROOT/addon/data/rstype.svg" "$STAGE/usr/share/icons/hicolor/scalable/apps/rstype.svg"
+if [ -f "$ROOT/assets/logo/rstype-logo-128.png" ]; then
+    install -Dm644 "$ROOT/assets/logo/rstype-logo-128.png" "$STAGE/usr/share/icons/hicolor/128x128/apps/rstype.png"
+fi
 sed "s|@EXEC@|/usr/bin/rstype-settings|g" "$ROOT/settings/rstype-settings.desktop" \
     > "$STAGE/usr/share/applications/rstype-settings.desktop"
 chmod 644 "$STAGE/usr/share/applications/rstype-settings.desktop"
 
+install -Dm644 "$ROOT/themes/palette.json" "$STAGE/usr/share/rstype/palette.json"
 install -Dm644 "$ROOT/data/lexicon.bin" "$STAGE/usr/share/rstype/lexicon.bin"
 if [ ! -f "$ROOT/data/lexicon.bin.topwords" ]; then
     log "生成联想缓存 lexicon.bin.topwords"
@@ -191,9 +237,22 @@ install -Dm755 "$ROOT/packaging/deb/rstype-fcitx5-autostart" \
     "$STAGE/usr/libexec/rstype/rstype-session-start"
 install -Dm644 "$ROOT/packaging/deb/rstype-fcitx5.desktop" \
     "$STAGE/etc/xdg/autostart/rstype-fcitx5.desktop"
+install -Dm755 "$ROOT/packaging/deb/rstype-update-check" \
+    "$STAGE/usr/bin/rstype-update-check"
+sed "s|@EXEC@|/usr/bin/rstype-update-check|g" "$ROOT/packaging/deb/rstype-update-check.desktop" \
+    > "$STAGE/etc/xdg/autostart/rstype-update-check.desktop"
+chmod 644 "$STAGE/etc/xdg/autostart/rstype-update-check.desktop"
+sed "s|@EXEC@|/usr/bin/rstype-clipboardd serve|g" "$ROOT/packaging/deb/rstype-clipboardd.desktop" \
+    > "$STAGE/etc/xdg/autostart/rstype-clipboardd.desktop"
+chmod 644 "$STAGE/etc/xdg/autostart/rstype-clipboardd.desktop"
+sed "s|@EXEC@|/usr/bin/rstype-inputd serve|g" "$ROOT/packaging/deb/rstype-inputd.desktop" \
+    > "$STAGE/etc/xdg/autostart/rstype-inputd.desktop"
+chmod 644 "$STAGE/etc/xdg/autostart/rstype-inputd.desktop"
 
 mkdir -p "$STAGE/usr/share/doc/rstype"
 install -m644 "$ROOT/LICENSE" "$STAGE/usr/share/doc/rstype/LICENSE"
+install -m644 "$ROOT/LICENSE-APACHE" "$STAGE/usr/share/doc/rstype/LICENSE-APACHE"
+install -m644 "$ROOT/THIRD_PARTY_NOTICES.md" "$STAGE/usr/share/doc/rstype/THIRD_PARTY_NOTICES.md"
 install -m644 "$ROOT/packaging/deb/copyright" "$STAGE/usr/share/doc/rstype/copyright"
 install -m644 "$ROOT/README.md" "$STAGE/usr/share/doc/rstype/README.md"
 install -m644 "$ROOT/docs/快捷键.md" "$STAGE/usr/share/doc/rstype/快捷键.md"
@@ -234,7 +293,34 @@ cat > "$STAGE/DEBIAN/conffiles" <<'EOF'
 /etc/xdg/fcitx5/profile
 /etc/xdg/fcitx5/conf/classicui.conf
 /etc/xdg/autostart/rstype-fcitx5.desktop
+/etc/xdg/autostart/rstype-update-check.desktop
+/etc/xdg/autostart/rstype-clipboardd.desktop
+/etc/xdg/autostart/rstype-inputd.desktop
 EOF
+
+# 依赖完整性检查：包内每个 ELF 的共享库依赖必须在包内或系统库路径中解析到，
+# 不能依赖构建机 ~/.local（开发安装）或未打包的 .cache 目录，否则目标机启动时
+# 会报「libxxx.so.N: 无法打开共享对象文件」（如 libxim.so → libxcb-imdkit.so.1）。
+log "检查 ELF 动态依赖完整性"
+dep_problems="$(find "$STAGE/usr" -type f | sort | while IFS= read -r f; do
+    magic="$(head -c 4 "$f" 2>/dev/null | od -An -tx1 | tr -d ' \n')"
+    [ "$magic" = "7f454c46" ] || continue
+    deps="$(LD_LIBRARY_PATH="$STAGE/usr/lib/$MULTIARCH" ldd "$f" 2>/dev/null || true)"
+    printf '%s\n' "$deps" | awk -v rel="${f#$STAGE}" -v stage="$STAGE" '
+        /=> not found/ { print rel ": 缺少 " $1; next }
+        /=> \// {
+            if ($3 ~ /^\/(usr\/)?lib/ || index($3, stage) == 1) next
+            print rel ": " $1 " 解析到包外路径 " $3
+        }
+        /^\t\// {
+            if ($1 ~ /^\/(usr\/)?lib/ || index($1, stage) == 1) next
+            print rel ": " $1 " 解析到包外路径 " $1
+        }'
+done || true)"
+if [ -n "$dep_problems" ]; then
+    printf '错误: 包内 ELF 存在无法在目标机解析的共享库依赖:\n%s\n' "$dep_problems" >&2
+    die "请把缺失的库打进包（参考 libxcb-imdkit 的处理）"
+fi
 
 # 根据实际动态依赖计算 Depends（跳过包内自带的 fcitx5 库；一次性查询 dpkg 数据库）
 collect_deps() {
@@ -286,6 +372,35 @@ Description: RsType 中文输入法（fcitx5 + Rust 引擎，内置补丁版 fci
  安装到系统 /usr 路径；系统默认配置写入 /etc/xdg/fcitx5，用户配置与
  用户词库保留在用户主目录（升级/卸载不覆盖）。
 EOF
+
+# 冲突守卫：包内文件不得被系统里其它已装包拥有，否则在用户机器上 dpkg 解包会报
+# 「试图覆盖 … 同时被包含于软件包 xxx」导致安装失败（本机出现过 fcitx-data 冲突）。
+# 例外：自身（升级）以及 control 里声明了 Conflicts/Provides 的包。
+if [ "${RSTYPE_SKIP_CONFLICT_CHECK:-0}" != "1" ] && command -v dpkg-query >/dev/null; then
+    log "检查与系统已装包的文件冲突"
+    owned_paths="$(cd "$STAGE" && find etc usr \( -type f -o -type l \) | sort | while IFS= read -r p; do printf '/%s\n' "$p"; done)"
+    conflicts="$(printf '%s\n' "$owned_paths" | xargs -r dpkg-query -S 2>/dev/null | awk '
+        /^diversion / { next }
+        {
+            idx = index($0, ": ")
+            if (idx == 0) next
+            owners = substr($0, 1, idx - 1)
+            path = substr($0, idx + 2)
+            n = split(owners, arr, ", ")
+            hit = ""
+            for (i = 1; i <= n; i++) {
+                p = arr[i]
+                if (p == "rstype" || p == "fcitx5" || p == "fcitx5-config-qt" ||
+                    p ~ /^libfcitx5(core|config|utils)/) continue
+                hit = (hit == "" ? p : hit ", " p)
+            }
+            if (hit != "") print hit ": " path
+        }' | sort -u || true)"
+    if [ -n "$conflicts" ]; then
+        printf '错误: 以下文件与系统已安装软件包冲突（用户机器上 dpkg 解包会失败）:\n%s\n' "$conflicts" >&2
+        die "请从包中剔除这些文件，或在 DEBIAN/control 中声明对应包的 Replaces/Conflicts"
+    fi
+fi
 
 (cd "$STAGE" && find etc usr -type f | sort | xargs -r md5sum > "$STAGE/DEBIAN/md5sums")
 chmod 644 "$STAGE/DEBIAN/control" "$STAGE/DEBIAN/md5sums" "$STAGE/DEBIAN/conffiles"

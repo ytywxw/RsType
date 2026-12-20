@@ -15,22 +15,26 @@
 //! 实际使用见 `crates/rstype-cli` 与 `crates/rstype-ffi`。
 
 pub mod calc;
+pub mod clipboard;
 pub mod datetime;
 pub mod emoji;
 pub mod engine;
 pub mod lexicon;
 pub mod options;
 pub mod paths;
+pub mod punct;
+pub mod stats;
 pub mod syllable;
 pub mod user;
 
 pub use engine::{Action, Candidate, CandidateKind, Engine};
 pub use lexicon::Lexicon;
-pub use options::{CandidateLayout, FuzzyOptions, Options};
+pub use options::{FuzzyOptions, Options};
+pub use punct::{fullwidth_char, MoveDir, PunctAction, PunctKey, PunctState};
 pub use user::{Phrases, UserModel};
 
 /// 引擎版本号（来自 Cargo.toml）。
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// C ABI 版本号；不兼容变更时递增。
-pub const ABI_VERSION: u32 = 2;
+pub const ABI_VERSION: u32 = 5;

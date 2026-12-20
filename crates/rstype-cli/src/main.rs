@@ -77,7 +77,14 @@ fn find_lexicon(arg: &Option<PathBuf>) -> Option<PathBuf> {
 fn load_engine(lexicon_arg: &Option<PathBuf>, config_arg: &Option<PathBuf>) -> Result<Engine, String> {
     let path = find_lexicon(lexicon_arg).ok_or_else(|| "找不到 lexicon.bin，请先运行 rstype-dict build 或用 --lexicon 指定".to_string())?;
     let lex = Lexicon::load(&path).map_err(|e| format!("加载词库 {} 失败: {e}", path.display()))?;
-    let cfg_path = config_arg.clone().unwrap_or_else(|| paths::fcitx5_config_dir().join("conf/rstype.conf"));
+    let cfg_path = match config_arg.clone() {
+        Some(p) => p,
+        None => {
+            // RF-03：规范路径 ~/.config/rstype/rstype.conf；首次读取时从旧路径只读迁移
+            let _ = rstype_config::migrate_legacy_config_if_needed();
+            paths::config_path()
+        }
+    };
     let cfg = if cfg_path.exists() { Config::load(&cfg_path) } else { Config::default() };
     let options: Options = cfg.to_options();
     let engine = Engine::new(Arc::new(lex), options)
@@ -208,7 +215,7 @@ fn cmd_demo(lexicon_arg: &Option<PathBuf>, config_arg: &Option<PathBuf>) -> Resu
         ("shurufa", "输入法"),
         ("github", "GitHub（中英混打）"),
         ("xi'an", "西安（隔音符）"),
-        ("weixin", "微信"),
+        ("xinwen", "新闻"),
         ("qingchuli", "请处理"),
         ("qingchuliyixia", "请处理一下"),
         ("mingtiangaishangbanle", "明天该上班了"),
