@@ -47,6 +47,13 @@ PATTERNS=(
     'startBackgroundUpdateCheck|check-update|rstype-update|RSTYPE_NO_UPDATE_CHECK'
     # 配置解析 / 平台适配层直连
     'busctl|rstype\.conf|parse_bool|Config::load|classicui|UseDarkTheme|fcitx5/conf|std::ifstream|std::ofstream|fopen\(|getline\('
+    # v0.2 业务不得进入 addon：繁简输出 / 自动空格 / 标点选词 / 分音节 / 光标模式
+    'OpenCC|opencc|Traditional|traditional|简繁|繁简|繁化|AutoSpace|autoSpace|自动空格'
+    'SemicolonSelect|semicolonSelect|CursorMoveMode|cursorMoveMode|SyllableSeparator|syllableSeparator|分音节'
+    # v0.2 方案引擎 / 码表 / u 模式数据与逻辑
+    'shuangpin|Shuangpin|双拼|wubi|Wubi|五笔|scheme|Scheme|glyph|Glyph|笔顺|拆字|uMode|UMode'
+    # v0.2 输入法环境切换与数据文件读取
+    'env-snapshot|envSnapshot|im-config|use-system|use-rstype|\.bin|\.json|/usr/share/rstype'
 )
 echo "== 禁止残留实现审计"
 for pat in "${PATTERNS[@]}"; do
@@ -66,7 +73,7 @@ for sym in \
     'clipboarddRequest' 'clipboarddTrySpawn' 'syncClipboardFromService' 'currentClipboardKey' \
     'InputdBridge' 'inputdBridgeStart' 'inputdBridgeReportMode' 'applyAction' 'applyPunctActions' \
     'updateUI' 'class RsTypeEngine' 'class RsTypeCandidateList' 'class RsTypeCandidateWord' \
-    'AddonFactory' 'reloadConfig' 'syncStatusAction' 'RsTypeEngineFactory'; do
+    'AddonFactory' 'reloadConfig' 'syncStatusAction' 'RsTypeEngineFactory' 'envSwitchSpawn'; do
     if grep -qE -- "$sym" "$CPP" "$HDR"; then
         echo "  · $sym"
     fi

@@ -1,0 +1,88 @@
+diff --git a/src/frontend/fcitx4frontend/fcitx4frontend.cpp b/src/frontend/fcitx4frontend/fcitx4frontend.cpp
+--- a/src/frontend/fcitx4frontend/fcitx4frontend.cpp
++++ b/src/frontend/fcitx4frontend/fcitx4frontend.cpp
+@@ -6,6 +6,8 @@
+  */
+ 
+ #include "fcitx4frontend.h"
++#include <fcntl.h>
++#include <unistd.h>
+ #include "fcitx-utils/dbus/message.h"
+ #include "fcitx-utils/dbus/objectvtable.h"
+ #include "fcitx-utils/dbus/servicewatcher.h"
+@@ -71,8 +73,12 @@
+         bus_->attachEventLoop(&instance_->eventLoop());
+         bus_->addObjectVTable("/inputmethod", FCITX_INPUTMETHOD_DBUS_INTERFACE,
+                               *this);
+-        Flags<dbus::RequestNameFlag> requestFlag =
+-            dbus::RequestNameFlag::ReplaceExisting;
++        // 允许排队等待名称：旧输入法进程仍占用 org.fcitx.Fcitx-<display> 时，
++        // 新实例可先完成词库/界面预热，旧进程退出后由 D-Bus 直接完成交接，
++        // 避免名称出现“无主”空窗。
++        Flags<dbus::RequestNameFlag> requestFlag{
++            dbus::RequestNameFlag::ReplaceExisting,
++            dbus::RequestNameFlag::Queue};
+         auto dbusServiceName =
+             stringutils::concat(FCITX_DBUS_SERVICE, "-", display);
+         bus_->requestName(dbusServiceName, requestFlag);
+@@ -99,10 +105,27 @@
+                                           StandardPath::Type::Config),
+                                       path);
+         }
++
++        // 监听名称所有权：交接到本实例后重写地址文件，触发已运行客户端的
++        // GFileMonitor 重连并重建输入上下文。
++        watcher_ = std::make_unique<dbus::ServiceWatcher>(*bus_);
++        nameWatch_ = watcher_->watchService(
++            dbusServiceName,
++            [this](const std::string &, const std::string &,
++                   const std::string &newName) {
++                const bool owned =
++                    !newName.empty() && newName == bus_->uniqueName();
++                nameOwned_ = owned;
++                if (owned) {
++                    rewriteAddressFile();
++                }
++            });
+     }
+ 
+     ~Fcitx4InputMethod() override {
+-        if (!pathWrote_.empty()) {
++        // 仅当名称仍归本实例所有时删除地址文件，避免被替换的旧实例在退出时
++        // 删掉新实例已经写好的文件。
++        if (nameOwned_ && !pathWrote_.empty()) {
+             unlink(pathWrote_.data());
+         }
+     }
+@@ -117,11 +140,31 @@
+     // V1 and V2 are too old, so we just ignore them.
+     FCITX_OBJECT_VTABLE_METHOD(createICv3, "CreateICv3", "si", "ibuuuu");
+ 
++    void rewriteAddressFile() {
++        if (pathWrote_.empty()) {
++            return;
++        }
++        int fd = ::open(pathWrote_.c_str(),
++                        O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
++        if (fd < 0) {
++            return;
++        }
++        auto address = bus_->address();
++        fs::safeWrite(fd, address.c_str(), address.size() + 1);
++        pid_t pid = 0;
++        fs::safeWrite(fd, &pid, sizeof(pid_t));
++        fs::safeWrite(fd, &pid, sizeof(pid_t));
++        ::close(fd);
++    }
++
+     int display_;
+     Fcitx4FrontendModule *module_;
+     Instance *instance_;
+     std::unique_ptr<dbus::Bus> bus_;
++    std::unique_ptr<dbus::ServiceWatcher> watcher_;
++    std::unique_ptr<HandlerTableEntry<dbus::ServiceWatcherCallback>> nameWatch_;
+     std::string pathWrote_;
++    bool nameOwned_ = false;
+ };
+ 
+ class Fcitx4InputContext : public InputContext,

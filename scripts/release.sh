@@ -4,7 +4,7 @@
 # 发布内容（都在同一个 Release v<version> 下）：
 #   - rstype_<version>_<arch>.deb   安装包（来自 dist/，由 scripts/package-deb.sh 生成）
 #   - update-<arch>.json            自动更新清单（由 scripts/make-update-manifest.sh 生成；
-#                                   客户端内置更新源固定读取 releases/latest/download/update-<arch>.json）
+#                                   客户端内置更新地址固定读取 releases/latest/download/update-<arch>.json）
 #   - SHA256SUMS                    所有资产的校验和
 #
 # 前置条件：

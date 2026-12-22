@@ -22,6 +22,8 @@ static const char *kICInterface = "org.fcitx.Fcitx.InputContext1";
 
 static char g_commits[8192];
 static size_t g_commits_len = 0;
+static char g_preedits[16384];
+static size_t g_preedits_len = 0;
 
 static int on_commit(sd_bus_message *m, void *userdata, sd_bus_error *error) {
     (void)userdata;
@@ -61,6 +63,25 @@ static int on_preedit(sd_bus_message *m, void *userdata, sd_bus_error *error) {
     sd_bus_message_exit_container(m);
     printf("PREEDIT:%s\n", buf);
     fflush(stdout);
+    if (buf[0] && g_preedits_len + strlen(buf) + 2 < sizeof(g_preedits)) {
+        size_t n = strlen(buf);
+        memcpy(g_preedits + g_preedits_len, buf, n);
+        g_preedits_len += n;
+        g_preedits[g_preedits_len++] = '\n';
+        g_preedits[g_preedits_len] = '\0';
+    }
+    return 0;
+}
+
+static int has_preedit_entry(const char *s) {
+    size_t n = strlen(s);
+    const char *p = g_preedits;
+    while ((p = strchr(p, '\n')) != NULL) {
+        p++;
+        if (strncmp(p, s, n) == 0 && p[n] == '\n') {
+            return 1;
+        }
+    }
     return 0;
 }
 
@@ -78,6 +99,14 @@ static uint32_t char_to_keysym(char c) {
         return 0xff54; /* Down */
     case '\x02':
         return 0xff52; /* Up */
+    case '\x05':
+        return 0xff51; /* Left */
+    case '\x06':
+        return 0xff53; /* Right */
+    case '\x07':
+        return 0xff55; /* Page_Up */
+    case '\x0b':
+        return 0xff56; /* Page_Down */
     default:
         return (uint32_t)(unsigned char)c;
     }
@@ -91,12 +120,33 @@ int main(int argc, char **argv) {
     const char *keys = argv[1];
     const char *expect[16];
     int expect_n = 0;
+    const char *expect_preedit[8];
+    int expect_preedit_n = 0;
+    const char *reject_preedit[8];
+    int reject_preedit_n = 0;
+    g_preedits[0] = '\n';
+    g_preedits[1] = '\0';
+    g_preedits_len = 1;
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "--expect") == 0) {
             while (i + 1 < argc && strncmp(argv[i + 1], "--", 2) != 0) {
                 i++;
                 if (expect_n < 16) {
                     expect[expect_n++] = argv[i];
+                }
+            }
+        } else if (strcmp(argv[i], "--expect-preedit") == 0) {
+            while (i + 1 < argc && strncmp(argv[i + 1], "--", 2) != 0) {
+                i++;
+                if (expect_preedit_n < 8) {
+                    expect_preedit[expect_preedit_n++] = argv[i];
+                }
+            }
+        } else if (strcmp(argv[i], "--reject-preedit") == 0) {
+            while (i + 1 < argc && strncmp(argv[i + 1], "--", 2) != 0) {
+                i++;
+                if (reject_preedit_n < 8) {
+                    reject_preedit[reject_preedit_n++] = argv[i];
                 }
             }
         }
@@ -228,10 +278,10 @@ int main(int argc, char **argv) {
             fprintf(stderr, "key %u r=%d handled=%d\n", kv, r, handled);
         }
         sd_bus_message_unref(kr);
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < 5; i++) {
             while (sd_bus_process(bus, NULL) > 0) {
             }
-            usleep(10 * 1000);
+            usleep(12 * 1000);
         }
     }
     for (int i = 0; i < 40; i++) {
@@ -253,6 +303,18 @@ int main(int argc, char **argv) {
             failed = 1;
         } else {
             pos = (size_t)(hit - g_commits) + strlen(expect[i]);
+        }
+    }
+    for (int i = 0; i < expect_preedit_n; i++) {
+        if (!has_preedit_entry(expect_preedit[i])) {
+            fprintf(stderr, "EXPECT-PREEDIT-FAIL: 未观察到预编辑「%s」\n", expect_preedit[i]);
+            failed = 1;
+        }
+    }
+    for (int i = 0; i < reject_preedit_n; i++) {
+        if (has_preedit_entry(reject_preedit[i])) {
+            fprintf(stderr, "REJECT-PREEDIT-FAIL: 不应出现预编辑「%s」\n", reject_preedit[i]);
+            failed = 1;
         }
     }
     if (expect_n > 0 && !failed) {

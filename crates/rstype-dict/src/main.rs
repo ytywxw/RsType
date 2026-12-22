@@ -16,8 +16,11 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
+use rstype_core::glyph::{build_glyph, GlyphBuildEntry, GlyphData};
 use rstype_core::lexicon::{Builder, Lexicon};
+use rstype_core::scheme::{build_codetable, build_scheme, CodeTable, ShuangpinScheme};
 use rstype_core::syllable;
+use rstype_core::traditional::{build_trad_table, parse_opencc_text, TradTable};
 
 const DEFAULT_CN_DICTS: &[&str] = &[
     "cn_dicts/8105.dict.yaml",
@@ -85,8 +88,57 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("build-glyph") => match cmd_build_glyph(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("rstype-dict: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("check-glyph") => match cmd_check_glyph(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("rstype-dict: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("build-trad") => match cmd_build_trad(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("rstype-dict: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("check-trad") => match cmd_check_trad(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("rstype-dict: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("build-scheme") => match cmd_build_scheme(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("rstype-dict: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("check-scheme") => match cmd_check_scheme(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("rstype-dict: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("build-wubi") => match cmd_build_wubi(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("rstype-dict: {e}");
+                ExitCode::FAILURE
+            }
+        },
         _ => {
-            eprintln!("用法:\n  rstype-dict build --rime-dir <rime-ice 目录> --out <lexicon.bin> [--corpus <语料.txt>] [--tencent-dict <已注音 tencent.dict.yaml>] [--no-en] [--no-tencent]\n  rstype-dict check <lexicon.bin>");
+            eprintln!("用法:\n  rstype-dict build --rime-dir <rime-ice 目录> --out <lexicon.bin> [--corpus <语料.txt>] [--tencent-dict <已注音 tencent.dict.yaml>] [--no-en] [--no-tencent]\n  rstype-dict check <lexicon.bin>\n  rstype-dict build-trad --dict-dir <OpenCC data/dictionary 目录> --out <trad.bin>\n  rstype-dict check-trad <trad.bin>\n  rstype-dict build-glyph --data-dir <fetch-glyph-data.sh 输出目录> --out <glyph.bin>\n  rstype-dict check-glyph <glyph.bin>\n  rstype-dict build-scheme --dir <方案源目录> --out <schemes 输出目录>\n  rstype-dict check-scheme <方案目录 或 .scheme 文件>...\n  rstype-dict build-wubi --dict <五笔码表.dict.yaml> --out <方案.scheme> [--id wubi86|wubi98 --name 五笔86|五笔98]");
             ExitCode::FAILURE
         }
     }
@@ -709,6 +761,674 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
         }
     }
     assert!(missing.is_empty());
+    Ok(())
+}
+
+fn single_char(s: &str) -> Option<char> {
+    let mut it = s.chars();
+    match (it.next(), it.next()) {
+        (Some(c), None) => Some(c),
+        _ => None,
+    }
+}
+
+/// 展开 Conway 笔顺模式中的平铺括号分组（如 `(1112|3112|3332)`、`(|4)`）。
+/// 不支持反向引用 `\1` 与嵌套括号：官方 8105 字表中大陆笔顺缺失的 273 字均无这类模式，
+/// 已由大陆笔顺覆盖的字不会走到这里；遇到则返回 `None`。
+/// 返回全部展开结果（首个非空结果为采用的规范笔顺，与模式中的首选写法一致）。
+fn expand_conway(pattern: &str) -> Option<Vec<String>> {
+    const MAX_ALT: usize = 4096;
+    let bs = pattern.as_bytes();
+    let mut out: Vec<String> = vec![String::new()];
+    let mut i = 0;
+    while i < bs.len() {
+        match bs[i] {
+            b'1'..=b'5' => {
+                for s in &mut out {
+                    s.push(bs[i] as char);
+                }
+                i += 1;
+            }
+            b'(' => {
+                let mut depth = 0usize;
+                let mut end = None;
+                for (j, &c) in bs.iter().enumerate().skip(i) {
+                    if c == b'(' {
+                        depth += 1;
+                        if depth > 1 {
+                            return None;
+                        }
+                    } else if c == b')' {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = Some(j);
+                            break;
+                        }
+                    }
+                }
+                let end = end?;
+                let inner = &pattern[i + 1..end];
+                let opts: Vec<&str> = inner.split('|').collect();
+                if opts.iter().any(|o| !o.bytes().all(|c| (b'1'..=b'5').contains(&c))) {
+                    return None;
+                }
+                let mut next = Vec::new();
+                for base in &out {
+                    for o in &opts {
+                        if next.len() >= MAX_ALT {
+                            return None;
+                        }
+                        let mut s = base.clone();
+                        s.push_str(o);
+                        next.push(s);
+                    }
+                }
+                out = next;
+                i = end + 1;
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+fn cmd_build_glyph(args: &[String]) -> Result<(), String> {
+    let mut data_dir: Option<PathBuf> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--data-dir" => {
+                data_dir = args.get(i + 1).map(PathBuf::from);
+                i += 2;
+            }
+            "--out" => {
+                out = args.get(i + 1).map(PathBuf::from);
+                i += 2;
+            }
+            other => return Err(format!("未知参数: {other}")),
+        }
+    }
+    let data_dir = data_dir.ok_or("缺少 --data-dir")?;
+    let out = out.ok_or("缺少 --out")?;
+    let t0 = Instant::now();
+    let read = |name: &str| -> Result<String, String> {
+        let p = data_dir.join(name);
+        fs::read_to_string(&p).map_err(|e| {
+            format!("读取 {} 失败: {e}（可用 scripts/fetch-glyph-data.sh 获取）", p.display())
+        })
+    };
+    let official_text = read("official.txt")?;
+    let ccs_text = read("strokes_ccs.tsv")?;
+    let conway_text = read("strokes_conway.tsv")?;
+    let chaizi_text = read("chaizi.tsv")?;
+    let ranking_text = read("ranking.txt")?;
+
+    // 1) 官方 8105 字表
+    let mut official: Vec<char> = Vec::new();
+    let mut official_set: HashSet<char> = HashSet::new();
+    for line in official_text.lines() {
+        let s = line.trim();
+        if let Some(c) = single_char(s) {
+            if official_set.insert(c) {
+                official.push(c);
+            }
+        }
+    }
+    if official.is_empty() {
+        return Err("官方字表为空".to_string());
+    }
+
+    // 2) 大陆笔顺（主数据）
+    let mut ccs: HashMap<char, String> = HashMap::new();
+    for line in ccs_text.lines() {
+        let Some((k, v)) = line.split_once('\t') else { continue };
+        let Some(c) = single_char(k.trim()) else { continue };
+        let v = v.trim();
+        if !v.is_empty() && v.bytes().all(|b| (b'1'..=b'5').contains(&b)) {
+            ccs.entry(c).or_insert_with(|| v.to_string());
+        }
+    }
+
+    // 3) Conway 笔顺模式（补齐大陆笔顺缺失的扩展区字）
+    let mut conway: HashMap<char, String> = HashMap::new();
+    for line in conway_text.lines() {
+        let Some((k, v)) = line.split_once('\t') else { continue };
+        let Some(c) = single_char(k.trim()) else { continue };
+        conway.entry(c).or_insert_with(|| v.trim().to_string());
+    }
+
+    // 4) 拆字：保留源数据中首个 2–4 单字部件且部件均在官方字表内的拆法
+    let mut chaizi: HashMap<char, Vec<char>> = HashMap::new();
+    for line in chaizi_text.lines() {
+        let Some((k, v)) = line.split_once('\t') else { continue };
+        let Some(c) = single_char(k.trim()) else { continue };
+        let parts: Vec<char> = v.trim().chars().collect();
+        if !(2..=4).contains(&parts.len()) {
+            continue;
+        }
+        if !parts.iter().all(|p| official_set.contains(p)) {
+            continue;
+        }
+        chaizi.entry(c).or_insert(parts);
+    }
+
+    // 5) 常用度排名：按首次出现顺序从 1 递增（仅记官方字表内汉字）
+    let mut ranking: HashMap<char, u32> = HashMap::new();
+    let mut next_rank: u32 = 1;
+    for line in ranking_text.lines() {
+        let s = line.trim();
+        if s.is_empty() || s.starts_with('#') {
+            continue;
+        }
+        for c in s.chars() {
+            if official_set.contains(&c) && !ranking.contains_key(&c) {
+                ranking.insert(c, next_rank);
+                next_rank += 1;
+            }
+        }
+    }
+
+    let mut entries: Vec<GlyphBuildEntry> = Vec::with_capacity(official.len());
+    let mut ccs_used = 0usize;
+    let mut conway_used = 0usize;
+    let mut conway_expanded = 0usize;
+    let mut conway_direct = 0usize;
+    let mut comp_count = 0usize;
+    let mut missing: Vec<char> = Vec::new();
+    for &ch in &official {
+        let strokes = if let Some(s) = ccs.get(&ch) {
+            ccs_used += 1;
+            s.clone()
+        } else if let Some(pat) = conway.get(&ch) {
+            let seq = expand_conway(pat)
+                .and_then(|v| v.into_iter().find(|s| !s.is_empty()))
+                .ok_or_else(|| format!("无法展开 {ch} 的 Conway 笔顺模式: {pat}"))?;
+            conway_used += 1;
+            if pat.bytes().all(|b| (b'1'..=b'5').contains(&b)) {
+                conway_direct += 1;
+            } else {
+                conway_expanded += 1;
+            }
+            seq
+        } else {
+            missing.push(ch);
+            continue;
+        };
+        let comps = chaizi.get(&ch).cloned().unwrap_or_default();
+        if !comps.is_empty() {
+            comp_count += 1;
+        }
+        let rank = ranking.get(&ch).copied().unwrap_or(0);
+        entries.push(GlyphBuildEntry { ch, strokes, comps, rank });
+    }
+    if !missing.is_empty() {
+        let sample: String = missing.iter().take(20).collect();
+        return Err(format!("有 {} 个官方字缺少笔顺数据（前若干: {sample}）", missing.len()));
+    }
+    let bytes = build_glyph(&entries)?;
+    if let Some(parent) = out.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("创建目录 {} 失败: {e}", parent.display()))?;
+        }
+    }
+    let tmp = out.with_extension("tmp");
+    fs::write(&tmp, &bytes).map_err(|e| format!("写入 {} 失败: {e}", tmp.display()))?;
+    fs::rename(&tmp, &out).map_err(|e| format!("替换 {} 失败: {e}", out.display()))?;
+    let g = GlyphData::parse(&bytes)?;
+    println!("已生成: {}", out.display());
+    println!(
+        "  官方字表 {} 字，大陆笔顺 {}，Conway 补全 {}（纯数字 {}，正则展开 {}），有拆字 {}，有排名 {}",
+        g.len(),
+        ccs_used,
+        conway_used,
+        conway_direct,
+        conway_expanded,
+        comp_count,
+        ranking.len()
+    );
+    println!(
+        "  文件 {} 字节，耗时 {:.0} ms",
+        bytes.len(),
+        t0.elapsed().as_secs_f64() * 1000.0
+    );
+    Ok(())
+}
+
+fn cmd_check_glyph(args: &[String]) -> Result<(), String> {
+    let path = args.first().ok_or("缺少 glyph.bin 路径")?;
+    let t0 = Instant::now();
+    let g = GlyphData::load(Path::new(path))?;
+    println!("加载成功: {path}");
+    let mut with_comps = 0usize;
+    let mut ranked = 0usize;
+    let mut min_s = usize::MAX;
+    let mut max_s = 0usize;
+    for i in 0..g.len() {
+        let e = g.entry_by_index(i).ok_or("条目索引越界")?;
+        let n = g.strokes(e).len();
+        min_s = min_s.min(n);
+        max_s = max_s.max(n);
+        if e.comp_count > 0 {
+            with_comps += 1;
+        }
+        if e.rank > 0 {
+            ranked += 1;
+        }
+    }
+    println!(
+        "  版本 {}，条目 {} 字，有拆字 {}，有排名 {}，笔画长度 {}..={}，文件 {} 字节，耗时 {:.2} ms",
+        g.version(),
+        g.len(),
+        with_comps,
+        ranked,
+        min_s,
+        max_s,
+        g.file_len(),
+        t0.elapsed().as_secs_f64() * 1000.0
+    );
+    let checks: Vec<(char, &str, Vec<char>, Option<u32>)> = vec![
+        ('一', "1", vec![], Some(3)),
+        ('明', "25113511", vec!['日', '月'], Some(186)),
+        ('好', "531521", vec!['女', '子'], None),
+        ('淼', "253425342534", vec!['水', '水', '水'], None),
+        ('㤘', "24435511", vec![], None),
+    ];
+    for (ch, want_strokes, want_comps, want_rank) in checks {
+        let e = g.lookup(ch).ok_or_else(|| format!("自检失败：缺少字 {ch}"))?;
+        let strokes = std::str::from_utf8(g.strokes(e)).map_err(|_| "笔画不是 UTF-8".to_string())?;
+        let comps = g.comps(e);
+        println!("  {ch}: 笔画 {strokes}，部件 {:?}，排名 {}", comps.iter().collect::<String>(), e.rank);
+        if strokes != want_strokes {
+            return Err(format!("自检失败：{ch} 期望笔画 {want_strokes}，实际 {strokes}"));
+        }
+        if comps != want_comps {
+            return Err(format!("自检失败：{ch} 期望部件 {:?}，实际 {:?}", want_comps, comps));
+        }
+        if let Some(r) = want_rank {
+            if e.rank != r {
+                return Err(format!("自检失败：{ch} 期望排名 {r}，实际 {}", e.rank));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cmd_build_trad(args: &[String]) -> Result<(), String> {
+    let mut dict_dir: Option<PathBuf> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dict-dir" => {
+                dict_dir = args.get(i + 1).map(PathBuf::from);
+                i += 2;
+            }
+            "--out" => {
+                out = args.get(i + 1).map(PathBuf::from);
+                i += 2;
+            }
+            other => return Err(format!("未知参数: {other}")),
+        }
+    }
+    let dict_dir = dict_dir.ok_or("缺少 --dict-dir")?;
+    let out = out.ok_or("缺少 --out")?;
+    let t0 = Instant::now();
+    let char_path = dict_dir.join("STCharacters.txt");
+    let phrase_path = dict_dir.join("STPhrases.txt");
+    let char_text = fs::read_to_string(&char_path)
+        .map_err(|e| format!("读取 {} 失败: {e}（可用 scripts/fetch-opencc.sh 获取）", char_path.display()))?;
+    let phrase_text = fs::read_to_string(&phrase_path)
+        .map_err(|e| format!("读取 {} 失败: {e}（可用 scripts/fetch-opencc.sh 获取）", phrase_path.display()))?;
+    let (c1, p1) = parse_opencc_text(&char_text);
+    let (c2, p2) = parse_opencc_text(&phrase_text);
+    let mut chars = c1;
+    chars.extend(c2);
+    let mut phrases = p1;
+    phrases.extend(p2);
+    let bytes = build_trad_table(&chars, &phrases)?;
+    if let Some(parent) = out.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建目录 {} 失败: {e}", parent.display()))?;
+    }
+    let tmp = out.with_extension("tmp");
+    fs::write(&tmp, &bytes).map_err(|e| format!("写入 {} 失败: {e}", tmp.display()))?;
+    fs::rename(&tmp, &out).map_err(|e| format!("替换 {} 失败: {e}", out.display()))?;
+    let table = TradTable::parse(&bytes)?;
+    println!("已生成: {}", out.display());
+    println!(
+        "  字表 {} 项，词组 {} 项，文件 {} 字节，耗时 {:.0} ms",
+        table.char_count(),
+        table.phrase_count(),
+        bytes.len(),
+        t0.elapsed().as_secs_f64() * 1000.0
+    );
+    Ok(())
+}
+
+fn cmd_check_trad(args: &[String]) -> Result<(), String> {
+    let path = args.first().ok_or("缺少 trad.bin 路径")?;
+    let t0 = Instant::now();
+    let table = TradTable::load(Path::new(path))?;
+    println!("加载成功: {path}");
+    println!(
+        "  版本 {}，字表 {} 项，词组 {} 项，文件 {} 字节，耗时 {:.2} ms",
+        table.version(),
+        table.char_count(),
+        table.phrase_count(),
+        table.file_len(),
+        t0.elapsed().as_secs_f64() * 1000.0
+    );
+    for (src, want) in [
+        ("中国", "中國"),
+        ("学习", "學習"),
+        ("汉语", "漢語"),
+        ("中华人民共和国", "中華人民共和國"),
+        ("头发", "頭髮"),
+    ] {
+        let got = table.convert(src);
+        println!("  {src} -> {got}");
+        if got != want {
+            return Err(format!("转换自检失败：{src} 期望 {want}，实际 {got}"));
+        }
+    }
+    Ok(())
+}
+
+fn cmd_build_scheme(args: &[String]) -> Result<(), String> {
+    let mut dir: Option<PathBuf> = None;
+    let mut out_dir: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" => {
+                dir = args.get(i + 1).map(PathBuf::from);
+                i += 2;
+            }
+            "--out" => {
+                out_dir = args.get(i + 1).map(PathBuf::from);
+                i += 2;
+            }
+            other => return Err(format!("未知参数: {other}")),
+        }
+    }
+    let dir = dir.ok_or("缺少 --dir")?;
+    let out_dir = out_dir.ok_or("缺少 --out")?;
+    let t0 = Instant::now();
+    let mut entries: Vec<PathBuf> = fs::read_dir(&dir)
+        .map_err(|e| format!("读取目录 {} 失败: {e}", dir.display()))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("txt"))
+        .collect();
+    entries.sort();
+    if entries.is_empty() {
+        return Err(format!("目录 {} 下没有 .txt 方案源文件", dir.display()));
+    }
+    fs::create_dir_all(&out_dir).map_err(|e| format!("创建目录 {} 失败: {e}", out_dir.display()))?;
+    let mut total_bytes = 0usize;
+    let mut built = 0usize;
+    for src_path in &entries {
+        let src = fs::read_to_string(src_path)
+            .map_err(|e| format!("读取 {} 失败: {e}", src_path.display()))?;
+        let bytes = build_scheme(&src)
+            .map_err(|e| format!("{} 校验失败: {e}", src_path.display()))?;
+        let id = ShuangpinScheme::from_bytes(&bytes)
+            .map_err(|e| format!("{} 封装结果无法解析: {e}", src_path.display()))?
+            .id()
+            .to_string();
+        let out_path = out_dir.join(format!("{id}.scheme"));
+        let tmp = out_path.with_extension("scheme.tmp");
+        fs::write(&tmp, &bytes).map_err(|e| format!("写入 {} 失败: {e}", tmp.display()))?;
+        fs::rename(&tmp, &out_path).map_err(|e| format!("替换 {} 失败: {e}", out_path.display()))?;
+        total_bytes += bytes.len();
+        built += 1;
+        println!("  {} -> {}（{} 字节）", src_path.display(), out_path.display(), bytes.len());
+    }
+    println!(
+        "方案构建完成: {} 个，共 {} 字节，耗时 {:.0} ms",
+        built,
+        total_bytes,
+        t0.elapsed().as_secs_f64() * 1000.0
+    );
+    Ok(())
+}
+
+fn check_scheme_file(path: &Path) -> Result<(), String> {
+    let t0 = Instant::now();
+    let bytes = fs::read(path).map_err(|e| format!("读取方案数据 {} 失败: {e}", path.display()))?;
+    if bytes.len() < 20 || &bytes[..4] != b"RSSP" {
+        return Err(format!("{}: 方案数据标识不匹配或过短", path.display()));
+    }
+    let kind = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    match kind {
+        1 => {
+            let s = ShuangpinScheme::from_bytes(&bytes)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            if s.syllable_count() != syllable::SYLLABLES.len() {
+                return Err(format!(
+                    "{}: 覆盖音节 {} 个，应为 {}",
+                    path.display(),
+                    s.syllable_count(),
+                    syllable::SYLLABLES.len()
+                ));
+            }
+            for &syl in syllable::SYLLABLES {
+                let code = s
+                    .encode_syllable(syl)
+                    .ok_or_else(|| format!("{}: 缺少音节 {syl} 的编码", path.display()))?;
+                if s.decode_code(&code).is_none() {
+                    return Err(format!("{}: 编码 {code} 无法解码", path.display()));
+                }
+            }
+            println!(
+                "  {}：id={} 名称={} 数据版本 {}（双拼映射），覆盖音节 {}，文件 {} 字节，耗时 {:.2} ms",
+                path.display(),
+                s.id(),
+                s.name(),
+                s.data_version(),
+                s.syllable_count(),
+                s.file_len(),
+                t0.elapsed().as_secs_f64() * 1000.0
+            );
+            Ok(())
+        }
+        2 => {
+            let t = CodeTable::from_bytes(&bytes)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            t.validate()?;
+            if t.id() == "wubi86" || t.id() == "wubi98" {
+                for (code, want) in [
+                    ("khlg", "中国"),
+                    ("wqvb", "你好"),
+                    ("ggll", "一"),
+                    ("vb", "好"),
+                    ("gggg", "王"),
+                ] {
+                    let entries = t.lookup(code);
+                    if !entries.iter().any(|e| e.text == want) {
+                        return Err(format!("{}: 编码 {code} 缺少条目「{want}」", path.display()));
+                    }
+                }
+                if t.id() == "wubi86" && t.word_code("好") != Some("vbg") {
+                    return Err(format!(
+                        "{}: 「好」首选全码应为 vbg，实际 {:?}",
+                        path.display(),
+                        t.word_code("好")
+                    ));
+                }
+                if t.id() == "wubi86" && t.remaining_code("好", "vb") != Some("g") {
+                    return Err(format!("{}: 「好」余码提示异常", path.display()));
+                }
+            }
+            println!(
+                "  {}：id={} 名称={} 数据版本 {}（码表型），条目 {}，编码 {}，文件 {} 字节，耗时 {:.2} ms",
+                path.display(),
+                t.id(),
+                t.name(),
+                t.data_version(),
+                t.entry_count(),
+                t.code_count(),
+                t.file_len(),
+                t0.elapsed().as_secs_f64() * 1000.0
+            );
+            Ok(())
+        }
+        other => Err(format!("{}: 不支持的方案类型: {other}", path.display())),
+    }
+}
+
+fn cmd_build_wubi(args: &[String]) -> Result<(), String> {
+    let mut dict: Option<PathBuf> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut id = "wubi86".to_string();
+    let mut name = "五笔86".to_string();
+    let mut version: u32 = 1;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dict" => {
+                dict = args.get(i + 1).map(PathBuf::from);
+                i += 2;
+            }
+            "--out" => {
+                out = args.get(i + 1).map(PathBuf::from);
+                i += 2;
+            }
+            "--id" => {
+                id = args.get(i + 1).cloned().ok_or("缺少 --id 参数值")?;
+                i += 2;
+            }
+            "--name" => {
+                name = args.get(i + 1).cloned().ok_or("缺少 --name 参数值")?;
+                i += 2;
+            }
+            "--version" => {
+                version = args
+                    .get(i + 1)
+                    .and_then(|s| s.parse().ok())
+                    .ok_or("--version 参数非法")?;
+                i += 2;
+            }
+            other => return Err(format!("未知参数: {other}")),
+        }
+    }
+    let dict = dict.ok_or("缺少 --dict")?;
+    let out = out.ok_or("缺少 --out")?;
+    let t0 = Instant::now();
+    let src = fs::read_to_string(&dict)
+        .map_err(|e| format!("读取码表 {} 失败: {e}", dict.display()))?;
+    let mut started = false;
+    let mut total_lines = 0usize;
+    let mut skipped_zero = 0usize;
+    let mut skipped_bad = 0usize;
+    let mut rows: Vec<(String, String, u64)> = Vec::new();
+    for raw in src.lines() {
+        let line = raw.trim_end_matches('\r');
+        if !started {
+            if line.trim() == "..." {
+                started = true;
+            }
+            continue;
+        }
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        total_lines += 1;
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() < 2 {
+            skipped_bad += 1;
+            continue;
+        }
+        let text = parts[0].trim();
+        let code = parts[1].trim().to_ascii_lowercase();
+        let weight: u64 = parts
+            .get(2)
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        if text.is_empty()
+            || code.is_empty()
+            || code.len() > 4
+            || !code.bytes().all(|b| (b'a'..=b'y').contains(&b))
+        {
+            skipped_bad += 1;
+            continue;
+        }
+        // 零权重/缺权重条目为扩展区生僻字：不进入码表（不调频，仅过滤无频次生僻字）
+        if weight == 0 {
+            skipped_zero += 1;
+            continue;
+        }
+        if weight > u32::MAX as u64 {
+            skipped_bad += 1;
+            continue;
+        }
+        rows.push((text.to_string(), code, weight));
+    }
+    if !started {
+        return Err(format!("{}: 未找到码表正文（缺少 ... 分隔行）", dict.display()));
+    }
+    if rows.is_empty() {
+        return Err("码表没有有效条目".to_string());
+    }
+    let bytes = build_codetable(&id, &name, version, &rows)?;
+    let t = CodeTable::from_bytes(&bytes)?;
+    t.validate()?;
+    if let Some(parent) = out.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("创建目录 {} 失败: {e}", parent.display()))?;
+        }
+    }
+    let tmp = out.with_extension("scheme.tmp");
+    fs::write(&tmp, &bytes).map_err(|e| format!("写入 {} 失败: {e}", tmp.display()))?;
+    fs::rename(&tmp, &out).map_err(|e| format!("替换 {} 失败: {e}", out.display()))?;
+    println!("  码表源: {}（正文 {} 行）", dict.display(), total_lines);
+    println!(
+        "  跳过: 零权重/无权重 {} 行，非法行 {} 行；收录 {} 条",
+        skipped_zero,
+        skipped_bad,
+        rows.len()
+    );
+    println!(
+        "  {}：id={} 名称={}，条目 {}，编码 {}，文件 {} 字节，耗时 {:.0} ms",
+        out.display(),
+        t.id(),
+        t.name(),
+        t.entry_count(),
+        t.code_count(),
+        bytes.len(),
+        t0.elapsed().as_secs_f64() * 1000.0
+    );
+    Ok(())
+}
+
+fn cmd_check_scheme(args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return Err("缺少方案目录或 .scheme 文件路径".to_string());
+    }
+    let mut files: Vec<PathBuf> = Vec::new();
+    for a in args {
+        let p = PathBuf::from(a);
+        if p.is_dir() {
+            let mut found: Vec<PathBuf> = fs::read_dir(&p)
+                .map_err(|e| format!("读取目录 {} 失败: {e}", p.display()))?
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|x| x.extension().and_then(|s| s.to_str()) == Some("scheme"))
+                .collect();
+            found.sort();
+            if found.is_empty() {
+                return Err(format!("目录 {} 下没有 .scheme 文件", p.display()));
+            }
+            files.extend(found);
+        } else {
+            files.push(p);
+        }
+    }
+    for f in &files {
+        check_scheme_file(f)?;
+    }
+    println!("方案自检完成: {} 个文件全部通过", files.len());
     Ok(())
 }
 

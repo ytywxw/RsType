@@ -1,0 +1,8 @@
+# RsType 内置双拼方案数据（公开键位表；由 rstype-dict build-scheme 打包为带校验的 .scheme）
+id=jiajia
+name=拼音加加
+kind=shuangpin
+version=1
+initial=b:b p:p m:m f:f d:d t:t n:n l:l g:g k:k h:h j:j q:q x:x zh:v ch:u sh:i r:r z:z c:c s:s y:y w:w
+final=a:a o:o e:e i:i u:u v:v ai:s ei:w ui:v ao:d ou:p iu:n ie:m ue:x ve:x er:r an:f en:r in:l un:z ang:g eng:t ing:q ong:y ia:b iao:k ian:j iang:h iong:y ua:b uai:x uan:c uang:h uo:o
+zero=a:aa ai:as an:af ang:ag ao:ad e:ee ei:ew en:er eng:et er:eq o:oo ou:op

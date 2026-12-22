@@ -2,6 +2,7 @@
 //!
 //! 只读检查，不修改任何文件；输出不包含用户输入内容。
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -132,15 +133,26 @@ pub fn collect() -> (String, usize) {
     };
     if let Some(effective) = effective_conf {
         let cfg = Config::load(&effective);
+        let scheme_label = if cfg.scheme == "full" {
+            "全拼".to_string()
+        } else {
+            cfg.scheme.clone()
+        };
         r.ok(
             "配置文件",
             format!(
-                "{}（标点={}）",
+                "{}（方案={}，标点={}，繁体={}，u 模式={}，五笔自动上屏/余码={}/{}，打字统计={}）",
                 effective.display(),
+                scheme_label,
                 match cfg.punctuation_style {
                     PunctuationStyle::Fullwidth => "全角",
                     PunctuationStyle::Halfwidth => "半角",
                 },
+                if cfg.traditional_output { "开" } else { "关" },
+                if cfg.umode_enabled { "开" } else { "关" },
+                if cfg.wubi_auto_commit { "开" } else { "关" },
+                if cfg.wubi_show_remaining { "开" } else { "关" },
+                if cfg.stats_enabled { "开" } else { "关" },
             ),
         );
         let text = std::fs::read_to_string(&effective).unwrap_or_default();
@@ -207,6 +219,171 @@ pub fn collect() -> (String, usize) {
             "词库",
             format!("未找到 lexicon.bin（已查找: {}）", cands.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")),
         ),
+    }
+
+    // 2.5) 输入方案 / 简繁映射 / u 模式字库 / 打字统计目录
+    let mut scheme_ok: Vec<String> = Vec::new();
+    let mut scheme_bad: Vec<String> = Vec::new();
+    let builtin_ids = rstype_core::scheme::BUILTIN_SCHEMES
+        .iter()
+        .copied()
+        .chain(rstype_core::scheme::CODETABLE_SCHEMES.iter().copied());
+    for (id, _name) in builtin_ids {
+        match rstype_core::scheme::load_scheme_any(id, None) {
+            Ok(s) => scheme_ok.push(format!("{}（{}）", s.name(), s.id())),
+            Err(e) => scheme_bad.push(format!("{id}: {e}")),
+        }
+    }
+    if scheme_bad.is_empty() {
+        r.ok(
+            "输入方案数据",
+            format!(
+                "{} 套均可用：{}（查找顺序: RSTYPE_SCHEMES → {} → /usr/share/rstype/schemes → /usr/local/share/rstype/schemes）",
+                scheme_ok.len(),
+                scheme_ok.join("、"),
+                data_dir.join("schemes").display()
+            ),
+        );
+    } else {
+        r.warn(
+            "输入方案数据",
+            format!(
+                "{}/{} 套可用；不可用项在设置中置灰并回退全拼：{}",
+                scheme_ok.len(),
+                scheme_ok.len() + scheme_bad.len(),
+                scheme_bad.join("；")
+            ),
+        );
+    }
+    match rstype_core::traditional::load_trad_default(None) {
+        Ok(t) => r.ok(
+            "简繁映射表",
+            format!(
+                "trad.bin（字表 {}，词组 {}，{} KB）",
+                t.char_count(),
+                t.phrase_count(),
+                t.file_len() / 1024
+            ),
+        ),
+        Err(e) => r.line(format!(
+            "[·] 简繁映射表: 未安装或不可用（{e}）；开启繁体输出时自动回退简体"
+        )),
+    }
+    match rstype_core::glyph::load_glyph_default(None) {
+        Ok(g) => r.ok(
+            "u 模式字库",
+            format!("glyph.bin（{} 字，{} KB）", g.len(), g.file_len() / 1024),
+        ),
+        Err(e) => r.warn(
+            "u 模式字库",
+            format!("{e}；u 模式自动禁用，全拼不受影响"),
+        ),
+    }
+    let stats_cfg = Config::load(&conf_path);
+    let stats_dir = paths::stats_dir();
+    let mut stats_files = 0usize;
+    let mut stats_bad = 0usize;
+    if stats_dir.exists() {
+        if let Ok(entries) = std::fs::read_dir(&stats_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|s| s.to_str()) != Some("json") {
+                    continue;
+                }
+                let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if !rstype_core::stats::is_valid_date(stem) {
+                    continue;
+                }
+                stats_files += 1;
+                let ok = std::fs::read_to_string(&p)
+                    .ok()
+                    .and_then(|t| rstype_core::stats::StatsDay::from_json(&t))
+                    .is_some_and(|day| day.date == stem);
+                if !ok {
+                    stats_bad += 1;
+                }
+            }
+        }
+    }
+    if stats_bad > 0 {
+        r.warn(
+            "打字统计",
+            format!(
+                "目录 {} 中有 {} 个统计文件无法解析或已损坏（不计入汇总；可在设置「统计」页清空）",
+                stats_dir.display(),
+                stats_bad
+            ),
+        );
+    } else if stats_cfg.stats_enabled {
+        r.ok(
+            "打字统计",
+            format!(
+                "已开启（保留 {} 天，已记录 {} 天；只统计计数与字数，不记录输入内容）；目录 {}",
+                stats_cfg.stats_retention_days,
+                stats_files,
+                stats_dir.display()
+            ),
+        );
+    } else if stats_files > 0 {
+        r.ok(
+            "打字统计",
+            format!(
+                "已关闭（历史记录 {} 天，保留 {} 天，可一键清空）；目录 {}",
+                stats_files,
+                stats_cfg.stats_retention_days,
+                stats_dir.display()
+            ),
+        );
+    } else {
+        r.line(format!(
+            "[·] 打字统计: 默认关闭（启用后按天写入 {}，只统计计数与字数，不记录输入内容）",
+            stats_dir.display()
+        ));
+    }
+
+    // R-84 输入法环境切换状态（只读检查，不创建快照）
+    let env_snap_path = crate::env_switch::env_snapshot_path();
+    if env_snap_path.exists() {
+        match crate::env_switch::Snapshot::load(&env_snap_path) {
+            Ok(snap) => {
+                let meta = std::fs::metadata(&env_snap_path).ok();
+                let mode_bits = meta
+                    .as_ref()
+                    .map(|m| m.permissions().mode() & 0o777)
+                    .unwrap_or(0);
+                let mode_now = crate::env_switch::read_mode();
+                let desc = format!(
+                    "当前模式={}，原框架={}，系统基准={}（{}），快照={}",
+                    mode_now,
+                    snap.framework,
+                    snap.baseline_path,
+                    if snap.baseline_found { "可用" } else { "缺失或无效" },
+                    env_snap_path.display()
+                );
+                if mode_bits != 0o600 {
+                    r.warn(
+                        "输入法环境",
+                        format!("{desc}；快照权限应为 0600，实际 {:04o}（可重新运行 rstype-config env redetect）", mode_bits),
+                    );
+                } else {
+                    r.ok("输入法环境", desc);
+                }
+                if !snap.baseline_found && !snap.baseline_error.is_empty() {
+                    r.line(format!("[·] 输入法环境基准说明: {}", snap.baseline_error));
+                }
+            }
+            Err(e) => r.warn(
+                "输入法环境",
+                format!("{e}；可运行 rstype-config env redetect 重新生成"),
+            ),
+        }
+    } else {
+        r.line(format!(
+            "[·] 输入法环境: 尚未生成用户快照（默认 rstype 接管模式；首次启用或运行 rstype-config env status 时生成 {}）",
+            env_snap_path.display()
+        ));
     }
 
     // 3) fcitx5 与插件
@@ -354,14 +531,14 @@ pub fn collect() -> (String, usize) {
     let builtin_url = crate::update::default_update_url(crate::update::current_arch());
     let configured = upd_cfg.update_url.trim();
     let source = if !configured.is_empty() {
-        format!("配置文件覆盖：{configured}")
+        format!("配置覆盖：{configured}")
     } else if builtin_url.is_empty() {
-        "内置 GitHub Releases 更新源尚未配置（开发版本）".to_string()
+        "暂无可用更新检查地址（开发版本）".to_string()
     } else {
-        format!("内置 GitHub Releases：{builtin_url}")
+        format!("内置地址：{builtin_url}")
     };
     r.line(format!(
-        "[·] 自动更新: CheckUpdate={}，更新源={}（默认开启，后台每天最多检查一次，失败约 1 小时后重试；发现新版本只提示，由用户在设置中确认后下载并安装；安全方案见 docs/自动更新方案.md）",
+        "[·] 自动更新: CheckUpdate={}，更新检查地址={}（默认开启，后台每天最多检查一次，失败约 1 小时后重试；发现新版本只提示，由用户在设置中确认后下载并安装；安全方案见 docs/自动更新方案.md）",
         if upd_cfg.check_update { "True" } else { "False" },
         source
     ));

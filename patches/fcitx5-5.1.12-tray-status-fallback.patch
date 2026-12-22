@@ -1,0 +1,94 @@
+--- a/src/modules/notificationitem/dbusmenu.cpp
++++ b/src/modules/notificationitem/dbusmenu.cpp
+@@ -7,6 +7,7 @@
+ #include "dbusmenu.h"
+ #include "fcitx/action.h"
+ #include "fcitx/inputcontext.h"
++#include "fcitx/inputcontextmanager.h"
+ #include "fcitx/inputmethodentry.h"
+ #include "fcitx/inputmethodmanager.h"
+ #include "fcitx/menu.h"
+@@ -109,7 +110,16 @@
+     } else {
+         // Remove prefix.
+         id -= builtInIds;
+-        if (auto *ic = lastRelevantIc()) {
++        auto *ic = lastRelevantIc();
++        if (!ic || ic->statusArea().allActions().empty()) {
++            if (auto *dummy = parent_->instance()
++                                  ->inputContextManager()
++                                  .dummyInputContext();
++                dummy && !dummy->statusArea().allActions().empty()) {
++                ic = dummy;
++            }
++        }
++        if (ic) {
+             if (auto *action = parent_->instance()
+                                    ->userInterfaceManager()
+                                    .lookupActionById(id)) {
+@@ -183,8 +193,19 @@
+             appendSubItem(subLayoutItems, BII_Separator1, depth, propertyNames);
+         }
+         bool hasAction = false;
+-        if (auto *ic = lastRelevantIc()) {
+-            auto &statusArea = ic->statusArea();
++        auto *statusIc = lastRelevantIc();
++        if (!statusIc || statusIc->statusArea().allActions().empty()) {
++            // 没有焦点输入框或当前上下文无状态栏动作时，回退到常驻的 dummy 上下文，
++            // 保证托盘菜单仍显示 RsType 的中/英、标点、繁体、环境切换动作。
++            if (auto *dummy = parent_->instance()
++                                  ->inputContextManager()
++                                  .dummyInputContext();
++                dummy && !dummy->statusArea().allActions().empty()) {
++                statusIc = dummy;
++            }
++        }
++        if (statusIc) {
++            auto &statusArea = statusIc->statusArea();
+             for (auto *action : statusArea.allActions()) {
+                 if (!action->id()) {
+                     // Obviously it's not registered with ui manager.
+@@ -324,6 +345,14 @@
+     } else {
+         id -= builtInIds;
+         auto *ic = lastRelevantIc();
++        if (!ic || ic->statusArea().allActions().empty()) {
++            if (auto *dummy = parent_->instance()
++                                  ->inputContextManager()
++                                  .dummyInputContext();
++                dummy && !dummy->statusArea().allActions().empty()) {
++                ic = dummy;
++            }
++        }
+         if (!ic) {
+             return;
+         }
+--- a/src/ui/classic/xcbtraywindow.cpp
++++ b/src/ui/classic/xcbtraywindow.cpp
+@@ -24,6 +24,7 @@
+ #include "fcitx-utils/rect.h"
+ #include "fcitx/action.h"
+ #include "fcitx/inputcontext.h"
++#include "fcitx/inputcontextmanager.h"
+ #include "fcitx/inputmethodentry.h"
+ #include "fcitx/inputmethodmanager.h"
+ #include "fcitx/statusarea.h"
+@@ -461,7 +462,17 @@
+     }
+ 
+     bool hasAction = false;
+-    if (auto *ic = ui_->parent()->instance()->mostRecentInputContext()) {
++    auto *ic = ui_->parent()->instance()->mostRecentInputContext();
++    if (!ic || ic->statusArea().allActions().empty()) {
++        if (auto *dummy = ui_->parent()
++                              ->instance()
++                              ->inputContextManager()
++                              .dummyInputContext();
++            dummy && !dummy->statusArea().allActions().empty()) {
++            ic = dummy;
++        }
++    }
++    if (ic) {
+         auto &statusArea = ic->statusArea();
+         for (auto *action : statusArea.allActions()) {
+             if (!action->id()) {

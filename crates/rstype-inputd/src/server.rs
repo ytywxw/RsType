@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::dbus::Reply;
-use crate::protocol::{mode_display, normalize_mode, parse_line};
+use crate::protocol::{mode_display, normalize_mode, parse_line, resolve_set_mode};
 
 pub const BUS_NAME: &str = "org.rstype.Input";
 pub const OBJECT_PATH: &str = "/org/rstype/Input";
@@ -161,10 +161,12 @@ impl ServiceState {
                 let Some(raw) = args.first() else {
                     return Reply::Error(
                         "org.rstype.Input.Error.InvalidArgs",
-                        "SetMode expects one string argument: chinese | english".to_string(),
+                        "SetMode expects one string argument: chinese | english | zh | en | toggle"
+                            .to_string(),
                     );
                 };
-                let Some(wire) = normalize_mode(raw) else {
+                let current = self.mode_wire();
+                let Some(wire) = resolve_set_mode(raw, &current) else {
                     return Reply::Error(
                         "org.rstype.Input.Error.InvalidArgs",
                         format!("unsupported mode: {raw}"),
@@ -274,6 +276,16 @@ mod tests {
             state.dispatch("SetMode", &[]),
             Reply::Error(name, _) if name == "org.rstype.Input.Error.InvalidArgs"
         ));
+        // 无适配层连接时 toggle/zh 同样不改变状态、返回 false
+        assert!(matches!(
+            state.dispatch("SetMode", &["toggle".to_string()]),
+            Reply::Bool(false)
+        ));
+        assert!(matches!(
+            state.dispatch("SetMode", &["zh".to_string()]),
+            Reply::Bool(false)
+        ));
+        assert!(matches!(state.dispatch("Mode", &[]), Reply::Str(v) if v == "unknown"));
         assert!(matches!(state.dispatch("Bogus", &[]), Reply::Error(..)));
     }
 
@@ -338,6 +350,83 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(state.client_count(), 0);
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn set_mode_aliases_and_toggle_roundtrip() {
+        let sock = temp_sock("aliases");
+        let state = Arc::new(ServiceState::new(sock.clone()));
+        start_adapter_listener(state.clone()).unwrap();
+        let mut stream = None;
+        for _ in 0..50 {
+            if let Ok(s) = UnixStream::connect(&sock) {
+                stream = Some(s);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut stream = stream.expect("connect adapter socket");
+        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        stream.write_all(b"HELLO\t7001\tcn\n").unwrap();
+        let mut buf = [0u8; 64];
+        let n = stream.read(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"OK\tcn\n");
+        for _ in 0..50 {
+            if state.client_count() == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // zh 别名：中文（已中文仍下发并返回 true）
+        assert!(matches!(state.dispatch("SetMode", &["zh".to_string()]), Reply::Bool(true)));
+        let n = stream.read(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"SET_MODE\tcn\n");
+        assert!(matches!(state.dispatch("Mode", &[]), Reply::Str(v) if v == "chinese"));
+        // toggle：中文 → 英文
+        assert!(matches!(state.dispatch("SetMode", &["toggle".to_string()]), Reply::Bool(true)));
+        let n = stream.read(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"SET_MODE\ten\n");
+        assert!(matches!(state.dispatch("Mode", &[]), Reply::Str(v) if v == "english"));
+        // toggle：英文 → 中文
+        assert!(matches!(state.dispatch("SetMode", &["TOGGLE".to_string()]), Reply::Bool(true)));
+        let n = stream.read(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"SET_MODE\tcn\n");
+        assert!(matches!(state.dispatch("Mode", &[]), Reply::Str(v) if v == "chinese"));
+        // en 别名
+        assert!(matches!(state.dispatch("SetMode", &[" en ".to_string()]), Reply::Bool(true)));
+        let n = stream.read(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"SET_MODE\ten\n");
+        assert!(matches!(state.dispatch("Mode", &[]), Reply::Str(v) if v == "english"));
+        // 非法参数：报错且模式不变
+        assert!(matches!(
+            state.dispatch("SetMode", &["klingon".to_string()]),
+            Reply::Error(name, _) if name == "org.rstype.Input.Error.InvalidArgs"
+        ));
+        assert!(matches!(state.dispatch("Mode", &[]), Reply::Str(v) if v == "english"));
+        // 适配层上报后 toggle 依据最新模式
+        stream.write_all(b"MODE\tcn\n").unwrap();
+        for _ in 0..50 {
+            if matches!(state.dispatch("Mode", &[]), Reply::Str(v) if v == "chinese") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(matches!(state.dispatch("SetMode", &["toggle".to_string()]), Reply::Bool(true)));
+        let n = stream.read(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"SET_MODE\ten\n");
+        let status = match state.dispatch("Status", &[]) {
+            Reply::Str(v) => v,
+            _ => String::new(),
+        };
+        assert!(status.contains("clients=1") && status.contains("mode=english"), "{status}");
+        drop(stream);
+        for _ in 0..50 {
+            if state.client_count() == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let _ = std::fs::remove_file(&sock);
     }
 }

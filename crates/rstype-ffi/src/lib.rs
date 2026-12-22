@@ -19,6 +19,9 @@ use rstype_core::clipboard::{load_history as load_clipboard_history, save_histor
 #[cfg(test)]
 use rstype_core::clipboard::{decode_text as decode_clip_text, encode_text as encode_clip_text};
 use rstype_core::engine::ClipEntry;
+use rstype_core::glyph::GlyphData;
+use rstype_core::scheme::{load_scheme_any, SchemeData};
+use rstype_core::traditional::TradTable;
 use rstype_core::{fullwidth_char, Action, Engine, MoveDir, Phrases, PunctAction, PunctKey, PunctState, UserModel};
 
 mod stats_mgr;
@@ -43,6 +46,8 @@ pub struct RsEngine {
     data_dir: Option<PathBuf>,
     lexicon: Arc<Lexicon>,
     preedit_cache: CString,
+    /// R-21：预编辑文本内的光标字节偏移（与 preedit_cache 同步刷新）。
+    preedit_cursor_cache: u32,
     hint_cache: CString,
     commit_cache: CString,
     context_cache: CString,
@@ -109,6 +114,106 @@ fn demo_lexicon() -> Lexicon {
 fn lexicon_cache() -> &'static Mutex<HashMap<PathBuf, ((u64, u64), Arc<Lexicon>)>> {
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, ((u64, u64), Arc<Lexicon>)>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 进程级繁体映射表缓存：(路径 → (mtime+大小, 映射表))；默认关闭时不会加载。
+fn trad_cache() -> &'static Mutex<HashMap<PathBuf, ((u64, u64), Arc<TradTable>)>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, ((u64, u64), Arc<TradTable>)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn load_trad(data_dir: Option<&Path>) -> Option<Arc<TradTable>> {
+    for p in rstype_core::traditional::trad_candidates(data_dir) {
+        if !p.exists() {
+            continue;
+        }
+        let key = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        let stamp = file_stamp(&p);
+        if let Some(hit) = trad_cache()
+            .lock()
+            .ok()
+            .and_then(|c| c.get(&key).filter(|(s, _)| *s == stamp).map(|(_, t)| t.clone()))
+        {
+            return Some(hit);
+        }
+        match TradTable::load(&p) {
+            Ok(t) => {
+                eprintln!("rstype: 已加载繁体映射表 {}", p.display());
+                let arc = Arc::new(t);
+                if let Ok(mut c) = trad_cache().lock() {
+                    c.insert(key, (stamp, arc.clone()));
+                }
+                return Some(arc);
+            }
+            Err(e) => eprintln!("rstype: 繁体映射表 {} 加载失败: {e}（回退简体输出）", p.display()),
+        }
+    }
+    None
+}
+
+/// 进程级 u 模式字库缓存：(路径 → (mtime+大小, 字库))；缺失/损坏时不缓存失败结果。
+fn glyph_cache() -> &'static Mutex<HashMap<PathBuf, ((u64, u64), Arc<GlyphData>)>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, ((u64, u64), Arc<GlyphData>)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn load_glyph(data_dir: Option<&Path>) -> Option<Arc<GlyphData>> {
+    for p in rstype_core::glyph::glyph_candidates(data_dir) {
+        if !p.exists() {
+            continue;
+        }
+        let key = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        let stamp = file_stamp(&p);
+        if let Some(hit) = glyph_cache()
+            .lock()
+            .ok()
+            .and_then(|c| c.get(&key).filter(|(s, _)| *s == stamp).map(|(_, g)| g.clone()))
+        {
+            return Some(hit);
+        }
+        match GlyphData::load(&p) {
+            Ok(g) => {
+                eprintln!("rstype: 已加载字库 {}", p.display());
+                let arc = Arc::new(g);
+                if let Ok(mut c) = glyph_cache().lock() {
+                    c.insert(key, (stamp, arc.clone()));
+                }
+                return Some(arc);
+            }
+            Err(e) => eprintln!("rstype: 字库 {} 加载失败: {e}（u 模式已禁用，全拼正常）", p.display()),
+        }
+    }
+    None
+}
+
+/// R-32：输入方案对应的用户词频文件路径（全拼 `user.tsv`；双拼按方案独立 `user-<id>.tsv`）。
+fn user_path_for_scheme(data_dir: Option<&Path>, scheme_id: &str) -> PathBuf {
+    if scheme_id.is_empty() || scheme_id == "full" {
+        data_dir
+            .map(|d| d.join("user.tsv"))
+            .unwrap_or_else(paths::user_model_path)
+    } else {
+        data_dir
+            .map(|d| d.join(format!("user-{scheme_id}.tsv")))
+            .unwrap_or_else(|| paths::data_dir().join(format!("user-{scheme_id}.tsv")))
+    }
+}
+
+/// R-32/WP-08：按配置加载输入方案（双拼映射 / 五笔码表）；数据缺失/损坏时打印原因并回退全拼。
+fn load_configured_scheme(scheme: &str, data_dir: Option<&Path>) -> (Option<SchemeData>, String) {
+    if scheme.is_empty() || scheme == "full" {
+        return (None, "full".to_string());
+    }
+    match load_scheme_any(scheme, data_dir) {
+        Ok(s) => {
+            let id = s.id().to_string();
+            (Some(s), id)
+        }
+        Err(e) => {
+            eprintln!("rstype: {e}");
+            (None, "full".to_string())
+        }
+    }
 }
 
 fn file_stamp(path: &Path) -> (u64, u64) {
@@ -207,7 +312,6 @@ fn save_recent_emojis(rs: &RsEngine) -> std::io::Result<()> {
         use std::io::Write;
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(out.as_bytes())?;
-        f.sync_all()?;
     }
     std::fs::rename(&tmp, path)?;
     Ok(())
@@ -216,9 +320,21 @@ fn save_recent_emojis(rs: &RsEngine) -> std::io::Result<()> {
 impl RsEngine {
     fn refresh(&mut self) {
         self.preedit_cache = cstring(&self.engine.preedit());
+        self.preedit_cursor_cache = self.engine.preedit_cursor() as u32;
         self.hint_cache = cstring(self.engine.hint_text().as_deref().unwrap_or(""));
         self.context_cache = cstring(self.engine.context_word());
-        self.candidate_cache = self.engine.candidates().iter().map(|c| cstring(&c.text)).collect();
+        self.candidate_cache = self
+            .engine
+            .candidates()
+            .iter()
+            .map(|c| {
+                let text = self.engine.output_text(&c.text);
+                match c.comment.as_deref() {
+                    Some(cm) if !cm.is_empty() => cstring(&format!("{text} {cm}")),
+                    _ => cstring(&text),
+                }
+            })
+            .collect();
     }
 
     fn apply_action(&mut self, action: Action) -> u32 {
@@ -240,6 +356,7 @@ impl RsEngine {
                     self.refresh();
                 } else {
                     self.preedit_cache = CString::new("").unwrap();
+                    self.preedit_cursor_cache = 0;
                     self.hint_cache = CString::new("").unwrap();
                     self.candidate_cache.clear();
                 }
@@ -264,6 +381,17 @@ impl RsEngine {
         self.shift_toggle = shift_toggle_mode(&cfg);
         self.punctuation_style = punctuation_style_mode(&cfg);
         self.show_status_bar = cfg.show_status_bar;
+        let trad = if cfg.traditional_output {
+            load_trad(self.data_dir.as_deref())
+        } else {
+            None
+        };
+        self.engine.set_traditional_table(trad);
+        let glyph = if cfg.umode_enabled { load_glyph(self.data_dir.as_deref()) } else { None };
+        self.engine.set_glyph(glyph);
+        let (scheme, active_scheme_id) = load_configured_scheme(&cfg.scheme, self.data_dir.as_deref());
+        self.user_path = user_path_for_scheme(self.data_dir.as_deref(), &active_scheme_id);
+        self.engine.set_scheme(scheme);
         self.engine.set_options(cfg.to_options());
         let phrases = Phrases::load(&paths::phrases_path());
         self.engine.set_phrases(phrases);
@@ -281,6 +409,8 @@ impl RsEngine {
         let lexicon = load_lexicon(self.data_dir.as_deref());
         self.lexicon = lexicon.clone();
         self.engine.set_lexicon(lexicon);
+        // 设置窗口「刷新」会触发 ReloadAddonConfig：顺带把运行中尚未落盘的统计写入磁盘
+        stats_mgr::flush();
     }
 }
 
@@ -314,10 +444,8 @@ pub unsafe extern "C" fn rstype_engine_new(
         };
         let lexicon = load_lexicon(data_dir.as_deref());
         let cfg = Config::load(&cfg_path);
-        let user_path = data_dir
-            .clone()
-            .map(|d| d.join("user.tsv"))
-            .unwrap_or_else(paths::user_model_path);
+        let (scheme, active_scheme_id) = load_configured_scheme(&cfg.scheme, data_dir.as_deref());
+        let user_path = user_path_for_scheme(data_dir.as_deref(), &active_scheme_id);
         let phrases_path = data_dir
             .clone()
             .map(|d| d.join("phrases.tsv"))
@@ -339,8 +467,15 @@ pub unsafe extern "C" fn rstype_engine_new(
         let mut engine = Engine::new(lexicon.clone(), cfg.to_options())
             .with_user(UserModel::load(&user_path))
             .with_phrases(Phrases::load(&phrases_path));
+        engine.set_scheme(scheme);
         if cfg.clipboard_history {
             engine.set_clipboard_entries(load_clipboard_history(&clipboard_path, clipboard_retention_days));
+        }
+        if cfg.traditional_output {
+            engine.set_traditional_table(load_trad(data_dir.as_deref()));
+        }
+        if cfg.umode_enabled {
+            engine.set_glyph(load_glyph(data_dir.as_deref()));
         }
         engine.set_recent_emojis(load_recent_emojis(&recent_path));
         let shift_toggle = shift_toggle_mode(&cfg);
@@ -359,6 +494,7 @@ pub unsafe extern "C" fn rstype_engine_new(
             data_dir,
             lexicon,
             preedit_cache: CString::new("").unwrap(),
+            preedit_cursor_cache: 0,
             hint_cache: CString::new("").unwrap(),
             commit_cache: CString::new("").unwrap(),
             context_cache: CString::new("").unwrap(),
@@ -668,6 +804,7 @@ pub unsafe extern "C" fn rstype_reset(e: *mut RsEngine) {
         let rs = unsafe { &mut *e };
         let _ = rs.engine.cancel();
         rs.preedit_cache = CString::new("").unwrap();
+        rs.preedit_cursor_cache = 0;
         rs.hint_cache = CString::new("").unwrap();
         rs.candidate_cache.clear();
     }));
@@ -707,6 +844,29 @@ pub unsafe extern "C" fn rstype_move_cursor(e: *mut RsEngine, delta: i32) -> u32
         let a = rs.engine.move_cursor(delta as isize);
         rs.apply_action(a)
     })
+}
+
+/// R-21：横向方向键统一入口（光标移动模式改输入光标，否则候选/网格导航）。
+/// # Safety
+/// 同 `rstype_engine_free`。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_arrow_move(e: *mut RsEngine, dx: i32) -> u32 {
+    let rs = engine_mut!(e);
+    ffi_guard!(ACTION_NOT_HANDLED, {
+        let a = rs.engine.arrow_horizontal(dx as isize);
+        rs.apply_action(a)
+    })
+}
+
+/// R-21：预编辑文本内的光标字节偏移（用于前端内联预编辑定位）。
+/// # Safety
+/// 同 `rstype_engine_free`。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_preedit_cursor(e: *mut RsEngine) -> u32 {
+    if e.is_null() {
+        return 0;
+    }
+    unsafe { &*e }.preedit_cursor_cache
 }
 
 /// 网格展开面板方向键移动（dx 列方向、dy 行方向）。
@@ -832,11 +992,11 @@ pub unsafe extern "C" fn rstype_page_start(e: *mut RsEngine) -> u32 {
     unsafe { &*e }.engine.page_start() as u32
 }
 
-/// 展开网格中当前页第 local_index 个候选的宽度槽位（1 槽 = 0.1 个汉字宽）。
+/// 展开网格中当前页第 local_index 个候选占据的列数（1..6，6 列等宽网格）。
 #[no_mangle]
 pub unsafe extern "C" fn rstype_grid_span(e: *mut RsEngine, local_index: u32) -> u32 {
     if e.is_null() {
-        return 10;
+        return 1;
     }
     unsafe { &*e }.engine.grid_span_at(local_index as usize) as u32
 }
@@ -935,7 +1095,7 @@ pub unsafe extern "C" fn rstype_start_associations(e: *mut RsEngine) -> u32 {
     })
 }
 
-/// 打开 v 工具栏面板（0 符号 / 1 表情 / 2 常用语）。
+/// 打开 v 工具栏面板（0 符号 / 1 表情 / 2 常用语 / 3 剪贴板 / 4 计算器）。
 /// # Safety
 /// 同 `rstype_engine_free`。
 #[no_mangle]
@@ -944,6 +1104,41 @@ pub unsafe extern "C" fn rstype_open_v_panel(e: *mut RsEngine, which: u32) -> u3
     ffi_guard!(ACTION_NOT_HANDLED, {
         let a = rs.engine.open_v_panel(which);
         rs.apply_action(a)
+    })
+}
+
+/// R-12：繁体输出当前开关状态（配置值；开启时托盘菜单显示选中）。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_trad_enabled(e: *mut RsEngine) -> u32 {
+    if e.is_null() {
+        return 0;
+    }
+    unsafe { &*e }.engine.options().traditional_output as u32
+}
+
+/// R-12：切换繁体输出并写回配置文件（供托盘菜单快捷开关；返回切换后的状态）。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_toggle_trad(e: *mut RsEngine) -> u32 {
+    if e.is_null() {
+        return 0;
+    }
+    ffi_guard!(0, {
+        let rs = unsafe { &mut *e };
+        let cfg = Config::load(&rs.config_path);
+        let new_val = !cfg.traditional_output;
+        let base = std::fs::read_to_string(&rs.config_path).unwrap_or_else(|_| Config::default().to_ini());
+        let val = if new_val { "True" } else { "False" };
+        let text = rstype_config::ime::set_ini_value_preserve(&base, "TraditionalOutput", val);
+        if let Err(err) = rstype_config::write_atomic(&rs.config_path, &text) {
+            eprintln!("rstype: 写入繁体输出配置失败: {err}");
+        }
+        let table = if new_val { load_trad(rs.data_dir.as_deref()) } else { None };
+        rs.engine.set_traditional_table(table);
+        let mut opts = rs.engine.options().clone();
+        opts.traditional_output = new_val;
+        rs.engine.set_options(opts);
+        rs.refresh();
+        new_val as u32
     })
 }
 
@@ -1130,6 +1325,18 @@ pub unsafe extern "C" fn rstype_is_v_mode(e: *mut RsEngine) -> u32 {
     unsafe { &*e }.engine.is_v_mode() as u32
 }
 
+/// R-32：当前输入方案下是否由大写 `V` 触发 v 工具栏/计算器（小写 `v` 为字母键）。
+/// 适配层用于在未组合时把 Shift+V 交给核心而不是直出大写字母。
+/// # Safety
+/// 同 `rstype_engine_free`。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_upper_v_mode(e: *mut RsEngine) -> u32 {
+    if e.is_null() {
+        return 0;
+    }
+    unsafe { &*e }.engine.upper_v_mode() as u32
+}
+
 /// 当前是否处于 v 工具栏剪贴板面板。
 /// # Safety
 /// 同 `rstype_engine_free`。
@@ -1292,6 +1499,11 @@ pub unsafe extern "C" fn rstype_punct_handle(
         let english = flags & RSTYPE_PUNCT_FLAG_ENGLISH != 0;
         let half = flags & RSTYPE_PUNCT_FLAG_HALF != 0;
         let actions = rs.punct.handle_punct(key, english, half);
+        for a in &actions {
+            if let PunctAction::Commit(text) = a {
+                rs.engine.note_output_text(text);
+            }
+        }
         fill_punct_result(out, &actions)
     }))
     .unwrap_or(0)
@@ -1318,6 +1530,11 @@ pub unsafe extern "C" fn rstype_punct_quote(
         let english = flags & RSTYPE_PUNCT_FLAG_ENGLISH != 0;
         let half = flags & RSTYPE_PUNCT_FLAG_HALF != 0;
         let actions = rs.punct.handle_quote(double_quote != 0, english, half);
+        for a in &actions {
+            if let PunctAction::Commit(text) = a {
+                rs.engine.note_output_text(text);
+            }
+        }
         fill_punct_result(out, &actions)
     }))
     .unwrap_or(0)
@@ -1367,7 +1584,50 @@ pub unsafe extern "C" fn rstype_punct_clear_pending(e: *mut RsEngine) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let rs = unsafe { &mut *e };
         rs.punct.clear_pending();
+        rs.engine.reset_auto_space();
     }));
+}
+
+/// R-18：直出外部 ASCII 字符前询问是否需要前置空格（返回 `" "` 或 `""`），并更新边界状态。
+/// 默认开关关闭时始终返回 `""`，不影响原有直出行为。
+/// # Safety
+/// 同 `rstype_engine_free`。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_text_prefix(e: *mut RsEngine, code: u32) -> *const c_char {
+    if e.is_null() {
+        return c"".as_ptr();
+    }
+    let need = catch_unwind(AssertUnwindSafe(|| {
+        let rs = unsafe { &mut *e };
+        match char::from_u32(code) {
+            Some(c) => rs.engine.external_char_prefix(c),
+            None => false,
+        }
+    }))
+    .unwrap_or(false);
+    if need {
+        c" ".as_ptr()
+    } else {
+        c"".as_ptr()
+    }
+}
+
+/// R-20：选词快捷键（`key`: 0=`;` 选第 2 候选，1=`'` 选第 3 候选）。
+/// 返回与普通动作一致的动作码（0 未处理 / 2 上屏）。
+/// # Safety
+/// 同 `rstype_engine_free`。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_shortcut_action(e: *mut RsEngine, key: u32) -> u32 {
+    let rs = engine_mut!(e);
+    ffi_guard!(ACTION_NOT_HANDLED, {
+        let ch = match key {
+            0 => ';',
+            1 => '\'',
+            _ => return ACTION_NOT_HANDLED,
+        };
+        let action = rs.engine.shortcut_select(ch);
+        rs.apply_action(action)
+    })
 }
 
 /// 客户端 Reset：清数字上下文、保留自动配对状态。
@@ -1420,7 +1680,7 @@ mod tests {
         unsafe {
             let e = rstype_engine_new(std::ptr::null(), std::ptr::null());
             assert!(!e.is_null());
-            assert_eq!(rstype_abi_version(), 5);
+            assert_eq!(rstype_abi_version(), 8);
             for ch in "nihao".chars() {
                 assert_eq!(rstype_process_char(e, ch as u32), ACTION_UPDATE);
             }
@@ -1584,6 +1844,781 @@ mod tests {
             rstype_stats_flush();
             assert!(!path.exists());
             rstype_engine_free(e);
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn space_and_select_ffi_and_reload() {
+        let _g = test_guard();
+        let tmp = std::env::temp_dir().join(format!("rstype-space-ffi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let data = tmp.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let cfg = tmp.join("rstype.conf");
+        let c = |s: &str| cstring(s);
+        let c_cfg = c(cfg.to_str().unwrap());
+        let c_data = c(data.to_str().unwrap());
+        let prefix = |e: *mut RsEngine, ch: char| unsafe {
+            CStr::from_ptr(rstype_text_prefix(e, ch as u32))
+                .to_str()
+                .unwrap()
+                .to_string()
+        };
+        let commit_nihao = |e: *mut RsEngine| unsafe {
+            for ch in "nihao".chars() {
+                let _ = rstype_process_char(e, ch as u32);
+            }
+            assert_eq!(rstype_space(e), ACTION_COMMIT);
+            CStr::from_ptr(rstype_commit_text(e))
+                .to_str()
+                .unwrap()
+                .to_string()
+        };
+        unsafe {
+            std::fs::write(
+                &cfg,
+                "AutoSpaceCJKAlpha=True\nAutoSpaceCJKDigit=False\nSemicolonSelect=False\n",
+            )
+            .unwrap();
+            let e = rstype_engine_new(c_cfg.as_ptr(), c_data.as_ptr());
+            assert!(!e.is_null());
+            let first = commit_nihao(e);
+            assert!(!first.starts_with(' '), "{first}");
+            assert_eq!(prefix(e, 'L'), " ", "汉字→字母开启后应补空格");
+            assert_eq!(prefix(e, 'i'), "", "连续字母不重复补空格");
+            assert_eq!(prefix(e, '5'), "", "数字开关关闭：字母→数字不补空格");
+            // 数字开关关闭：数字→汉字不补空格
+            let next = commit_nihao(e);
+            assert_eq!(next, first);
+
+            // 重载配置立即生效：字母开关关、数字开关开
+            std::fs::write(
+                &cfg,
+                "AutoSpaceCJKAlpha=False\nAutoSpaceCJKDigit=True\nSemicolonSelect=False\n",
+            )
+            .unwrap();
+            rstype_engine_reload(e, c_cfg.as_ptr());
+            // 上一次提交以汉字结尾 -> 汉字→数字应补空格
+            assert_eq!(prefix(e, '5'), " ");
+            // 数字→汉字应补空格
+            let next = commit_nihao(e);
+            assert_eq!(next, format!(" {first}"));
+            // 失焦清空边界状态后不再凭空补空格
+            rstype_punct_clear_pending(e);
+            assert_eq!(prefix(e, '5'), "");
+            // 选词键关闭时返回未处理
+            assert_eq!(rstype_shortcut_action(e, 0), ACTION_NOT_HANDLED);
+            rstype_engine_free(e);
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn preedit_cursor_and_arrow_ffi_reload() {
+        let _g = test_guard();
+        let tmp = std::env::temp_dir().join(format!("rstype-preedit-ffi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let data = tmp.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let cfg = tmp.join("rstype.conf");
+        let c = |s: &str| cstring(s);
+        let c_cfg = c(cfg.to_str().unwrap());
+        let c_data = c(data.to_str().unwrap());
+        let text = |p: *const c_char| unsafe { CStr::from_ptr(p).to_str().unwrap().to_string() };
+        unsafe {
+            std::fs::write(
+                &cfg,
+                "SyllableSeparator=Space\nPreSegment=True\nCursorMoveMode=True\n",
+            )
+            .unwrap();
+            let e = rstype_engine_new(c_cfg.as_ptr(), c_data.as_ptr());
+            assert!(!e.is_null());
+            // 空格分隔预编辑
+            for ch in "nihao".chars() {
+                let _ = rstype_process_char(e, ch as u32);
+            }
+            assert_eq!(text(rstype_preedit(e)), "ni hao");
+            assert_eq!(rstype_preedit_cursor(e), 6);
+            assert_eq!(rstype_reset(e), ());
+            let _ = rstype_enter(e);
+
+            // 光标模式：nhao 左移 3 位插 i -> nihao 上屏「你好」
+            for ch in "nhao".chars() {
+                let _ = rstype_process_char(e, ch as u32);
+            }
+            assert_eq!(rstype_arrow_move(e, -1), ACTION_UPDATE);
+            assert_eq!(rstype_arrow_move(e, -1), ACTION_UPDATE);
+            assert_eq!(rstype_arrow_move(e, -1), ACTION_UPDATE);
+            let _ = rstype_process_char(e, 'i' as u32);
+            assert_eq!(text(rstype_preedit(e)), "ni hao");
+            assert_eq!(rstype_preedit_cursor(e), 3);
+            assert_eq!(rstype_space(e), ACTION_COMMIT);
+            assert_eq!(text(rstype_commit_text(e)), "你好");
+
+            // 重载：关闭分音节；方向键恢复候选导航（不再移动输入光标）
+            std::fs::write(
+                &cfg,
+                "SyllableSeparator=Space\nPreSegment=False\nCursorMoveMode=False\n",
+            )
+            .unwrap();
+            rstype_engine_reload(e, c_cfg.as_ptr());
+            for ch in "nihao".chars() {
+                let _ = rstype_process_char(e, ch as u32);
+            }
+            assert_eq!(text(rstype_preedit(e)), "nihao");
+            assert_eq!(rstype_preedit_cursor(e), 5);
+            assert_eq!(rstype_arrow_move(e, 1), ACTION_UPDATE);
+            assert_eq!(text(rstype_preedit(e)), "nihao");
+            assert_eq!(rstype_preedit_cursor(e), 5);
+            rstype_engine_free(e);
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn traditional_output_ffi_candidates_commit_and_fallback() {
+        let _g = test_guard();
+        let tmp = std::env::temp_dir().join(format!("rstype-trad-ffi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let data = tmp.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let cfg = tmp.join("rstype.conf");
+        let c = |s: &str| cstring(s);
+        let c_cfg = c(cfg.to_str().unwrap());
+        let c_data = c(data.to_str().unwrap());
+        let text = |p: *const c_char| unsafe { CStr::from_ptr(p).to_str().unwrap().to_string() };
+        let trad_path = data.join("trad.bin");
+        // 限定候选路径仅指向临时 trad.bin，避免本机已安装的映射表干扰「缺失回退」用例
+        struct TradEnvGuard(Option<std::ffi::OsString>);
+        impl Drop for TradEnvGuard {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var("RSTYPE_TRAD", v),
+                    None => std::env::remove_var("RSTYPE_TRAD"),
+                }
+            }
+        }
+        let _env = TradEnvGuard(std::env::var_os("RSTYPE_TRAD"));
+        std::env::set_var("RSTYPE_TRAD", &trad_path);
+        let bytes = rstype_core::traditional::build_trad_table(
+            &[
+                ("国".to_string(), "國".to_string()),
+                ("你".to_string(), "你".to_string()),
+                ("好".to_string(), "好".to_string()),
+            ],
+            &[
+                ("中国".to_string(), "中國".to_string()),
+                ("你好".to_string(), "你好".to_string()),
+            ],
+        )
+        .unwrap();
+        std::fs::write(&trad_path, &bytes).unwrap();
+        std::fs::write(&cfg, "TraditionalOutput=True\n").unwrap();
+        unsafe {
+            let e = rstype_engine_new(c_cfg.as_ptr(), c_data.as_ptr());
+            assert!(!e.is_null());
+            for ch in "zhongguo".chars() {
+                let _ = rstype_process_char(e, ch as u32);
+            }
+            // 候选展示与上屏一致（均转繁体）
+            let mut cands = Vec::new();
+            for i in 0..rstype_candidate_count(e) {
+                cands.push(text(rstype_candidate_text(e, i)));
+            }
+            assert!(cands.iter().any(|x| x == "中國"), "候选应显示繁体: {cands:?}");
+            assert!(!cands.iter().any(|x| x == "中国"), "开启繁体后候选中不应出现简体目标词: {cands:?}");
+            assert_eq!(rstype_space(e), ACTION_COMMIT);
+            assert_eq!(text(rstype_commit_text(e)), "中國");
+
+            // 重载关闭：恢复简体（候选与上屏一致）
+            std::fs::write(&cfg, "TraditionalOutput=False\n").unwrap();
+            rstype_engine_reload(e, c_cfg.as_ptr());
+            for ch in "zhongguo".chars() {
+                let _ = rstype_process_char(e, ch as u32);
+            }
+            let mut cands = Vec::new();
+            for i in 0..rstype_candidate_count(e) {
+                cands.push(text(rstype_candidate_text(e, i)));
+            }
+            assert!(cands.iter().any(|x| x == "中国"), "关闭繁体后候选应恢复简体: {cands:?}");
+            assert_eq!(rstype_space(e), ACTION_COMMIT);
+            assert_eq!(text(rstype_commit_text(e)), "中国");
+
+            // 数据缺失降级：配置仍开启但 trad.bin 被删除 → 回退简体，不崩溃
+            std::fs::remove_file(&trad_path).unwrap();
+            std::fs::write(&cfg, "TraditionalOutput=True\n").unwrap();
+            rstype_engine_reload(e, c_cfg.as_ptr());
+            for ch in "zhongguo".chars() {
+                let _ = rstype_process_char(e, ch as u32);
+            }
+            assert_eq!(rstype_space(e), ACTION_COMMIT);
+            assert_eq!(text(rstype_commit_text(e)), "中国");
+            rstype_engine_free(e);
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn trad_toggle_ffi_writes_config_and_switches_output() {
+        let _g = test_guard();
+        let tmp = std::env::temp_dir().join(format!("rstype-trad-toggle-ffi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let data = tmp.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let cfg = tmp.join("rstype.conf");
+        let c = |s: &str| cstring(s);
+        let c_cfg = c(cfg.to_str().unwrap());
+        let c_data = c(data.to_str().unwrap());
+        let text = |p: *const c_char| unsafe { CStr::from_ptr(p).to_str().unwrap().to_string() };
+        let trad_path = data.join("trad.bin");
+        struct TradEnvGuard(Option<std::ffi::OsString>);
+        impl Drop for TradEnvGuard {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var("RSTYPE_TRAD", v),
+                    None => std::env::remove_var("RSTYPE_TRAD"),
+                }
+            }
+        }
+        let _env = TradEnvGuard(std::env::var_os("RSTYPE_TRAD"));
+        std::env::set_var("RSTYPE_TRAD", &trad_path);
+        let bytes = rstype_core::traditional::build_trad_table(
+            &[("国".to_string(), "國".to_string())],
+            &[("中国".to_string(), "中國".to_string())],
+        )
+        .unwrap();
+        std::fs::write(&trad_path, &bytes).unwrap();
+        std::fs::write(&cfg, "# 保留注释\nTraditionalOutput=False\nScheme=full\n").unwrap();
+        unsafe {
+            let e = rstype_engine_new(c_cfg.as_ptr(), c_data.as_ptr());
+            assert!(!e.is_null());
+            assert_eq!(rstype_trad_enabled(e), 0);
+            assert_eq!(rstype_toggle_trad(e), 1);
+            assert_eq!(rstype_trad_enabled(e), 1);
+            let saved = std::fs::read_to_string(&cfg).unwrap();
+            assert!(saved.contains("TraditionalOutput=True"), "{saved}");
+            assert!(saved.contains("# 保留注释") && saved.contains("Scheme=full"), "写回应保留其他行: {saved}");
+            for ch in "zhongguo".chars() {
+                let _ = rstype_process_char(e, ch as u32);
+            }
+            let mut cands = Vec::new();
+            for i in 0..rstype_candidate_count(e) {
+                cands.push(text(rstype_candidate_text(e, i)));
+            }
+            assert!(cands.iter().any(|x| x == "中國"), "切换开启后候选应为繁体: {cands:?}");
+            // 再次切换关闭：配置写回 False，候选恢复简体
+            assert_eq!(rstype_toggle_trad(e), 0);
+            assert_eq!(rstype_trad_enabled(e), 0);
+            let saved = std::fs::read_to_string(&cfg).unwrap();
+            assert!(saved.contains("TraditionalOutput=False"), "{saved}");
+            let mut cands = Vec::new();
+            for i in 0..rstype_candidate_count(e) {
+                cands.push(text(rstype_candidate_text(e, i)));
+            }
+            assert!(cands.iter().any(|x| x == "中国"), "切回简体后候选应为简体: {cands:?}");
+            rstype_engine_free(e);
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn umode_ffi_stroke_decompose_and_disabled_or_missing_fallback() {
+        let _g = test_guard();
+        let tmp = std::env::temp_dir().join(format!("rstype-umode-ffi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let data = tmp.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let cfg = tmp.join("rstype.conf");
+        let c = |s: &str| cstring(s);
+        let c_cfg = c(cfg.to_str().unwrap());
+        let c_data = c(data.to_str().unwrap());
+        let text = |p: *const c_char| unsafe { CStr::from_ptr(p).to_str().unwrap().to_string() };
+
+        // 最小隔离词库（单字读音供拆字使用 + 你好供全拼回归）
+        let mut b = rstype_core::lexicon::Builder::new();
+        for (w, syl, weight) in [
+            ("日", "ri", 1000u32),
+            ("月", "yue", 1000),
+            ("水", "shui", 1000),
+            ("你", "ni", 500_000),
+            ("好", "hao", 400_000),
+            ("你好", "ni hao", 600_000),
+        ] {
+            let ids: Vec<u16> = syl.split(' ').filter_map(syllable::id_of).collect();
+            b.insert(w, &ids, weight);
+        }
+        b.finish().save(&data.join("lexicon.bin")).unwrap();
+
+        let glyph_path = data.join("glyph.bin");
+        struct GlyphEnvGuard(Option<std::ffi::OsString>);
+        impl Drop for GlyphEnvGuard {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var("RSTYPE_GLYPH", v),
+                    None => std::env::remove_var("RSTYPE_GLYPH"),
+                }
+            }
+        }
+        let _env = GlyphEnvGuard(std::env::var_os("RSTYPE_GLYPH"));
+        std::env::set_var("RSTYPE_GLYPH", &glyph_path);
+        let glyph_bytes = rstype_core::glyph::build_glyph(&[
+            rstype_core::glyph::GlyphBuildEntry {
+                ch: '一',
+                strokes: "1".to_string(),
+                comps: vec![],
+                rank: 1,
+            },
+            rstype_core::glyph::GlyphBuildEntry {
+                ch: '明',
+                strokes: "25113511".to_string(),
+                comps: vec!['日', '月'],
+                rank: 10,
+            },
+            rstype_core::glyph::GlyphBuildEntry {
+                ch: '淼',
+                strokes: "253425342534".to_string(),
+                comps: vec!['水', '水', '水'],
+                rank: 0,
+            },
+        ])
+        .unwrap();
+        std::fs::write(&glyph_path, &glyph_bytes).unwrap();
+        std::fs::write(&cfg, "UmodeEnabled=True\n").unwrap();
+
+        unsafe {
+            let e = rstype_engine_new(c_cfg.as_ptr(), c_data.as_ptr());
+            assert!(!e.is_null());
+            // 单打 u：进入 u 模式提示，预编辑原始输入
+            let _ = rstype_process_char(e, 'u' as u32);
+            assert_eq!(text(rstype_preedit(e)), "u");
+            assert!(text(rstype_hint_text(e)).contains("笔画"));
+            assert_eq!(rstype_candidate_count(e), 0);
+            // 笔画 uh → 一
+            let _ = rstype_process_char(e, 'h' as u32);
+            assert_eq!(text(rstype_preedit(e)), "uh");
+            assert_eq!(text(rstype_candidate_text(e, 0)), "一");
+            // 退格回退：uh → u（仍在 u 模式）→ 退出
+            assert_eq!(rstype_backspace(e), ACTION_UPDATE);
+            assert_eq!(text(rstype_preedit(e)), "u");
+            assert!(text(rstype_hint_text(e)).contains("笔画"));
+            assert_eq!(rstype_backspace(e), ACTION_UPDATE);
+            assert_eq!(rstype_is_composing(e), 0);
+
+            // 拆字（隔音符可选）+ 上屏接入既有链路
+            for ch in "uri'yue".chars() {
+                let _ = rstype_process_char(e, ch as u32);
+            }
+            assert_eq!(text(rstype_preedit(e)), "uri'yue");
+            assert_eq!(text(rstype_candidate_text(e, 0)), "明");
+            assert_eq!(rstype_space(e), ACTION_COMMIT);
+            assert_eq!(text(rstype_commit_text(e)), "明");
+
+            // 3 部件拆字：淼
+            for ch in "ushuishuishui".chars() {
+                let _ = rstype_process_char(e, ch as u32);
+            }
+            assert_eq!(text(rstype_candidate_text(e, 0)), "淼");
+            // Esc 退出
+            assert_eq!(rstype_escape(e), ACTION_UPDATE);
+            assert_eq!(rstype_is_composing(e), 0);
+
+            // 关闭开关：u 不再进入 u 模式，全拼正常
+            std::fs::write(&cfg, "UmodeEnabled=False\n").unwrap();
+            rstype_engine_reload(e, c_cfg.as_ptr());
+            let _ = rstype_process_char(e, 'u' as u32);
+            assert_eq!(text(rstype_hint_text(e)), "");
+            let _ = rstype_process_char(e, 'h' as u32);
+            let mut names = Vec::new();
+            for i in 0..rstype_candidate_count(e) {
+                names.push(text(rstype_candidate_text(e, i)));
+            }
+            assert!(!names.iter().any(|x| x == "一"), "关闭 u 模式后不应命中笔画字: {names:?}");
+            let _ = rstype_escape(e);
+            for ch in "nihao".chars() {
+                let _ = rstype_process_char(e, ch as u32);
+            }
+            assert_eq!(rstype_space(e), ACTION_COMMIT);
+            assert_eq!(text(rstype_commit_text(e)), "你好");
+
+            // 数据损坏：配置开启但 glyph.bin 损坏 → u 模式禁用，全拼正常
+            std::fs::write(&glyph_path, b"not-a-glyph-table").unwrap();
+            std::fs::write(&cfg, "UmodeEnabled=True\n").unwrap();
+            rstype_engine_reload(e, c_cfg.as_ptr());
+            let _ = rstype_process_char(e, 'u' as u32);
+            assert_eq!(text(rstype_hint_text(e)), "");
+            let _ = rstype_process_char(e, 'h' as u32);
+            let mut names = Vec::new();
+            for i in 0..rstype_candidate_count(e) {
+                names.push(text(rstype_candidate_text(e, i)));
+            }
+            assert!(!names.iter().any(|x| x == "一"), "损坏字库不应命中笔画字: {names:?}");
+            let _ = rstype_escape(e);
+            for ch in "nihao".chars() {
+                let _ = rstype_process_char(e, ch as u32);
+            }
+            assert_eq!(rstype_space(e), ACTION_COMMIT);
+            assert_eq!(text(rstype_commit_text(e)), "你好");
+
+            // 数据缺失：同样回退全拼
+            std::fs::remove_file(&glyph_path).unwrap();
+            rstype_engine_reload(e, c_cfg.as_ptr());
+            let _ = rstype_process_char(e, 'u' as u32);
+            assert_eq!(text(rstype_hint_text(e)), "");
+            let _ = rstype_process_char(e, 'h' as u32);
+            let mut names = Vec::new();
+            for i in 0..rstype_candidate_count(e) {
+                names.push(text(rstype_candidate_text(e, i)));
+            }
+            assert!(!names.iter().any(|x| x == "一"), "缺失字库不应命中笔画字: {names:?}");
+            let _ = rstype_escape(e);
+
+            // 恢复字库后重新加载即恢复 u 模式
+            std::fs::write(&glyph_path, &glyph_bytes).unwrap();
+            rstype_engine_reload(e, c_cfg.as_ptr());
+            let _ = rstype_process_char(e, 'u' as u32);
+            assert!(text(rstype_hint_text(e)).contains("笔画"));
+            // 单打 u 时编辑区显示 u，空格/回车均可原样输出字母 u（中文模式正常输入 u）
+            assert_eq!(text(rstype_preedit(e)), "u");
+            assert_eq!(rstype_space(e), ACTION_COMMIT);
+            assert_eq!(text(rstype_commit_text(e)), "u");
+            let _ = rstype_process_char(e, 'u' as u32);
+            assert_eq!(rstype_enter(e), ACTION_COMMIT);
+            assert_eq!(text(rstype_commit_text(e)), "u");
+            // 未完成的部件拼音输入仍保持提示态且预编辑可见（候选条不消失）
+            let _ = rstype_process_char(e, 'u' as u32);
+            let _ = rstype_process_char(e, 'r' as u32);
+            assert_eq!(text(rstype_preedit(e)), "ur");
+            assert!(!text(rstype_hint_text(e)).is_empty());
+            let _ = rstype_escape(e);
+            rstype_engine_free(e);
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn scheme_ffi_shuangpin_upper_v_user_file_and_fallback() {
+        let _g = test_guard();
+        let tmp = std::env::temp_dir().join(format!("rstype-scheme-ffi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let data = tmp.join("data");
+        let schemes_dir = data.join("schemes");
+        std::fs::create_dir_all(&schemes_dir).unwrap();
+        // 隔离方案查找：移除环境变量，仅用 data_dir/schemes
+        struct SchemeEnvGuard(Option<std::ffi::OsString>);
+        impl Drop for SchemeEnvGuard {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var("RSTYPE_SCHEMES", v),
+                    None => std::env::remove_var("RSTYPE_SCHEMES"),
+                }
+            }
+        }
+        let _env = SchemeEnvGuard(std::env::var_os("RSTYPE_SCHEMES"));
+        let empty_schemes = tmp.join("empty-schemes");
+        std::fs::create_dir_all(&empty_schemes).unwrap();
+        // 限定方案查找目录位于临时目录，避免命中本机已安装的方案数据
+        std::env::set_var("RSTYPE_SCHEMES", &schemes_dir);
+
+        let c = |s: &str| cstring(s);
+        let text = |p: *const c_char| unsafe { CStr::from_ptr(p).to_str().unwrap().to_string() };
+        let nat_bytes =
+            rstype_core::scheme::build_scheme(include_str!("../../../data/schemes/natural.txt")).unwrap();
+        let nat_path = schemes_dir.join("natural.scheme");
+        std::fs::write(&nat_path, &nat_bytes).unwrap();
+
+        // 最小词库
+        let mut b = rstype_core::lexicon::Builder::new();
+        for (w, syl, weight) in [
+            ("中", "zhong", 700_000u32),
+            ("国", "guo", 500_000),
+            ("中国", "zhong guo", 800_000),
+            ("京", "jing", 100_000),
+            ("学", "xue", 300_000),
+            ("你", "ni", 500_000),
+            ("好", "hao", 400_000),
+            ("你好", "ni hao", 600_000),
+        ] {
+            let ids: Vec<u16> = syl.split(' ').filter_map(syllable::id_of).collect();
+            b.insert(w, &ids, weight);
+        }
+        b.finish().save(&data.join("lexicon.bin")).unwrap();
+
+        let cfg = tmp.join("rstype.conf");
+        std::fs::write(&cfg, "Scheme=natural\nUserLearning=True\nToolbar=True\nCalculator=True\n").unwrap();
+        let c_cfg = c(cfg.to_str().unwrap());
+        let c_data = c(data.to_str().unwrap());
+
+        unsafe {
+            let e = rstype_engine_new(c_cfg.as_ptr(), c_data.as_ptr());
+            assert!(!e.is_null());
+            assert_eq!(rstype_abi_version(), 8);
+            assert_eq!(rstype_upper_v_mode(e), 1, "双拼方案下大写 V 为面板入口");
+
+            // 双拼输入：vsgo -> 中国，编辑区显示全拼
+            for ch in "vsgo".chars() {
+                assert_eq!(rstype_process_char(e, ch as u32), ACTION_UPDATE);
+            }
+            assert_eq!(text(rstype_preedit(e)), "zhong'guo");
+            assert!(rstype_is_v_mode(e) == 0);
+            assert_eq!(text(rstype_candidate_text(e, 0)), "中国");
+            assert_eq!(rstype_space(e), ACTION_COMMIT);
+            assert_eq!(text(rstype_commit_text(e)), "中国");
+            // 方案独立用户词频文件 user-natural.tsv，不污染全拼 user.tsv
+            let nat_user = data.join("user-natural.tsv");
+            assert!(nat_user.exists(), "应写入 user-natural.tsv");
+            assert!(!data.join("user.tsv").exists(), "双拼学习不应写入全拼词库");
+
+            // 小写 v 是声母键 zh，不进 v 面板
+            let _ = rstype_process_char(e, 'v' as u32);
+            assert_eq!(rstype_is_v_mode(e), 0);
+            assert_eq!(text(rstype_preedit(e)), "zh");
+            let _ = rstype_escape(e);
+
+            // 大写 V：进入 v 面板并可用计算器（先显示触发字母 v）
+            assert_eq!(rstype_process_char(e, 'V' as u32), ACTION_UPDATE);
+            assert_eq!(rstype_is_v_mode(e), 1);
+            assert_eq!(text(rstype_preedit(e)), "v");
+            let _ = rstype_process_char(e, '=' as u32);
+            for ch in "1+2".chars() {
+                assert_eq!(rstype_process_char(e, ch as u32), ACTION_UPDATE);
+            }
+            assert_eq!(rstype_is_calc_mode(e), 1);
+            assert_eq!(text(rstype_preedit(e)), "v1+2");
+            assert_eq!(text(rstype_candidate_text(e, 0)), "3");
+            let _ = rstype_escape(e);
+
+            // 重载切回全拼：大写 V 模式关闭，旧用例正常，学习写 user.tsv
+            std::fs::write(&cfg, "Scheme=full\nUserLearning=True\nToolbar=True\nCalculator=True\n").unwrap();
+            rstype_engine_reload(e, c_cfg.as_ptr());
+            assert_eq!(rstype_upper_v_mode(e), 0);
+            for ch in "nihao".chars() {
+                let _ = rstype_process_char(e, ch as u32);
+            }
+            assert_eq!(text(rstype_preedit(e)), "ni'hao");
+            assert_eq!(rstype_space(e), ACTION_COMMIT);
+            assert_eq!(text(rstype_commit_text(e)), "你好");
+            assert!(data.join("user.tsv").exists(), "全拼学习应写入 user.tsv");
+
+            // 切回方案，再破坏方案数据 → 重载回退全拼、不崩溃
+            std::fs::write(&cfg, "Scheme=natural\n").unwrap();
+            rstype_engine_reload(e, c_cfg.as_ptr());
+            assert_eq!(rstype_upper_v_mode(e), 1);
+            std::fs::write(&nat_path, b"broken-scheme-data").unwrap();
+            rstype_engine_reload(e, c_cfg.as_ptr());
+            assert_eq!(rstype_upper_v_mode(e), 0, "损坏方案应回退全拼");
+            for ch in "nihao".chars() {
+                let _ = rstype_process_char(e, ch as u32);
+            }
+            assert_eq!(text(rstype_candidate_text(e, 0)), "你好");
+            let _ = rstype_escape(e);
+
+            // 方案缺失（配置指向方案但数据不存在）→ 启动即回退全拼
+            std::fs::remove_file(&nat_path).unwrap();
+            rstype_engine_reload(e, c_cfg.as_ptr());
+            assert_eq!(rstype_upper_v_mode(e), 0);
+            // 恢复方案后重载恢复
+            std::fs::write(&nat_path, &nat_bytes).unwrap();
+            rstype_engine_reload(e, c_cfg.as_ptr());
+            assert_eq!(rstype_upper_v_mode(e), 1);
+            for ch in "vsgo".chars() {
+                let _ = rstype_process_char(e, ch as u32);
+            }
+            assert_eq!(text(rstype_candidate_text(e, 0)), "中国");
+            rstype_engine_free(e);
+
+            // 启动时方案缺失：直接从空方案目录创建引擎 → 回退全拼
+            let empty_data = tmp.join("empty-data");
+            std::fs::create_dir_all(&empty_data).unwrap();
+            std::fs::copy(data.join("lexicon.bin"), empty_data.join("lexicon.bin")).unwrap();
+            std::fs::write(&cfg, "Scheme=natural\n").unwrap();
+            std::env::set_var("RSTYPE_SCHEMES", &empty_schemes);
+            let c_empty = c(empty_data.to_str().unwrap());
+            let e2 = rstype_engine_new(c_cfg.as_ptr(), c_empty.as_ptr());
+            assert!(!e2.is_null());
+            assert_eq!(rstype_upper_v_mode(e2), 0);
+            for ch in "nihao".chars() {
+                let _ = rstype_process_char(e2, ch as u32);
+            }
+            let mut names = Vec::new();
+            for i in 0..rstype_candidate_count(e2) {
+                names.push(text(rstype_candidate_text(e2, i)));
+            }
+            assert!(!names.is_empty());
+            rstype_engine_free(e2);
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn wubi_ffi_rules_z_pinyin_and_pinyin_isolation() {
+        let _g = test_guard();
+        let tmp = std::env::temp_dir().join(format!("rstype-wubi-ffi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let data = tmp.join("data");
+        let schemes_dir = data.join("schemes");
+        std::fs::create_dir_all(&schemes_dir).unwrap();
+        struct SchemeEnvGuard(Option<std::ffi::OsString>);
+        impl Drop for SchemeEnvGuard {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var("RSTYPE_SCHEMES", v),
+                    None => std::env::remove_var("RSTYPE_SCHEMES"),
+                }
+            }
+        }
+        let _env = SchemeEnvGuard(std::env::var_os("RSTYPE_SCHEMES"));
+        std::env::set_var("RSTYPE_SCHEMES", &schemes_dir);
+
+        let c = |s: &str| cstring(s);
+        let text = |p: *const c_char| unsafe { CStr::from_ptr(p).to_str().unwrap().to_string() };
+        let rows: Vec<(String, String, u64)> = vec![
+            ("一".into(), "g".into(), 100),
+            ("工".into(), "a".into(), 90),
+            ("好".into(), "vb".into(), 50),
+            ("好".into(), "vbg".into(), 90),
+            ("中国".into(), "khlg".into(), 80),
+            ("你好".into(), "wqvb".into(), 70),
+            ("王".into(), "gggg".into(), 90),
+            ("五一".into(), "gggg".into(), 60),
+            ("发".into(), "v".into(), 80),
+        ];
+        let wubi_bytes =
+            rstype_core::scheme::build_codetable("wubi86", "五笔86", 1, &rows).unwrap();
+        let wubi_path = schemes_dir.join("wubi86.scheme");
+        std::fs::write(&wubi_path, &wubi_bytes).unwrap();
+
+        let mut b = rstype_core::lexicon::Builder::new();
+        for (w, syl, weight) in [
+            ("你", "ni", 500_000u32),
+            ("好", "hao", 400_000),
+            ("你好", "ni hao", 600_000),
+            ("一", "yi", 100_000),
+            ("中国", "zhong guo", 800_000),
+        ] {
+            let ids: Vec<u16> = syl.split(' ').filter_map(syllable::id_of).collect();
+            b.insert(w, &ids, weight);
+        }
+        b.finish().save(&data.join("lexicon.bin")).unwrap();
+
+        let cfg = tmp.join("rstype.conf");
+        let base_conf = "Scheme=wubi86\nToolbar=True\nCalculator=True\nWubiAutoCommit=True\nWubiShowRemaining=True\n";
+        std::fs::write(&cfg, base_conf).unwrap();
+        let c_cfg = c(cfg.to_str().unwrap());
+        let c_data = c(data.to_str().unwrap());
+        unsafe {
+            let e = rstype_engine_new(c_cfg.as_ptr(), c_data.as_ptr());
+            assert!(!e.is_null());
+            assert_eq!(rstype_abi_version(), 8);
+            assert_eq!(rstype_upper_v_mode(e), 1, "码表方案下大写 V 为面板入口");
+
+            // 四码唯一自动上屏：khlg -> 中国（第 4 键直接上屏）
+            for ch in "khl".chars() {
+                assert_eq!(rstype_process_char(e, ch as u32), ACTION_UPDATE);
+            }
+            assert_eq!(text(rstype_preedit(e)), "khl");
+            assert_eq!(rstype_process_char(e, 'g' as u32), ACTION_COMMIT);
+            assert_eq!(text(rstype_commit_text(e)), "中国");
+            assert_eq!(rstype_is_composing(e), 0);
+
+            // 余码提示：vb -> 好 后显示余码 g（候选显示附加值，上屏仍为「好」）
+            for ch in "vb".chars() {
+                let _ = rstype_process_char(e, ch as u32);
+            }
+            assert_eq!(rstype_candidate_count(e), 1);
+            assert_eq!(text(rstype_candidate_text(e, 0)), "好 g");
+            assert_eq!(rstype_space(e), ACTION_COMMIT);
+            assert_eq!(text(rstype_commit_text(e)), "好");
+
+            // 第五码顶字：gggg 多候选，再按 g → 上屏「王」且 g 成为新编码首键
+            for ch in "gggg".chars() {
+                let _ = rstype_process_char(e, ch as u32);
+            }
+            assert_eq!(rstype_candidate_count(e), 2);
+            assert_eq!(rstype_process_char(e, 'g' as u32), ACTION_COMMIT);
+            assert_eq!(text(rstype_commit_text(e)), "王");
+            assert_eq!(rstype_is_composing(e), 1);
+            assert_eq!(text(rstype_preedit(e)), "g");
+            assert_eq!(rstype_space(e), ACTION_COMMIT);
+            assert_eq!(text(rstype_commit_text(e)), "一");
+
+            // z 临时拼音：提示 + 编辑区 + 反查五笔码
+            let _ = rstype_process_char(e, 'z' as u32);
+            assert!(text(rstype_hint_text(e)).contains("临时拼音"));
+            for ch in "nihao".chars() {
+                let _ = rstype_process_char(e, ch as u32);
+            }
+            assert_eq!(text(rstype_preedit(e)), "z'ni'hao");
+            assert_eq!(text(rstype_candidate_text(e, 0)), "你好 wqvb");
+            assert_eq!(rstype_space(e), ACTION_COMMIT);
+            assert_eq!(text(rstype_commit_text(e)), "你好");
+
+            // 空码提示 + 空格只清空不上屏
+            for ch in "uu".chars() {
+                let _ = rstype_process_char(e, ch as u32);
+            }
+            assert!(text(rstype_hint_text(e)).contains("空码"));
+            assert_eq!(rstype_candidate_count(e), 0);
+            let _ = rstype_space(e);
+            assert_eq!(rstype_is_composing(e), 0);
+
+            // 小写 v 是编码键（发），大写 V 才是 v 面板
+            let _ = rstype_process_char(e, 'v' as u32);
+            assert_eq!(rstype_is_v_mode(e), 0);
+            assert_eq!(text(rstype_candidate_text(e, 0)), "发");
+            let _ = rstype_escape(e);
+            assert_eq!(rstype_process_char(e, 'V' as u32), ACTION_UPDATE);
+            assert_eq!(rstype_is_v_mode(e), 1);
+            let _ = rstype_escape(e);
+
+            // 五笔与 z 临时拼音均不写入拼音用户词库（user.tsv / user-wubi86.tsv 都不产生学习记录）
+            assert!(!data.join("user.tsv").exists());
+            let wubi_user = data.join("user-wubi86.tsv");
+            if wubi_user.exists() {
+                assert!(std::fs::read_to_string(&wubi_user).unwrap().trim().is_empty());
+            }
+
+            // 关闭自动上屏与余码提示后重载即时生效
+            std::fs::write(
+                &cfg,
+                "Scheme=wubi86\nWubiAutoCommit=False\nWubiShowRemaining=False\n",
+            )
+            .unwrap();
+            rstype_engine_reload(e, c_cfg.as_ptr());
+            for ch in "khlg".chars() {
+                assert_eq!(rstype_process_char(e, ch as u32), ACTION_UPDATE);
+            }
+            assert_eq!(rstype_is_composing(e), 1);
+            assert_eq!(text(rstype_candidate_text(e, 0)), "中国");
+            assert_eq!(rstype_space(e), ACTION_COMMIT);
+            assert_eq!(text(rstype_commit_text(e)), "中国");
+            for ch in "vb".chars() {
+                let _ = rstype_process_char(e, ch as u32);
+            }
+            assert_eq!(text(rstype_candidate_text(e, 0)), "好");
+            let _ = rstype_escape(e);
+
+            // 方案数据损坏/缺失 → 回退全拼并保持大写 V 模式关闭
+            std::fs::write(&wubi_path, b"broken").unwrap();
+            rstype_engine_reload(e, c_cfg.as_ptr());
+            assert_eq!(rstype_upper_v_mode(e), 0);
+            for ch in "nihao".chars() {
+                let _ = rstype_process_char(e, ch as u32);
+            }
+            assert_eq!(text(rstype_candidate_text(e, 0)), "你好");
+            let _ = rstype_escape(e);
+            std::fs::write(&wubi_path, &wubi_bytes).unwrap();
+            std::fs::write(&cfg, base_conf).unwrap();
+            rstype_engine_reload(e, c_cfg.as_ptr());
+            assert_eq!(rstype_upper_v_mode(e), 1);
+            rstype_engine_free(e);
+
+            // 启动时方案缺失 → 回退全拼
+            std::fs::remove_file(&wubi_path).unwrap();
+            let e2 = rstype_engine_new(c_cfg.as_ptr(), c_data.as_ptr());
+            assert!(!e2.is_null());
+            assert_eq!(rstype_upper_v_mode(e2), 0);
+            rstype_engine_free(e2);
         }
         let _ = std::fs::remove_dir_all(&tmp);
     }

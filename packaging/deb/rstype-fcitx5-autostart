@@ -1,24 +1,177 @@
 #!/bin/sh
 # RsType 桌面会话启动器（由 /etc/xdg/autostart/rstype-fcitx5.desktop 调用）。
-# 以内置 fcitx5 5.1.12 + RsType 接管桌面输入法；注销后若移除本包，系统原有
-# fcitx4 自启动项会重新生效。设置 RSTYPE_KEEP_FCITX4=1 可保留 fcitx4 进程。
+# 以内置 fcitx5 5.1.12 + RsType 接管桌面输入法；旧 fcitx4 仍在运行时先预热新实例、
+# 再由 D-Bus 名称队列原子交接（旧应用不重启即可继续输入）；注销后若移除本包，
+# 系统原有 fcitx4 自启动项会重新生效。设置 RSTYPE_KEEP_FCITX4=1 可保留 fcitx4 进程。
+#
+# R-84：按当前用户模式（~/.config/rstype/env-mode）决定是否接管：
+#   - system：不接管输入法，停止内置 fcitx5 / rstype-clipboardd / rstype-inputd 后退出；
+#   - rstype（默认）：确保快照与服务就绪后接管，停 fcitx4 并启动内置 fcitx5。
+SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+CONF_BIN="${RSTYPE_CONFIG_BIN:-}"
+if [ -z "$CONF_BIN" ]; then
+    for c in "$SELF_DIR/rstype-config" /usr/bin/rstype-config "$HOME/.local/bin/rstype-config"; do
+        if [ -x "$c" ]; then
+            CONF_BIN="$c"
+            break
+        fi
+    done
+fi
+if [ -n "$CONF_BIN" ] && [ -x "$CONF_BIN" ]; then
+    MODE=$("$CONF_BIN" env mode 2>/dev/null | head -n 1)
+    if [ "$MODE" = "system" ]; then
+        "$CONF_BIN" env stop-services --quiet >/dev/null 2>&1 || true
+        exit 0
+    fi
+    "$CONF_BIN" env ensure-snapshot >/dev/null 2>&1 || true
+    "$CONF_BIN" env ensure-services --quiet >/dev/null 2>&1 || true
+fi
+
+# 全新安装（尚无用户配置且未完成引导）：在 setup 写入 rstype.conf 之前记录 pending，
+# 供会话启动完成后自动弹一次首次运行向导（不依赖配置是否存在来判断首次运行）。
+RSTYPE_DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/rstype"
+RSTYPE_CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/rstype"
+if [ "${RSTYPE_SKIP_WIZARD:-0}" != "1" ] && \
+   [ ! -f "$RSTYPE_DATA_DIR/first-run-done" ] && \
+   [ ! -f "$RSTYPE_DATA_DIR/first-run-pending" ] && \
+   [ ! -f "$RSTYPE_CONF_DIR/rstype.conf" ] && \
+   [ ! -f "${XDG_CONFIG_HOME:-$HOME/.config}/fcitx5/conf/rstype.conf" ]; then
+    if mkdir -p "$RSTYPE_DATA_DIR" 2>/dev/null; then
+        printf 'pending\n' > "$RSTYPE_DATA_DIR/first-run-pending" 2>/dev/null || true
+    fi
+fi
+
 export GTK_IM_MODULE="${GTK_IM_MODULE:-fcitx}"
 export QT_IM_MODULE="${QT_IM_MODULE:-fcitx}"
 export XMODIFIERS="${XMODIFIERS:-@im=fcitx}"
 export SDL_IM_MODULE="${SDL_IM_MODULE:-fcitx}"
 
 # 以当前用户写入/补齐个人 profile（保留已有其他输入法）与 rstype/classicui 配置
-if [ -x /usr/bin/rstype-config ]; then
-    /usr/bin/rstype-config setup --no-restart >/dev/null 2>&1 || true
+if [ -n "$CONF_BIN" ] && [ -x "$CONF_BIN" ]; then
+    "$CONF_BIN" setup --no-restart >/dev/null 2>&1 || true
 fi
 
-if [ "${RSTYPE_KEEP_FCITX4:-0}" != "1" ]; then
+FCITX5_BIN="${RSTYPE_FCITX5_BIN:-}"
+if [ -z "$FCITX5_BIN" ]; then
+    if [ -x "$SELF_DIR/fcitx5" ]; then
+        FCITX5_BIN="$SELF_DIR/fcitx5"
+        LIB_DIR="$SELF_DIR/../lib/x86_64-linux-gnu"
+        if [ -d "$LIB_DIR" ]; then
+            export LD_LIBRARY_PATH="$LIB_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        fi
+    elif [ -x /usr/bin/fcitx5 ]; then
+        FCITX5_BIN=/usr/bin/fcitx5
+    else
+        FCITX5_BIN=$(command -v fcitx5 2>/dev/null || true)
+    fi
+fi
+if [ -z "$FCITX5_BIN" ] || [ ! -x "$FCITX5_BIN" ]; then
+    echo "rstype-session-start: 未找到 fcitx5 可执行文件" >&2
+    exit 1
+fi
+
+# 与内置 fcitx5 同目录的 remote 工具，用于判断新实例已完成词库/插件加载
+FCITX5_REMOTE_BIN="${RSTYPE_FCITX5_REMOTE_BIN:-}"
+if [ -z "$FCITX5_REMOTE_BIN" ]; then
+    _fcitx5_dir=$(CDPATH= cd -- "$(dirname -- "$FCITX5_BIN")" && pwd)
+    if [ -x "$_fcitx5_dir/fcitx5-remote" ]; then
+        FCITX5_REMOTE_BIN="$_fcitx5_dir/fcitx5-remote"
+    fi
+fi
+
+# 旧框架 fcitx4 是否仍在服务（接管时先预热新实例再结束旧进程，名称原子交接）
+OLD_FCITX4=0
+if [ "${RSTYPE_KEEP_FCITX4:-0}" != "1" ] && pgrep -x fcitx >/dev/null 2>&1; then
+    OLD_FCITX4=1
+fi
+
+# 清理可能残留的旧 fcitx5 实例（不触碰正在服务的 fcitx4）
+pkill -x fcitx5 >/dev/null 2>&1 || true
+sleep 0.3
+
+if ! "$FCITX5_BIN" -r -d; then
+    echo "rstype-session-start: fcitx5 启动失败" >&2
+    exit 1
+fi
+
+if [ "$OLD_FCITX4" = 1 ]; then
+    READY=0
+    if [ -n "$FCITX5_REMOTE_BIN" ] && [ -x "$FCITX5_REMOTE_BIN" ]; then
+        i=0
+        while [ "$i" -lt 75 ]; do
+            if "$FCITX5_REMOTE_BIN" -n >/dev/null 2>&1; then
+                READY=1
+                break
+            fi
+            sleep 0.2
+            i=$((i + 1))
+        done
+    fi
+    # 新实例就绪（或兜底超时）后结束旧 fcitx4：补丁版 fcitx4 前端已排队等待
+    # org.fcitx.Fcitx-<display>，旧进程退出后由 D-Bus 直接交接名称，并在新实例
+    # 内部重写客户端地址文件，触发已运行应用重建输入上下文。
     pkill -x fcitx >/dev/null 2>&1 || true
-    # 部分系统在 /etc/xdg/autostart 里还有延迟拉起 fcitx4 的自启动项
-    # （如预装其他输入法框架的 Kylin V11：其 watchdog 自启动项，
-    #  X-GNOME-Autostart-Delay=3，Exec=/usr/bin/fcitx -d），会在本脚本之后
-    # 再次启动 fcitx4 并与内置 fcitx5 抢占输入法。启动后 30 秒内用短命后台
-    # 子进程把重新冒出来的 fcitx4 清掉（不常驻，30 秒后自行退出）。
+    j=0
+    while pgrep -x fcitx >/dev/null 2>&1 && [ "$j" -lt 30 ]; do
+        sleep 0.1
+        j=$((j + 1))
+    done
+    if pgrep -x fcitx >/dev/null 2>&1; then
+        pkill -9 -x fcitx >/dev/null 2>&1 || true
+    fi
+    if [ "$READY" = 0 ] && [ -n "$FCITX5_REMOTE_BIN" ] && [ -x "$FCITX5_REMOTE_BIN" ]; then
+        echo "rstype-session-start: 内置 fcitx5 预热超时，已结束旧 fcitx4 并等待接管" >&2
+    fi
+    # 等待显示名称完成交接（地址文件重写由内置 fcitx5 完成）
+    if command -v busctl >/dev/null 2>&1 && [ -n "${DISPLAY:-}" ]; then
+        _disp="${DISPLAY#:}"
+        _disp="${_disp%%.*}"
+        case "$_disp" in ''|*[!0-9]*) _disp=0 ;; esac
+        _svc="org.fcitx.Fcitx-$_disp"
+        k=0
+        while [ "$k" -lt 30 ]; do
+            _owner=$(busctl --user call org.freedesktop.DBus /org/freedesktop/DBus \
+                org.freedesktop.DBus GetNameOwner s "$_svc" 2>/dev/null || true)
+            [ -n "$_owner" ] && break
+            sleep 0.1
+            k=$((k + 1))
+        done
+        sleep 0.2
+    else
+        sleep 0.3
+    fi
+fi
+
+# 停止原 ibus 守护进程（如有）
+pkill -x ibus-daemon >/dev/null 2>&1 || true
+
+# 首次运行向导：新安装/首次登录自动弹一次（完成后写 first-run-done，不再重复弹）；
+# 独立向导窗口，不打开完整设置窗口；无图形显示或 RSTYPE_SKIP_WIZARD=1 时跳过。
+if [ "${RSTYPE_SKIP_WIZARD:-0}" != "1" ] && \
+   [ -f "$RSTYPE_DATA_DIR/first-run-pending" ] && \
+   [ ! -f "$RSTYPE_DATA_DIR/first-run-done" ] && \
+   { [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; }; then
+    WIZ_BIN="${RSTYPE_SETTINGS_BIN:-}"
+    if [ -z "$WIZ_BIN" ]; then
+        for c in "$SELF_DIR/rstype-settings" /usr/bin/rstype-settings "$HOME/.local/bin/rstype-settings"; do
+            if [ -x "$c" ]; then WIZ_BIN="$c"; break; fi
+        done
+    fi
+    if [ -n "$WIZ_BIN" ]; then
+        if command -v setsid >/dev/null 2>&1; then
+            setsid sh -c 'sleep 2; exec "$1" --wizard-only' _ "$WIZ_BIN" </dev/null >/dev/null 2>&1 &
+        else
+            ( sleep 2; exec "$WIZ_BIN" --wizard-only ) </dev/null >/dev/null 2>&1 &
+        fi
+    fi
+fi
+
+# 部分系统在 /etc/xdg/autostart 里还有延迟拉起 fcitx4 的自启动项
+# （如预装其他输入法框架的 Kylin V11：其 watchdog 自启动项，
+#  X-GNOME-Autostart-Delay=3，Exec=/usr/bin/fcitx -d），会在本脚本之后
+# 再次启动 fcitx4 并与内置 fcitx5 抢占输入法。启动后 30 秒内用短命后台
+# 子进程把重新冒出来的 fcitx4 清掉（不常驻，30 秒后自行退出）。
+if [ "${RSTYPE_KEEP_FCITX4:-0}" != "1" ]; then
     (
         i=0
         while [ "$i" -lt 60 ]; do
@@ -28,6 +181,3 @@ if [ "${RSTYPE_KEEP_FCITX4:-0}" != "1" ]; then
         done
     ) </dev/null >/dev/null 2>&1 &
 fi
-pkill -x fcitx5 >/dev/null 2>&1 || true
-sleep 0.3
-exec /usr/bin/fcitx5 -r -d

@@ -1,0 +1,8 @@
+# RsType 内置双拼方案数据（公开键位表；由 rstype-dict build-scheme 打包为带校验的 .scheme）
+id=flypy
+name=小鹤双拼
+kind=shuangpin
+version=1
+initial=b:b p:p m:m f:f d:d t:t n:n l:l g:g k:k h:h j:j q:q x:x zh:v ch:i sh:u r:r z:z c:c s:s y:y w:w
+final=a:a o:o e:e i:i u:u v:v ai:d ei:w ui:v ao:c ou:z iu:q ie:p ue:t ve:t er:r an:j en:f in:b un:y ang:h eng:g ing:k ong:s ia:x iao:n ian:m iang:l iong:s ua:x uai:k uan:r uang:l uo:o
+zero=a:aa ai:ai an:an ang:ah ao:ao e:ee ei:ei en:en eng:eg er:er o:oo ou:ou

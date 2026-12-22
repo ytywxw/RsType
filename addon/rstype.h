@@ -41,6 +41,9 @@ void rstype_punct_note_move(RsEngine *e, uint32_t dir);
 void rstype_punct_clear_pending(RsEngine *e);
 void rstype_punct_reset(RsEngine *e);
 const char *rstype_fullwidth_char(RsEngine *e, uint32_t code);
+/* R-18/R-20：直出文本边界前缀与选词快捷键（决策在 core，addon 只调用） */
+const char *rstype_text_prefix(RsEngine *e, uint32_t code);
+uint32_t rstype_shortcut_action(RsEngine *e, uint32_t key);
 
 RsEngine *rstype_engine_new(const char *config_path, const char *data_dir);
 void rstype_engine_free(RsEngine *e);
@@ -63,7 +66,9 @@ uint32_t rstype_select_global(RsEngine *e, uint32_t index);
 void rstype_reset(RsEngine *e);
 uint32_t rstype_turn_page(RsEngine *e, int32_t delta);
 uint32_t rstype_move_cursor(RsEngine *e, int32_t delta);
+uint32_t rstype_arrow_move(RsEngine *e, int32_t dx);
 uint32_t rstype_grid_move(RsEngine *e, int32_t dx, int32_t dy);
+uint32_t rstype_preedit_cursor(RsEngine *e);
 const char *rstype_hint_text(RsEngine *e);
 
 const char *rstype_commit_text(RsEngine *e);
@@ -84,6 +89,8 @@ uint32_t rstype_goto_page(RsEngine *e, uint32_t page);
 uint32_t rstype_is_calc_mode(RsEngine *e);
 uint32_t rstype_is_v_toolbar_menu(RsEngine *e);
 uint32_t rstype_show_status_bar(RsEngine *e);
+uint32_t rstype_trad_enabled(RsEngine *e);
+uint32_t rstype_toggle_trad(RsEngine *e);
 uint32_t rstype_word_char(RsEngine *e, uint32_t last);
 uint32_t rstype_forget_current(RsEngine *e);
 uint32_t rstype_start_associations(RsEngine *e);
@@ -92,6 +99,8 @@ uint32_t rstype_clipboard_history(RsEngine *e);
 uint32_t rstype_delete_clipboard_current(RsEngine *e);
 uint32_t rstype_is_clipboard_panel(RsEngine *e);
 uint32_t rstype_is_v_mode(RsEngine *e);
+/* 当前配置下大写 V 是否作为工具栏/计算器入口（适配层只查此标记，不解析配置） */
+uint32_t rstype_upper_v_mode(RsEngine *e);
 void rstype_add_clipboard_item(RsEngine *e, const char *text);
 uint32_t rstype_clear_clipboard_history(RsEngine *e);
 uint32_t rstype_toggle_pin_current(RsEngine *e);

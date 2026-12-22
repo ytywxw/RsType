@@ -33,6 +33,16 @@ pub fn normalize_mode(input: &str) -> Option<&'static str> {
     None
 }
 
+/// 解析 D-Bus `SetMode` 参数：除 `normalize_mode` 的别名外，支持 `toggle`
+/// （当前为中文切到英文，其余切到中文；无适配层连接时调用方不改变状态）。
+pub fn resolve_set_mode(input: &str, current_wire: &str) -> Option<&'static str> {
+    let s = input.trim();
+    if s.eq_ignore_ascii_case("toggle") {
+        return Some(if current_wire == "cn" { "en" } else { "cn" });
+    }
+    normalize_mode(s)
+}
+
 /// 内部模式 -> D-Bus 对外名称。
 pub fn mode_display(wire: &str) -> &'static str {
     match wire {
@@ -57,10 +67,20 @@ mod tests {
     fn mode_aliases() {
         assert_eq!(normalize_mode("chinese"), Some("cn"));
         assert_eq!(normalize_mode("CN"), Some("cn"));
+        assert_eq!(normalize_mode("zh"), Some("cn"));
+        assert_eq!(normalize_mode("ZH"), Some("cn"));
         assert_eq!(normalize_mode(" 中文 "), Some("cn"));
         assert_eq!(normalize_mode("English"), Some("en"));
+        assert_eq!(normalize_mode("en"), Some("en"));
         assert_eq!(normalize_mode("英文"), Some("en"));
         assert_eq!(normalize_mode("fr"), None);
+        // R-79：toggle 按当前模式取反（未知视为切到中文）
+        assert_eq!(resolve_set_mode("toggle", "cn"), Some("en"));
+        assert_eq!(resolve_set_mode(" TOGGLE ", "en"), Some("cn"));
+        assert_eq!(resolve_set_mode("toggle", "unknown"), Some("cn"));
+        assert_eq!(resolve_set_mode("zh", "en"), Some("cn"));
+        assert_eq!(resolve_set_mode("en", "cn"), Some("en"));
+        assert_eq!(resolve_set_mode("klingon", "cn"), None);
         assert_eq!(mode_display("cn"), "chinese");
         assert_eq!(mode_display("en"), "english");
         assert_eq!(mode_display(""), "unknown");

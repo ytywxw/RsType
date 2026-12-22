@@ -9,7 +9,7 @@
 #   1) 依赖：用 apt-get download 把所需 dev 包下载到 .cache/debs 并解包到 .cache/sysroot
 #      （不调用 sudo、不改系统目录）；已有 .cache/sysroot 时复用。
 #   2) 源码：下载 fcitx5 5.1.12 与 xcb-imdkit 1.0.9（codeload.github.com）到 .cache/，
-#      给 fcitx5 应用仓库 patches/ 下的补丁（与 package-deb.sh 同一套 6 个补丁；
+#      给 fcitx5 应用仓库 patches/ 下的补丁（与 package-deb.sh 同一套；
 #      classicui-inputwindow-freeze 与 classicui-ukui-menu-position 已合并进 classicui-grid）。
 #   3) 构建安装 xcb-imdkit 1.0.9 到 $PREFIX，再构建安装 fcitx5 到 $PREFIX。
 #   4) 校验 $PREFIX/bin/fcitx5 与 libFcitx5Core 可运行。
@@ -72,7 +72,9 @@ PREFIX="${PREFIX%/}"
 
 # 与 package-deb.sh 保持一致的补丁列表及顺序。
 PATCH_LIST=(classicui-grid classicui-menu-grab frontend-commit-flush \
-    notificationitem-menu-update classicui-dpi-dark tray-menu-clean)
+    notificationitem-menu-update classicui-dpi-dark tray-menu-clean \
+    tray-status-fallback fcitx4-handover-queue)
+PATCH_STAMP="$PREFIX/lib/$MULTIARCH/fcitx5/.rstype-fcitx4-handover"
 
 # ---------------------------------------------------------------------------
 # 0) 已安装则跳过
@@ -80,6 +82,7 @@ PATCH_LIST=(classicui-grid classicui-menu-grab frontend-commit-flush \
 if [ "$FORCE" = 0 ] && [ -x "$PREFIX/bin/fcitx5" ] && \
    [ -f "$PREFIX/lib/$MULTIARCH/pkgconfig/Fcitx5Core.pc" ] && \
    grep -q 'gridColumns' "$PREFIX/include/Fcitx5/Core/fcitx/candidatelist.h" 2>/dev/null && \
+   [ -f "$PATCH_STAMP" ] && \
    "$PREFIX/bin/fcitx5" --version 2>/dev/null | grep -q "$FCITX_VERSION"; then
     log "已安装带补丁的 fcitx5 $FCITX_VERSION 到 $PREFIX（跳过；--force 可重编）"
     exit 0
@@ -195,6 +198,20 @@ if ! grep -q 'gridColumns' "$FCITX_SRC/src/lib/fcitx/candidatelist.h" 2>/dev/nul
 else
     log "fcitx5 源码已包含补丁（复用 $FCITX_SRC）"
 fi
+if ! grep -q '常驻的 dummy 上下文' \
+        "$FCITX_SRC/src/modules/notificationitem/dbusmenu.cpp" 2>/dev/null; then
+    log "应用补丁 tray-status-fallback"
+    patch -d "$FCITX_SRC" -p1 --batch \
+        < "$ROOT/patches/fcitx5-$FCITX_VERSION-tray-status-fallback.patch" || \
+        die "补丁 tray-status-fallback 应用失败（源码目录可能已被改动，删除 $FCITX_SRC 后重跑）"
+fi
+if ! grep -q 'RequestNameFlag::Queue' \
+        "$FCITX_SRC/src/frontend/fcitx4frontend/fcitx4frontend.cpp" 2>/dev/null; then
+    log "应用补丁 fcitx4-handover-queue"
+    patch -d "$FCITX_SRC" -p1 --batch \
+        < "$ROOT/patches/fcitx5-$FCITX_VERSION-fcitx4-handover-queue.patch" || \
+        die "补丁 fcitx4-handover-queue 应用失败（源码目录可能已被改动，删除 $FCITX_SRC 后重跑）"
+fi
 
 # gettext 0.19.8 的 appdata ITS 规则只匹配 *.appdata.xml，不匹配 *.metainfo.xml.in，
 # 会让 fcitx5 构建中的 msgfmt --xml 失败；改为直接复制桌面/元数据模板（不做 XML 翻译）。
@@ -259,6 +276,8 @@ fi
 
 ninja -C "$FCITX_BUILD" -j"$JOBS"
 ninja -C "$FCITX_BUILD" install >/dev/null
+mkdir -p "$(dirname "$PATCH_STAMP")"
+: > "$PATCH_STAMP"
 
 # ---------------------------------------------------------------------------
 # 校验
