@@ -1,0 +1,8 @@
+# RsType 内置双拼方案数据（公开键位表；由 rstype-dict build-scheme 打包为带校验的 .scheme）
+id=ziguang
+name=紫光双拼
+kind=shuangpin
+version=1
+initial=b:b p:p m:m f:f d:d t:t n:n l:l g:g k:k h:h j:j q:q x:x zh:u ch:a sh:i r:r z:z c:c s:s y:y w:w
+final=a:a o:o e:e i:i u:u v:v ai:p ei:k ui:n ao:q ou:z iu:j ie:d ue:n ve:n er:j an:r en:w in:y un:m ang:s eng:t ing:; ong:h ia:x iao:b ian:f iang:g iong:h ua:x uai:y uan:l uang:g uo:o
+zero=a:oa ai:op an:or ang:os ao:oq e:oe ei:ok en:ow eng:ot er:oj o:oo ou:oz

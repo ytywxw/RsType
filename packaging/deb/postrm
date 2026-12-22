@@ -13,6 +13,8 @@ case "$1" in
             ldconfig || true
         fi
         if [ "$1" = "purge" ]; then
+            # R-84：清理安装时生成的系统级环境基准（仅此文件，不触碰用户配置）
+            rm -f /usr/share/rstype/env-baseline.json
             echo "RsType：已卸载程序文件；用户数据（~/.config/fcitx5、~/.local/share/rstype）按设计保留。" >&2
         fi
         ;;

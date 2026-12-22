@@ -11,5 +11,6 @@ build/
 *.deb
 
 data/*.bin
+data/schemes/*.scheme
 
 data/*.topwords

@@ -6,9 +6,13 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use crate::autospace::AutoSpaceState;
+use crate::glyph::{GlyphData, GlyphEntry};
+use crate::scheme::{CodeTable, SchemeData, ShuangpinScheme};
 use crate::lexicon::{Entry, Lexicon, BOS_SENTINEL};
-use crate::options::{FuzzyOptions, Options};
+use crate::options::{FuzzyOptions, Options, SyllableSeparator};
 use crate::syllable;
+use crate::traditional::TradTable;
 use crate::user::{initials_match, parse_pinyin_code, Phrases, UserModel};
 
 /// 词频归一化常数：ln(1e8)。每多切一个词就多减一次，等价于 unigram 语言模型。
@@ -40,12 +44,14 @@ const JUNK_CUTOFF: f64 = 9.0;
 /// 模糊音每次音节转换的扣分：只应作为精确拼音的兜底，不能让常见词（如「直接」）
 /// 靠 zh/z 模糊压过精确命中但词频较低的目标词（如「字节」）。
 const FUZZY_STEP_PENALTY: f64 = 8.0;
-/// 候选展开网格：每行按候选宽度流式铺满固定总宽，最多 6 行。
+/// 展开网格：固定 6 列等宽网格，最多 6 行（每页最多 36 格）。
+/// 每行 6 列等宽、各行列对齐；长候选占多个相邻列（最多独占一行），放不下自动换行。
+pub const GRID_COLS: usize = 6;
 pub const EXPANDED_ROWS: usize = 6;
-/// 展开网格每行宽度预算（1 槽 = 0.1 个汉字宽；固定总宽约 22 个行高 = 220 槽）。
-/// 每行放几个候选由各自宽度决定（与 classicui 的 kRowSlots 保持一致）。
-/// 取 216 槽：单字（22 槽）一行最多 9 个，保证行内序号 1–9 都能用数字键选择。
-pub const GRID_ROW_SLOTS: usize = 216;
+/// 展开网格单列容纳的文本宽度（单位：汉字宽）。
+/// classicui 展开面板总宽 22 行高、每行 6 列，汉字宽约 0.625 行高（ASCII≈0.55 汉字宽），
+/// 扣除行内序号与边距后每列可容纳约 5 个汉字宽（实测约 5.0–5.2），避免长候选跨列过宽留大片空白。
+pub const GRID_CELL_UNITS: f64 = 5.0;
 /// 候选框单行最大宽度预算（单位：1 = 一个行高 fontHeight）。
 /// 候选框宽度固定（与 classicui 的 22*fontHeight 固定面板对齐），
 /// 扣除翻页箭头预留（约 28px）后一行实际可用约 21 个行高（96/192 DPI 实测 20.8–21.4）。
@@ -54,9 +60,8 @@ pub const GRID_ROW_SLOTS: usize = 216;
 const CANDIDATE_WIDTH_BUDGET: f64 = 21.0;
 /// 常规候选每页最多 9 个（去掉候选数量设置项后的默认值）。
 const MAX_NORMAL_CANDIDATES: usize = 9;
-/// 展开网格中单个候选显示文本的最大宽度（超出部分截断加 …，与插件保持一致）。
-/// 长候选只占 2–3 列，不会把整行撑爆。
-pub const GRID_TEXT_BUDGET: f64 = 7.0;
+/// R-83：u 模式单次最多返回的候选数（按匹配度+常用度排序后截断）。
+const UMODE_MAX_CANDIDATES: usize = 100;
 
 /// 整句解码结果：文本、分数、分词（用于用户学习）。
 struct SentenceOut {
@@ -426,6 +431,8 @@ pub struct Engine {
     user: UserModel,
     phrases: Phrases,
     input: String,
+    /// R-21：输入串内的插入光标（`input` 的字节偏移，0..=input.len()）。
+    input_cursor: usize,
     candidates: Vec<Candidate>,
     cursor: usize,
     page: usize,
@@ -451,8 +458,8 @@ pub struct Engine {
     expanded: bool,
     /// 常规候选条分页边界（固定宽度下行内按各候选宽度流式装填，每页最多 9 个）。
     normal_pages: Vec<(usize, usize)>,
-    /// 展开网格列数（固定 6 列；候选按宽度跨列）。
-    /// 展开网格每个候选跨列数（与 candidates 等长）。
+    /// 展开网格固定 6 列等宽网格（各行列对齐）；候选按宽度占相邻 1–6 列。
+    /// 展开网格每个候选跨列数（1..GRID_COLS，与 candidates 等长）。
     grid_spans: Vec<usize>,
     /// 展开网格分页边界（每页最多 6 行，长候选跨列后每页条数不同）。
     grid_pages: Vec<(usize, usize)>,
@@ -465,6 +472,20 @@ pub struct Engine {
     pending_segments: Vec<(String, String)>,
     /// 自动成词：最近一次上屏的单个汉字及其拼音（跨两次组合连续选两个单字时合成新词）。
     last_single_commit: Option<(String, String, std::time::Instant)>,
+    /// R-18：提交输出层的自动空格边界状态（默认开关关闭时只维护状态不改变输出）。
+    auto_space: AutoSpaceState,
+    /// R-12：简→繁映射表（仅在开启繁体输出且加载成功时存在；缺失/损坏时为空并回退简体）。
+    traditional: Option<Arc<TradTable>>,
+    /// R-83：u 模式字库（`glyph.bin`；缺失/损坏时为 None，u 模式自动禁用且不影响全拼）。
+    glyph: Option<Arc<GlyphData>>,
+    /// R-83：当前是否处于 `u` 模式。
+    umode_active: bool,
+    /// R-83：拆字用「部件字 → 读音列表」缓存（首次拆字查询时由词库单字构建）。
+    comp_readings: Option<HashMap<char, Vec<String>>>,
+    /// R-32/WP-08：当前加载的输入方案（映射型双拼 / 码表型五笔）；`None` 表示全拼。
+    scheme: Option<SchemeData>,
+    /// R-32：方案下由大写 `V` 触发的 v 工具栏/计算器前缀（小写 `v` 为编码键）。
+    v_prefix_active: bool,
 }
 
 fn now_unix() -> u64 {
@@ -567,14 +588,23 @@ fn display_units_limited(text: &str, max_units: f64) -> f64 {
     u
 }
 
-/// 展开网格中候选占据的宽度槽位（1 槽 = 0.1 个汉字宽，范围 10..GRID_ROW_SLOTS）。
-/// 估算 = 序号宽(0.65) + 候选文本宽 + 间距(0.5)；短候选一行能排更多个，长候选占更多槽位。
+/// 展开网格中候选占据的列数（1..GRID_COLS）。
+/// 一列约放 5 个汉字宽：≤5 字占 1 列，6–10 字占 2 列，更长候选按宽度占多个相邻列，
+/// 超过整行宽度时占满 6 列（独占一行，显示时由适配层按行宽截断）。
 pub fn grid_span_for_text(text: &str) -> usize {
-    let units = 0.65 + display_units_limited(text, GRID_TEXT_BUDGET) + 0.5;
-    ((units * 10.0).round() as usize).clamp(10, GRID_ROW_SLOTS)
+    let units = display_units_limited(text, GRID_COLS as f64 * GRID_CELL_UNITS);
+    ((units / GRID_CELL_UNITS).ceil() as usize).clamp(1, GRID_COLS)
 }
 
-/// 网格中的一个候选：全局候选下标、行内起始槽位、宽度槽位。
+/// 剪贴板面板候选的预览宽度上限（单位：汉字宽）。
+/// 剪贴板条目往往是整句/多行文本，候选框只显示开头约 8 个汉字宽（多出用 …），
+/// 使常规候选条每页能放 3 条左右、展开网格每行 6 列能放 3 条（每条跨 2 列），
+/// 不再一条长文本占满整行；选中上屏仍提交完整剪贴板内容。
+pub const CLIPBOARD_PREVIEW_UNITS: f64 = 8.0;
+/// 1 个汉字宽 ≈ 0.625 行高（与 `text_line_units_capped` 的换算一致）。
+const CHAR_UNITS_TO_LINE_UNITS: f64 = 0.625;
+
+/// 网格中的一个候选：全局候选下标、行内起始列（0..GRID_COLS）、跨越列数。
 #[derive(Clone, Copy, Debug)]
 pub struct GridItem {
     pub index: usize,
@@ -582,8 +612,8 @@ pub struct GridItem {
     pub span: usize,
 }
 
-/// 把 [start, end) 的候选按宽度槽位流式排成若干行：每行累计槽位不超过 GRID_ROW_SLOTS，
-/// 放不下就换行。行内候选个数由各自宽度决定（短候选多、长候选少）。
+/// 把 [start, end) 的候选按列数排成若干行：每行累计不超过 GRID_COLS 列，
+/// 放不下就换行。行内各列等宽，长候选跨相邻多列，保证上下行列对齐。
 fn pack_grid_rows(spans: &[usize], start: usize, end: usize) -> Vec<Vec<GridItem>> {
     let mut rows = Vec::new();
     let mut row: Vec<GridItem> = Vec::new();
@@ -592,9 +622,9 @@ fn pack_grid_rows(spans: &[usize], start: usize, end: usize) -> Vec<Vec<GridItem
         let span = spans
             .get(idx)
             .copied()
-            .unwrap_or(10)
-            .clamp(1, GRID_ROW_SLOTS);
-        if used + span > GRID_ROW_SLOTS && !row.is_empty() {
+            .unwrap_or(1)
+            .clamp(1, GRID_COLS);
+        if used + span > GRID_COLS && !row.is_empty() {
             rows.push(std::mem::take(&mut row));
             used = 0;
         }
@@ -615,6 +645,7 @@ impl Engine {
             user: UserModel::new(),
             phrases: Phrases::new(),
             input: String::new(),
+            input_cursor: 0,
             candidates: Vec::new(),
             cursor: 0,
             page: 0,
@@ -636,6 +667,13 @@ impl Engine {
             recent_dirty: false,
             pending_segments: Vec::new(),
             last_single_commit: None,
+            auto_space: AutoSpaceState::new(),
+            traditional: None,
+            glyph: None,
+            umode_active: false,
+            comp_readings: None,
+            scheme: None,
+            v_prefix_active: false,
         }
     }
 
@@ -652,6 +690,7 @@ impl Engine {
     /// 热替换词库（设置窗口/重载配置时重新读取 lexicon.bin 用）。
     pub fn set_lexicon(&mut self, lexicon: Arc<Lexicon>) {
         self.lexicon = lexicon;
+        self.comp_readings = None;
         if !self.input.is_empty() {
             self.recompute();
         }
@@ -693,12 +732,230 @@ impl Engine {
         &self.options
     }
 
+    /// R-12：设置简→繁映射表（`None` 表示数据缺失/关闭，输出保持简体）。
+    pub fn set_traditional_table(&mut self, table: Option<Arc<TradTable>>) {
+        self.traditional = table;
+    }
+
+    /// R-83：设置 u 模式字库（`None` 表示数据缺失/关闭，u 模式自动禁用）。
+    pub fn set_glyph(&mut self, glyph: Option<Arc<GlyphData>>) {
+        self.glyph = glyph;
+        self.comp_readings = None;
+        if self.glyph.is_none() && self.umode_active {
+            self.clear_state();
+        } else if self.umode_active {
+            self.recompute();
+        }
+    }
+
+    /// R-83：字库是否已加载（供自检/测试查询）。
+    pub fn umode_loaded(&self) -> bool {
+        self.glyph.is_some()
+    }
+
+    /// R-32/WP-08：设置当前输入方案（`None` 表示全拼）。切换方案会清空未完成组合。
+    pub fn set_scheme(&mut self, scheme: Option<SchemeData>) {
+        let changed = match (&self.scheme, &scheme) {
+            (Some(a), Some(b)) => a.id() != b.id(),
+            (None, None) => false,
+            _ => true,
+        };
+        self.scheme = scheme;
+        self.v_prefix_active = false;
+        if changed && !self.input.is_empty() {
+            self.clear_state();
+        } else if !self.input.is_empty() {
+            self.recompute();
+        }
+    }
+
+    /// R-32：当前输入方案（全拼为 `None`）。
+    pub fn scheme(&self) -> Option<&SchemeData> {
+        self.scheme.as_ref()
+    }
+
+    /// R-32：当前方案 id（未加载/全拼为 `"full"`）。
+    pub fn scheme_id(&self) -> &str {
+        self.scheme.as_ref().map(|s| s.id()).unwrap_or("full")
+    }
+
+    /// R-32：当前是否为映射型方案（双拼）。
+    pub fn mapping_scheme(&self) -> Option<&Arc<ShuangpinScheme>> {
+        self.scheme.as_ref().and_then(|s| s.as_mapping())
+    }
+
+    /// WP-08：当前是否为码表型方案（五笔等）。
+    pub fn codetable(&self) -> Option<&Arc<CodeTable>> {
+        self.scheme.as_ref().and_then(|s| s.as_codetable())
+    }
+
+    /// 当前是否处于码表型方案的临时拼音（`z` 前缀）模式。
+    fn wubi_z_pinyin(&self) -> bool {
+        self.codetable().is_some()
+            && !self.v_prefix()
+            && !self.umode_active
+            && self.input.starts_with('z')
+    }
+
+    /// R-32/WP-08：方案下（双拼映射 / 码表）大写 `V` 触发 v 工具栏/计算器（由适配层查询）。
+    pub fn upper_v_mode(&self) -> bool {
+        self.scheme.is_some()
+    }
+
+    /// R-32：当前输入是否处于 v 工具栏/计算器模式（方案下仅大写 `V` 前缀算）。
+    fn v_prefix(&self) -> bool {
+        self.input.starts_with('v') && (self.scheme.is_none() || self.v_prefix_active)
+    }
+
+    /// R-32/WP-08：当前输入归一化后的拼音文本（双拼转换；码表临时拼音去掉前导 z）。
+    fn norm_simple(&self) -> String {
+        match &self.scheme {
+            Some(SchemeData::Mapping(sp)) => sp.convert(&self.input).pinyin,
+            Some(SchemeData::CodeTable(_)) => {
+                if self.input.starts_with('z') {
+                    normalize(&self.input[1..])
+                } else {
+                    self.input.clone()
+                }
+            }
+            None => normalize(&self.input),
+        }
+    }
+
+    /// R-32/WP-08：当前输入归一化后的拼音文本 + 强制音节边界（字节位置，均 < 文本长度）。
+    fn norm_and_boundaries(&self) -> (String, Vec<usize>) {
+        match &self.scheme {
+            Some(SchemeData::Mapping(sp)) => {
+                let c = sp.convert(&self.input);
+                let n = c.pinyin.len();
+                let boundaries = c.boundaries.into_iter().filter(|&b| b > 0 && b < n).collect();
+                (c.pinyin, boundaries)
+            }
+            Some(SchemeData::CodeTable(_)) => {
+                if self.input.starts_with('z') {
+                    normalize_with_boundaries(&self.input[1..])
+                } else {
+                    (self.input.clone(), Vec::new())
+                }
+            }
+            None => normalize_with_boundaries(&self.input),
+        }
+    }
+
+    /// R-83：当前是否处于 u 模式。
+    pub fn is_umode(&self) -> bool {
+        self.umode_active
+    }
+
+    /// R-12：映射表是否已加载（供自检/测试查询）。
+    pub fn traditional_loaded(&self) -> bool {
+        self.traditional.is_some()
+    }
+
+    /// R-12：输出层文本转换。仅在开启繁体输出且映射表已加载时转换，
+    /// 候选展示与上屏统一调用本方法，内部词库/学习/常用语仍保持简体原样。
+    pub fn output_text(&self, s: &str) -> String {
+        if self.options.traditional_output {
+            if let Some(t) = &self.traditional {
+                return t.convert(s);
+            }
+        }
+        s.to_string()
+    }
+
+    /// R-18：清空自动空格边界状态（失焦/停用时调用）。
+    pub fn reset_auto_space(&mut self) {
+        self.auto_space.reset();
+    }
+
+    /// R-18：直出外部 ASCII 字符前询问是否需要前置空格，并更新边界状态。
+    /// 返回 true 表示调用方应先提交一个半角空格。
+    pub fn external_char_prefix(&mut self, c: char) -> bool {
+        self.auto_space.prefix_for_char(c, &self.options)
+    }
+
+    /// R-18：记录一段不经过自动空格格式化的已输出文本（如引擎标点动作）。
+    pub fn note_output_text(&mut self, text: &str) {
+        self.auto_space.note_text(text);
+    }
+
+    /// R-18：按当前选项格式化一段即将上屏的引擎文本（前缀空格 + 更新边界状态）。
+    fn format_commit(&mut self, text: String) -> String {
+        if self.auto_space.prefix_for_text(&text, &self.options) {
+            let mut out = String::with_capacity(text.len() + 1);
+            out.push(' ');
+            out.push_str(&text);
+            out
+        } else {
+            text
+        }
+    }
+
+    /// R-20：分号/引号选词（默认关）。`;` 选当前页第 2 候选，`'` 选第 3 候选；
+    /// 关闭、候选不足或处于 v 工具栏/计算器时不处理（由调用方回退原行为）。
+    pub fn shortcut_select(&mut self, key: char) -> Action {
+        if !self.options.semicolon_select {
+            return Action::NotHandled;
+        }
+        let idx = match key {
+            ';' => 1usize,
+            '\'' => 2usize,
+            _ => return Action::NotHandled,
+        };
+        if self.input.is_empty()
+            || self.v_prefix()
+            || self.umode_active
+            || self.is_hint_active()
+            || self.assoc_active
+        {
+            return Action::NotHandled;
+        }
+        let (page_start, page_end) = self.page_bounds(self.page);
+        if page_start + idx >= page_end {
+            return Action::NotHandled;
+        }
+        self.select(idx)
+    }
+
     /// 更新选项；若正在组合中会立即重新计算候选。
     pub fn set_options(&mut self, options: Options) {
         self.options = options;
+        if !self.options.umode_enabled && self.umode_active {
+            self.clear_state();
+            return;
+        }
+        if !self.options.cursor_move_mode {
+            self.input_cursor = self.input.len();
+        }
         if !self.input.is_empty() {
             self.recompute();
         }
+    }
+
+    /// R-21：输入串内的插入光标（字节偏移）。
+    pub fn input_cursor(&self) -> usize {
+        self.input_cursor
+    }
+
+    fn clamp_input_cursor(&mut self) {
+        if self.input_cursor > self.input.len() {
+            self.input_cursor = self.input.len();
+        }
+        while self.input_cursor > 0 && !self.input.is_char_boundary(self.input_cursor) {
+            self.input_cursor -= 1;
+        }
+    }
+
+    fn insert_at_input_cursor(&mut self, c: char) {
+        self.clamp_input_cursor();
+        let pos = self.input_cursor;
+        self.input.insert(pos, c);
+        self.input_cursor = pos + c.len_utf8();
+    }
+
+    fn replace_input(&mut self, input: String) {
+        self.input = input;
+        self.input_cursor = self.input.len();
     }
 
     pub fn input(&self) -> &str {
@@ -773,7 +1030,7 @@ impl Engine {
             let spans: Vec<usize> = self
                 .candidates
                 .iter()
-                .map(|c| grid_span_for_text(&c.text))
+                .map(|c| self.candidate_grid_span(c))
                 .collect();
             if pack_grid_rows(&spans, 0, self.candidates.len()).len() <= 1 {
                 return Action::Update;
@@ -826,7 +1083,7 @@ impl Engine {
         pack_grid_rows(&self.grid_spans, start, end)
     }
 
-    /// 当前展开页中第 local 个候选占据的列数（1–6）。
+    /// 当前展开页中第 local 个候选占据的列数（1–GRID_COLS）。
     pub fn grid_span_at(&self, local: usize) -> usize {
         let (start, end) = self.page_bounds(self.page);
         let global = start + local;
@@ -836,8 +1093,8 @@ impl Engine {
         self.grid_spans
             .get(global)
             .copied()
-            .unwrap_or(10)
-            .clamp(1, GRID_ROW_SLOTS)
+            .unwrap_or(1)
+            .clamp(1, GRID_COLS)
     }
 
     /// 当前展开页中第 local 个候选在当前选中行的序号（1 起）；不在选中行返回 0。
@@ -900,47 +1157,211 @@ impl Engine {
         self.select(index - start)
     }
 
-    /// 预编辑文本（带音节分隔符 `'`，按首选候选的切分）。
+    /// 预编辑文本（R-22：按音节分隔，默认音节符 `'`，可选空格；上屏不带分隔符）。
     pub fn preedit(&self) -> String {
+        self.preedit_with_cursor().0
+    }
+
+    /// R-21：预编辑文本内的光标位置（字节偏移，用于前端内联预编辑）。
+    pub fn preedit_cursor(&self) -> usize {
+        self.preedit_with_cursor().1
+    }
+
+    fn preedit_with_cursor(&self) -> (String, usize) {
         if self.input.is_empty() {
-            return String::new();
+            return (String::new(), 0);
         }
-        // v 工具栏面板不显示预编辑；v 计算器只显示表达式本身
-        if self.input.starts_with('v') {
-            if self.input == "v" && self.options.toolbar {
-                return String::new();
+        // R-83：u 模式直接显示原始输入（u + 笔画/部件拼音，不加音节分隔符）
+        if self.umode_active {
+            let out = self.input.clone();
+            let cur = self.input_cursor.min(out.len());
+            return (out, cur);
+        }
+        // v 模式先显示触发字母 v；v 计算器只显示表达式本身
+        if self.v_prefix() {
+            if self.is_v_toolbar_menu() {
+                return ("v".to_string(), 1);
             }
             if self.input.starts_with("v=") {
                 // 计算模式预编辑保留 v 前缀，如 v22+3
-                return format!("v{}", &self.input[2..]);
+                let out = format!("v{}", &self.input[2..]);
+                let cur = self.input_cursor.min(self.input.len());
+                let mapped = if cur <= 1 { cur } else { (cur - 1).min(out.len()) };
+                return (out, mapped);
             }
             if self.input.len() > 1 {
-                return self.input.clone();
+                let out = self.input.clone();
+                let cur = self.input_cursor.min(out.len());
+                return (out, cur);
             }
         }
-        let norm = normalize(&self.input);
-        if self.breaks.is_empty() || self.breaks.last() != Some(&norm.len()) {
-            return norm;
+        // WP-08：码表型方案（五笔等）预编辑显示原始编码；z 临时拼音显示拼音（带分隔）
+        if self.codetable().is_some() {
+            if self.v_prefix_active || !self.input.starts_with('z') {
+                let out = self.input.clone();
+                let cur = self.input_cursor.min(out.len());
+                return (out, cur);
+            }
+            let rest = &self.input[1..];
+            if rest.is_empty() {
+                return ("z".to_string(), 1);
+            }
+            let norm = normalize(rest);
+            if norm.is_empty() {
+                let out = format!("z{rest}");
+                let cur = self.input_cursor.min(out.len());
+                return (out, cur);
+            }
+            let cur_in = self.input_cursor.min(self.input.len());
+            let rest_before = &rest[..cur_in.saturating_sub(1).min(rest.len())];
+            let norm_before = normalize(rest_before).len().min(norm.len());
+            if !self.options.pre_segment {
+                let out = format!("z{rest}");
+                let cur = self.input_cursor.min(out.len());
+                return (out, cur);
+            }
+            let full = !self.breaks.is_empty()
+                && self.breaks.last() == Some(&norm.len())
+                && self.breaks.iter().all(|&b| b > 0 && b <= norm.len());
+            let breaks = if full {
+                let mut b = self.breaks.clone();
+                b.sort_unstable();
+                b.dedup();
+                b
+            } else {
+                let (_, forced) = normalize_with_boundaries(rest);
+                fallback_display_breaks(&norm, &forced)
+            };
+            let sep = match self.options.syllable_separator {
+                SyllableSeparator::Apostrophe => '\'',
+                SyllableSeparator::Space => ' ',
+            };
+            let mut out = String::with_capacity(norm.len() + breaks.len() + 2);
+            out.push('z');
+            let mut prev = 0usize;
+            let mut seps_before = 0usize;
+            for &b in &breaks {
+                if b <= prev || b > norm.len() {
+                    continue;
+                }
+                out.push(sep);
+                out.push_str(&norm[prev..b]);
+                if b < norm.len() && b < norm_before {
+                    seps_before += 1;
+                }
+                prev = b;
+            }
+            if prev < norm.len() {
+                out.push(sep);
+                out.push_str(&norm[prev..]);
+            }
+            let cursor = (1 + norm_before + seps_before + 1).min(out.len());
+            return (out, cursor);
         }
-        let mut out = String::new();
-        let mut prev = 0;
-        for &b in &self.breaks {
+        // R-32：双拼方案下编辑区显示转换后的全拼（带音节分隔符，按 pre_segment 控制）
+        if let Some(sp) = self.mapping_scheme() {
+            if self.v_prefix_active {
+                let out = self.input.clone();
+                let cur = self.input_cursor.min(out.len());
+                return (out, cur);
+            }
+            let conv = sp.convert(&self.input);
+            let norm = conv.pinyin;
+            if norm.is_empty() {
+                return (String::new(), 0);
+            }
+            let cur_in = self.input_cursor.min(self.input.len());
+            let norm_before = if cur_in >= self.input.len() {
+                norm.len()
+            } else {
+                sp.convert(&self.input[..cur_in]).pinyin.len().min(norm.len())
+            };
+            if !self.options.pre_segment {
+                return (norm, norm_before);
+            }
+            let sep = match self.options.syllable_separator {
+                SyllableSeparator::Apostrophe => '\'',
+                SyllableSeparator::Space => ' ',
+            };
+            let mut out = String::with_capacity(norm.len() + conv.boundaries.len());
+            let mut prev = 0usize;
+            let mut seps_before = 0usize;
+            for &b in &conv.boundaries {
+                if b <= prev || b > norm.len() {
+                    continue;
+                }
+                if prev > 0 {
+                    out.push(sep);
+                }
+                out.push_str(&norm[prev..b]);
+                if b < norm.len() && b < norm_before {
+                    seps_before += 1;
+                }
+                prev = b;
+            }
+            if prev < norm.len() {
+                if prev > 0 {
+                    out.push(sep);
+                }
+                out.push_str(&norm[prev..]);
+            }
+            let cursor = (norm_before + seps_before).min(out.len());
+            return (out, cursor);
+        }
+        // 含大写字母（Shift/CapsLock 输入）时按原样显示大小写，不加音节分隔，便于确认混写英文词
+        if self.input.bytes().any(|b| b.is_ascii_uppercase()) {
+            let out = self.input.clone();
+            let cur = self.input_cursor.min(out.len());
+            return (out, cur);
+        }
+        let norm = normalize(&self.input);
+        if norm.is_empty() {
+            return (String::new(), 0);
+        }
+        if !self.options.pre_segment {
+            let out = self.input.clone();
+            let cur = self.input_cursor.min(out.len());
+            return (out, cur);
+        }
+        let full = !self.breaks.is_empty()
+            && self.breaks.last() == Some(&norm.len())
+            && self.breaks.iter().all(|&b| b > 0 && b <= norm.len());
+        let breaks = if full {
+            let mut b = self.breaks.clone();
+            b.sort_unstable();
+            b.dedup();
+            b
+        } else {
+            let (_, forced) = normalize_with_boundaries(&self.input);
+            fallback_display_breaks(&norm, &forced)
+        };
+        let sep = match self.options.syllable_separator {
+            SyllableSeparator::Apostrophe => '\'',
+            SyllableSeparator::Space => ' ',
+        };
+        let mut out = String::with_capacity(norm.len() + breaks.len());
+        let mut prev = 0usize;
+        for &b in &breaks {
             if b <= prev || b > norm.len() {
                 continue;
             }
             if !out.is_empty() {
-                out.push('\'');
+                out.push(sep);
             }
             out.push_str(&norm[prev..b]);
             prev = b;
         }
         if prev < norm.len() {
             if !out.is_empty() {
-                out.push('\'');
+                out.push(sep);
             }
             out.push_str(&norm[prev..]);
         }
-        out
+        let cur_in = self.input_cursor.min(self.input.len());
+        let norm_before = normalize(&self.input[..cur_in]).len();
+        let seps_before = breaks.iter().filter(|&&b| b <= norm_before && b < norm.len()).count();
+        let cursor = (norm_before + seps_before).min(out.len());
+        (out, cursor)
     }
 
     // -----------------------------------------------------------------------
@@ -954,23 +1375,100 @@ impl Engine {
             self.candidates.clear();
             self.breaks.clear();
         }
+        // R-83：u 模式内只接受字母（笔画/部件拼音）、隔音符与笔画通配 `*`
+        if self.umode_active {
+            match c {
+                'a'..='z' | 'A'..='Z' => {
+                    self.umode_push(c.to_ascii_lowercase());
+                    return Action::Update;
+                }
+                '\'' => {
+                    if self.input.len() > 1 && !self.input.ends_with('\'') {
+                        self.umode_push('\'');
+                        return Action::Update;
+                    }
+                    return Action::NotHandled;
+                }
+                '*' => {
+                    if self.umode_looks_like_strokes() {
+                        self.umode_push('*');
+                        return Action::Update;
+                    }
+                    return Action::NotHandled;
+                }
+                _ => return Action::NotHandled,
+            }
+        }
+        // R-32：双拼方案下大写 V 作为 v 工具栏/计算器入口（小写 v 是声母键）
+        if self.scheme.is_some() && c == 'V' && self.input.is_empty() {
+            self.v_prefix_active = true;
+            self.replace_input("v".to_string());
+            self.v_panel = VPanel::Menu;
+            self.recompute();
+            return Action::Update;
+        }
+        // D-02：双拼/五笔方案下小写 u 是方案键，输入为空时大写 U（Shift+U）进入 u 模式；
+        // 配置关闭或字库缺失时返回 NotHandled，由适配层回退为直接输出大写字母。
+        if self.scheme.is_some() && c == 'U' && self.input.is_empty() {
+            if self.options.umode_enabled && self.glyph.is_some() {
+                self.umode_active = true;
+                self.replace_input("u".to_string());
+                self.recompute();
+                return Action::Update;
+            }
+            return Action::NotHandled;
+        }
+        // R-83：单打 u（u 非合法音节）进入 u 模式；配置关闭、字库缺失或双拼方案下保持原行为
+        if c == 'u' && self.input.is_empty() && self.options.umode_enabled
+            && self.glyph.is_some() && self.scheme.is_none()
+        {
+            self.umode_active = true;
+            self.replace_input("u".to_string());
+            self.recompute();
+            return Action::Update;
+        }
+        // WP-08：码表型方案（五笔等）：普通字母进入编码 / z 临时拼音（五码顶字等规则由核心处理）
+        if self.codetable().is_some() && !self.v_prefix() && !self.umode_active && c.is_ascii_alphabetic() {
+            return self.process_codetable_char(c);
+        }
         if c.is_ascii_alphabetic() {
-            self.input.push(c.to_ascii_lowercase());
-            if self.input == "v" && self.options.toolbar {
+            // 全拼下保留大写（Shift+字母进入候选条而非直接上屏）；方案键/码表仍按小写处理
+            let ch = if self.scheme.is_none() { c } else { c.to_ascii_lowercase() };
+            self.insert_at_input_cursor(ch);
+            if self.is_v_toolbar_menu() && self.v_prefix() {
                 self.v_panel = VPanel::Menu;
             }
             self.recompute();
             Action::Update
         } else if c == '\'' {
-            if self.input.is_empty() || self.input.ends_with('\'') {
+            // R-20：开启选词键时 `'` 选当前页第 3 候选；候选不足则仍作隔音符。
+            let selected = self.shortcut_select(c);
+            if selected != Action::NotHandled {
+                return selected;
+            }
+            // 五笔编码不接受隔音符（z 临时拼音中仍可作为拼音分隔）
+            if self.codetable().is_some() && !self.input.starts_with('z') {
                 return Action::NotHandled;
             }
-            self.input.push('\'');
+            let pos = self.input_cursor.min(self.input.len());
+            if self.input.is_empty() || pos == 0 || self.input[..pos].ends_with('\'') {
+                return Action::NotHandled;
+            }
+            self.insert_at_input_cursor('\'');
             self.recompute();
             Action::Update
-        } else if self.input.starts_with('v') && matches!(c, '0'..='9' | '+' | '-' | '*' | '/' | '(' | ')' | '.' | '%' | '^' | '=') {
+        } else if c == ';' {
+            // R-32：双拼方案中 `;` 可作为韵母键（如 ing），直接进入原始输入
+            if self.mapping_scheme().is_some() && !self.umode_active && !self.v_prefix() {
+                self.insert_at_input_cursor(';');
+                self.recompute();
+                return Action::Update;
+            }
+            // R-20：分号选当前页第 2 候选（调用方未走 shortcut_select 时的兼容入口）。
+            self.shortcut_select(c)
+        } else if self.v_prefix() && matches!(c, '0'..='9' | '+' | '-' | '*' | '/' | '(' | ')' | '.' | '%' | '^' | '=') {
             // v 计算器表达式字符：只在 v 模式下接收
-            self.input.push(c);
+            self.insert_at_input_cursor(c);
             self.recompute();
             Action::Update
         } else {
@@ -978,10 +1476,57 @@ impl Engine {
         }
     }
 
+    /// WP-08：码表型方案的字母按键处理（编码 / 四码唯一自动上屏 / 第五码顶字 / z 临时拼音）。
+    fn process_codetable_char(&mut self, c: char) -> Action {
+        let lower = c.to_ascii_lowercase();
+        // 临时拼音（z 开头）：继续追加拼音字母
+        if self.input.starts_with('z') {
+            self.insert_at_input_cursor(lower);
+            self.recompute();
+            return Action::Update;
+        }
+        // z 仅在输入为空时进入临时拼音反查（编码中途的 z 不是合法五笔键）
+        if lower == 'z' {
+            if !self.input.is_empty() {
+                return Action::NotHandled;
+            }
+            self.replace_input("z".to_string());
+            self.recompute();
+            return Action::Update;
+        }
+        // 编码最长 4 键：已满 4 键再按字母按「第五码顶字」提交首候选并开始新编码；
+        // 4 键为空码时不上屏，直接以新字母开始下一编码。
+        if self.input.len() >= 4 {
+            let top = self.candidates.first().map(|c| c.text.clone());
+            self.clear_state();
+            if lower == 'z' {
+                self.replace_input("z".to_string());
+            } else {
+                self.insert_at_input_cursor(lower);
+            }
+            self.recompute();
+            if let Some(text) = top {
+                let out = self.output_text(&text);
+                return Action::Commit(self.format_commit(out));
+            }
+            return Action::Update;
+        }
+        self.insert_at_input_cursor(lower);
+        self.recompute();
+        // 四码唯一自动上屏（`WubiAutoCommit` 可关）
+        if self.options.wubi_auto_commit && self.input.len() == 4 && self.candidates.len() == 1 {
+            let text = self.candidates[0].text.clone();
+            self.clear_state();
+            let out = self.output_text(&text);
+            return Action::Commit(self.format_commit(out));
+        }
+        Action::Update
+    }
+
     /// 是否处于 v 计算器模式：输入以 v 开头且长度 > 1（如 v=1+2 或 v(1+2)*3）。
     /// 仅输入 v 时是工具栏面板，数字键用于选分类，不当作计算器。
     pub fn is_calc_mode(&self) -> bool {
-        self.options.calculator && self.input.starts_with('v') && self.input.len() > 1
+        self.options.calculator && self.v_prefix() && self.input.len() > 1
     }
 
     /// 当前是否处于 v 计算器空表达式（显示使用提示框，提示文字不可选择/上屏）。
@@ -1005,12 +1550,15 @@ impl Engine {
         )
     }
 
-    /// 当前是否处于「只显示提示框、不显示候选」的状态（计算器提示 / 空剪贴板 / 空常用语）。
+    /// 当前是否处于「只显示提示框、不显示候选」的状态（计算器提示 / 空剪贴板 / 空常用语 / u 模式无候选时的引导）。
     pub fn is_hint_active(&self) -> bool {
+        if self.umode_active && self.candidates.is_empty() {
+            return true;
+        }
         if self.is_calc_hint() {
             return true;
         }
-        if self.options.toolbar && self.input == "v" {
+        if self.is_v_toolbar_menu() {
             match self.v_panel {
                 VPanel::Clipboard => self.clipboard_items.is_empty(),
                 VPanel::Phrases => self.phrases.is_empty(),
@@ -1021,12 +1569,39 @@ impl Engine {
         }
     }
 
-    /// auxDown 提示框文字（计算器使用说明 / 空面板提示）；无提示返回 None。
+    /// auxDown 提示框文字（计算器使用说明 / 空面板提示 / u 模式简短用法）；无提示返回 None。
     pub fn hint_text(&self) -> Option<String> {
+        if self.umode_active {
+            if self.candidates.is_empty() {
+                if self.input.len() <= 1 {
+                    return Some(
+                        "u 模式：笔画 h横 s竖 p撇 n点 z折\n拆字输部件拼音 · 回车输出原字母"
+                            .to_string(),
+                    );
+                }
+                if self.umode_looks_like_strokes() {
+                    return Some("继续输入笔画（h横 s竖 p撇 n点 z折）".to_string());
+                }
+                return Some("继续输入部件拼音 · 回车输出原字母".to_string());
+            }
+            return None;
+        }
+        // WP-08：码表型方案：空码提示 / z 临时拼音起始提示
+        if self.codetable().is_some() && !self.v_prefix() && !self.umode_active {
+            if self.wubi_z_pinyin() {
+                if self.input == "z" {
+                    return Some(
+                        "临时拼音：继续输入拼音后选择候选（候选后显示五笔编码）".to_string(),
+                    );
+                }
+            } else if !self.input.is_empty() && self.candidates.is_empty() {
+                return Some(format!("空码：「{}」没有对应汉字\n按退格修改或 Esc 清空", self.input));
+            }
+        }
         if self.is_calc_hint() {
             return self.calc_hint_text();
         }
-        if self.options.toolbar && self.input == "v" {
+        if self.is_v_toolbar_menu() {
             match self.v_panel {
                 VPanel::Clipboard if self.clipboard_items.is_empty() => {
                     if self.clipboard_unavailable {
@@ -1052,14 +1627,14 @@ impl Engine {
         None
     }
 
-    /// 是否刚输入 v、正在显示 v 工具栏分类面板。
+    /// 是否刚输入 v（方案下为大写 V）、正在显示 v 工具栏分类面板。
     pub fn is_v_toolbar_menu(&self) -> bool {
-        self.options.toolbar && self.input == "v"
+        self.options.toolbar && self.input == "v" && self.v_prefix()
     }
 
     /// 当前是否处于 v 工具栏任意状态（主菜单 / 计算器 / 符号 / 表情 / 常用语 / 剪贴板面板及关键词搜索）。
     pub fn is_v_mode(&self) -> bool {
-        self.options.toolbar && self.input.starts_with('v')
+        self.options.toolbar && self.v_prefix()
     }
 
     pub fn backspace(&mut self) -> Action {
@@ -1069,14 +1644,39 @@ impl Engine {
             self.breaks.clear();
             return Action::Update;
         }
+        // R-83：u 模式退格逐字回退；退到只剩 u 时再退格退出 u 模式
+        if self.umode_active {
+            if self.input.len() <= 1 {
+                self.clear_state();
+                return Action::Update;
+            }
+            self.input.pop();
+            self.input_cursor = self.input.len();
+            self.recompute();
+            return Action::Update;
+        }
         if self.input.is_empty() {
             return Action::NotHandled;
         }
-        self.input.pop();
-        while self.input.ends_with('\'') {
-            self.input.pop();
+        self.clamp_input_cursor();
+        let mut pos = self.input_cursor;
+        if pos == 0 {
+            return Action::NotHandled;
         }
-        if self.input == "v" && self.options.toolbar {
+        let prev = self.input[..pos]
+            .char_indices()
+            .next_back()
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        self.input.remove(prev);
+        pos = prev;
+        // 与末尾退格一致：删除字母后若紧邻隔音符，一并去掉
+        while pos > 0 && self.input[..pos].ends_with('\'') {
+            self.input.remove(pos - 1);
+            pos -= 1;
+        }
+        self.input_cursor = pos;
+        if self.is_v_toolbar_menu() {
             self.v_panel = VPanel::Menu;
         }
         if self.input.is_empty() {
@@ -1091,12 +1691,27 @@ impl Engine {
 
     /// 上屏当前选中的候选（空格）。
     pub fn commit_current(&mut self) -> Action {
+        // u 模式无候选时（仅触发字母 u / 部件拼音未完成），空格原样上屏输入的字母
+        if self.umode_active && self.candidates.is_empty() {
+            return self.commit_raw();
+        }
         if self.is_hint_active() {
             return Action::Update;
         }
         // v 工具栏主菜单：空格确认当前选中的分类（默认第一个：符号）
-        if self.input == "v" && self.options.toolbar && self.v_panel == VPanel::Menu {
+        if self.is_v_toolbar_menu() && self.v_panel == VPanel::Menu {
             return self.select(self.cursor_in_page());
+        }
+        // WP-08：码表型方案（五笔等）：有候选则上屏；空码 / 仅 z 前缀则清空组合且不上屏原始字母
+        if self.codetable().is_some() && !self.v_prefix() && !self.umode_active {
+            if self.input.is_empty() {
+                return Action::NotHandled;
+            }
+            if let Some(c) = self.candidates.get(self.cursor).cloned() {
+                return self.finish_candidate(c);
+            }
+            self.clear_state();
+            return Action::Update;
         }
         if self.input.is_empty() && !self.assoc_active {
             return Action::NotHandled;
@@ -1119,13 +1734,13 @@ impl Engine {
             return Action::NotHandled;
         }
         // v 工具栏主菜单：选择分类而不是直接上屏
-        if self.input == "v" && self.options.toolbar && self.v_panel == VPanel::Menu {
+        if self.is_v_toolbar_menu() && self.v_panel == VPanel::Menu {
             if let Some(c) = self.candidates.get(global).cloned() {
                 match c.text.as_str() {
                     "计算" => {
                         // v1 进入计算模式，之后数字/运算符直接进算式
                         self.v_panel = VPanel::Calc;
-                        self.input = "v=".to_string();
+                        self.replace_input("v=".to_string());
                         self.recompute();
                         return Action::Update;
                     }
@@ -1152,36 +1767,62 @@ impl Engine {
     /// 提交一个候选：整句/完整词清空组合；只覆盖输入前缀的词/单字（如 juzhongdakai 选「居中」）
     /// 上屏后把剩余拼音（dakai）留在组合里继续选词（长句分段上屏基础行为）。
     fn finish_candidate(&mut self, c: Candidate) -> Action {
-        let norm = normalize(&self.input);
-        if self.options.user_learning && !self.input.starts_with('v') {
+        let norm = self.norm_simple();
+        // u 模式 / v 模式 / 码表型方案（五笔等）的查询串不是拼音学习输入：
+        // 不写入拼音用户词库/负反馈/自动成词（码表方案不调频、与拼音词库隔离）
+        let in_umode = self.umode_active;
+        let in_v = self.v_prefix();
+        let codetable_mode = self.codetable().is_some();
+        let no_learn = in_v || in_umode || codetable_mode;
+        if self.options.user_learning && !no_learn {
             // 长驻进程跨天时也按天衰减；并把本次被跳过的已学候选降权（负反馈）。
             self.user.apply_daily_decay();
             self.penalize_skipped(&c.text, &norm);
         }
         let commit_image = self.clipboard_entry_image(&c.text).map(|s| s.to_string());
-        if commit_image.is_none() {
+        if commit_image.is_none() && !in_umode && !codetable_mode {
             self.learn(&c);
         }
         let text = c.text.clone();
-        if self.input.starts_with('v') {
+        if in_v {
             self.record_recent_symbol(&text);
         }
         let full_cover = !(c.consumed > 0 && c.consumed < norm.len());
-        if self.options.user_learning && !self.input.starts_with('v') {
+        if self.options.user_learning && !no_learn {
             self.auto_learn_commit(&c, &norm, full_cover);
         }
         // 记录上文最后词（整句用分词结果最后一个词；词/单字用候选本身；长短语取末尾两字近似）
-        let words = self.sentence_words.get(&c.text).cloned();
-        self.remember_context(&text, words.as_deref());
-        if c.consumed > 0 && c.consumed < norm.len() {
-            let rest = norm[c.consumed..].to_string();
+        if codetable_mode {
+            self.prev_word.clear();
+        } else {
+            let words = self.sentence_words.get(&c.text).cloned();
+            self.remember_context(&text, words.as_deref());
+        }
+        if !in_umode && c.consumed > 0 && c.consumed < norm.len() {
+            let rest = if let Some(sp) = self.mapping_scheme() {
+                // 双拼：把已消费的全拼前缀映射回原始按键位置，余下按键留在组合中
+                let conv = sp.convert(&self.input);
+                let raw_off = conv
+                    .boundaries
+                    .iter()
+                    .zip(conv.raw_bounds.iter())
+                    .find(|(&b, _)| b >= c.consumed)
+                    .map(|(_, &r)| r)
+                    .unwrap_or(self.input.len());
+                self.input[raw_off.min(self.input.len())..].trim_start_matches('\'').to_string()
+            } else if codetable_mode && self.input.starts_with('z') {
+                // 码表临时拼音：分段上屏后余下拼音仍保持在临时拼音模式
+                format!("z{}", &norm[c.consumed..])
+            } else {
+                norm[c.consumed..].to_string()
+            };
             self.candidates.clear();
             self.breaks.clear();
             self.cursor = 0;
             self.page = 0;
             self.sentence_words.clear();
             self.expanded = false;
-            self.input = rest;
+            self.replace_input(rest);
             self.recompute();
         } else {
             self.clear_state();
@@ -1189,26 +1830,55 @@ impl Engine {
         self.last_commit_image = commit_image;
         // 上屏后等待 Tab 再计算联想词（避免每次上屏都扫描 bigram / top_words）
         self.next_suggestions.clear();
-        self.assoc_pending = self.options.associate && !self.prev_word.is_empty();
-        Action::Commit(text)
+        self.assoc_pending = self.options.associate && !self.prev_word.is_empty() && !codetable_mode;
+        let out = self.output_text(&text);
+        Action::Commit(self.format_commit(out))
     }
 
-    /// 回车：原样上屏当前输入字母。
+    /// 回车：原样上屏当前输入字母（u 模式下原样输出含前缀 u 的输入，可按回车/空格输出字母 u）。
     pub fn commit_raw(&mut self) -> Action {
-        if self.is_hint_active() {
+        if self.is_hint_active() && !self.umode_active {
             return Action::Update;
         }
         if self.input.is_empty() {
             return Action::NotHandled;
         }
-        let text = normalize(&self.input);
+        let text = if self.umode_active {
+            self.input.clone()
+        } else if self.scheme.is_some() && !self.v_prefix() {
+            // 双拼：回车原样上屏按键字母（含分号键），不显示为全拼
+            self.input
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == ';')
+                .map(|c| c.to_ascii_lowercase())
+                .collect()
+        } else {
+            // 原样上屏保留用户输入的大小写（Shift 混写英文词如 RsType），去掉隔音符
+            self.input.chars().filter(|c| c.is_ascii_alphabetic()).collect()
+        };
+        // 中文模式回车原样上屏的英文词：非拼音串且词库未收录时按两次确认学习为英文自造词，
+        // 后续输入时作为候选推荐（不改变本次上屏结果）。
+        if self.options.user_learning
+            && self.scheme.is_none()
+            && !self.umode_active
+            && !self.v_prefix()
+            && text.len() >= 2
+            && text.len() <= 32
+            && text.bytes().all(|b| b.is_ascii_lowercase())
+            && self.lexicon.en_exact(&text).is_none()
+            && full_pinyin_syllables(&text).is_none()
+            && !has_partial_tail(&text)
+        {
+            self.user.record_raw_en_word(&text);
+        }
         self.prev_word.clear();
         self.next_suggestions.clear();
         self.assoc_pending = false;
         self.pending_segments.clear();
         self.last_single_commit = None;
         self.clear_state();
-        Action::Commit(text)
+        let out = self.output_text(&text);
+        Action::Commit(self.format_commit(out))
     }
 
     /// Esc：清空组合。
@@ -1242,12 +1912,13 @@ impl Engine {
         };
         let ch = if last { c.text.chars().last() } else { c.text.chars().next() };
         let Some(ch) = ch else { return Action::NotHandled };
-        let text = ch.to_string();
-        self.prev_word = text.clone();
+        let raw = ch.to_string();
+        self.prev_word = raw.clone();
         self.clear_state();
         self.candidates.clear();
         self.breaks.clear();
-        Action::Commit(text)
+        let out = self.output_text(&raw);
+        Action::Commit(self.format_commit(out))
     }
 
     /// 忘词：删除当前选中候选的学习加成并刷新候选。
@@ -1313,14 +1984,14 @@ impl Engine {
     pub fn open_v_panel(&mut self, which: u32) -> Action {
         self.clear_state();
         self.assoc_active = false;
-        self.input = "v".to_string();
+        self.replace_input("v".to_string());
         self.v_panel = match which {
             0 => VPanel::Symbols,
             1 => VPanel::Emoji,
             2 => VPanel::Phrases,
             3 => VPanel::Clipboard,
             4 => {
-                self.input = "v=".to_string();
+                self.replace_input("v=".to_string());
                 VPanel::Calc
             }
             _ => VPanel::Menu,
@@ -1350,7 +2021,7 @@ impl Engine {
                 self.clipboard_items.pop();
             }
         }
-        if self.input == "v" && self.options.toolbar && self.v_panel == VPanel::Clipboard {
+        if self.is_v_toolbar_menu() && self.v_panel == VPanel::Clipboard {
             self.recompute();
         }
     }
@@ -1374,7 +2045,7 @@ impl Engine {
                 self.clipboard_items.pop();
             }
         }
-        if self.input == "v" && self.options.toolbar && self.v_panel == VPanel::Clipboard {
+        if self.is_v_toolbar_menu() && self.v_panel == VPanel::Clipboard {
             self.recompute();
         }
     }
@@ -1398,7 +2069,7 @@ impl Engine {
     pub fn set_clipboard_unavailable(&mut self, unavailable: bool) {
         if self.clipboard_unavailable != unavailable {
             self.clipboard_unavailable = unavailable;
-            if self.input == "v" && self.options.toolbar && self.v_panel == VPanel::Clipboard {
+            if self.is_v_toolbar_menu() && self.v_panel == VPanel::Clipboard {
                 self.recompute();
             }
         }
@@ -1415,21 +2086,21 @@ impl Engine {
         self.clipboard_items.retain(|e| !e.text.is_empty() && seen.insert(e.text.clone()));
         self.clipboard_items.sort_by(|a, b| b.pinned.cmp(&a.pinned).then_with(|| b.ts.cmp(&a.ts)));
         self.clipboard_items.truncate(50);
-        if self.input == "v" && self.options.toolbar && self.v_panel == VPanel::Clipboard {
+        if self.is_v_toolbar_menu() && self.v_panel == VPanel::Clipboard {
             self.recompute();
         }
     }
 
     pub fn clear_clipboard(&mut self) {
         self.clipboard_items.clear();
-        if self.input == "v" && self.options.toolbar && self.v_panel == VPanel::Clipboard {
+        if self.is_v_toolbar_menu() && self.v_panel == VPanel::Clipboard {
             self.recompute();
         }
     }
 
     /// 删除剪贴板面板当前选中的条目（Delete）；并尽量把光标留在原位置。
     pub fn delete_clipboard_current(&mut self) -> Action {
-        if !(self.input == "v" && self.options.toolbar && self.v_panel == VPanel::Clipboard) {
+        if !(self.is_v_toolbar_menu() && self.v_panel == VPanel::Clipboard) {
             return Action::NotHandled;
         }
         let Some(c) = self.candidates.get(self.cursor).cloned() else {
@@ -1453,7 +2124,7 @@ impl Engine {
     }
 
     pub fn is_clipboard_panel(&self) -> bool {
-        self.input == "v" && self.options.toolbar && self.v_panel == VPanel::Clipboard
+        self.is_v_toolbar_menu() && self.v_panel == VPanel::Clipboard
     }
 
     /// 最近使用的表情/符号列表（供 UI 展示/持久化）。
@@ -1467,7 +2138,7 @@ impl Engine {
         items.truncate(24);
         self.recent_emojis = items;
         self.recent_dirty = false;
-        if self.input == "v" && self.options.toolbar && matches!(self.v_panel, VPanel::Emoji | VPanel::Symbols) {
+        if self.is_v_toolbar_menu() && matches!(self.v_panel, VPanel::Emoji | VPanel::Symbols) {
             self.recompute();
         }
     }
@@ -1495,7 +2166,7 @@ impl Engine {
 
     /// 在剪贴板面板中切换当前候选的置顶状态（Ctrl+P）。
     pub fn toggle_pin_current(&mut self) -> Action {
-        if !(self.input == "v" && self.options.toolbar && self.v_panel == VPanel::Clipboard) {
+        if !(self.is_v_toolbar_menu() && self.v_panel == VPanel::Clipboard) {
             return Action::NotHandled;
         }
         let Some(c) = self.candidates.get(self.cursor).cloned() else {
@@ -1530,6 +2201,52 @@ impl Engine {
             }
         }
         !self.next_suggestions.is_empty()
+    }
+
+    /// R-21：在未完成的输入串内左右移动插入光标（仅在光标移动模式下生效）。
+    pub fn move_input_cursor(&mut self, delta: isize) -> Action {
+        if !self.options.cursor_move_mode || self.input.is_empty() || self.umode_active {
+            return Action::NotHandled;
+        }
+        self.clamp_input_cursor();
+        let mut pos = self.input_cursor;
+        if delta < 0 {
+            for _ in 0..(-delta) {
+                if pos == 0 {
+                    break;
+                }
+                pos -= 1;
+                while pos > 0 && !self.input.is_char_boundary(pos) {
+                    pos -= 1;
+                }
+            }
+        } else if delta > 0 {
+            for _ in 0..delta {
+                if pos >= self.input.len() {
+                    break;
+                }
+                pos += 1;
+                while pos < self.input.len() && !self.input.is_char_boundary(pos) {
+                    pos += 1;
+                }
+            }
+        }
+        if pos == self.input_cursor {
+            return Action::NotHandled;
+        }
+        self.input_cursor = pos;
+        Action::Update
+    }
+
+    /// 左右方向键统一入口：光标移动模式改输入光标，否则原候选/网格导航。
+    pub fn arrow_horizontal(&mut self, dx: isize) -> Action {
+        if self.options.cursor_move_mode && !self.input.is_empty() && !self.umode_active {
+            return self.move_input_cursor(dx);
+        }
+        if self.is_expanded() {
+            return self.grid_move(dx, 0);
+        }
+        self.move_cursor(dx)
     }
 
     /// 翻页：delta > 0 下一页，delta < 0 上一页。
@@ -1786,12 +2503,15 @@ impl Engine {
 
     fn clear_state(&mut self) {
         self.input.clear();
+        self.input_cursor = 0;
         self.candidates.clear();
         self.breaks.clear();
         self.cursor = 0;
         self.page = 0;
         self.sentence_words.clear();
         self.assoc_active = false;
+        self.umode_active = false;
+        self.v_prefix_active = false;
         self.v_panel = VPanel::Menu;
         self.expanded = false;
         self.normal_pages.clear();
@@ -1803,16 +2523,276 @@ impl Engine {
     // 候选计算
     // -----------------------------------------------------------------------
 
+    /// R-83：u 模式追加字符（始终接在末尾，保持预编辑光标在末尾）。
+    fn umode_push(&mut self, c: char) {
+        self.input.push(c);
+        self.input_cursor = self.input.len();
+        self.recompute();
+    }
+
+    /// 当前 u 模式查询是否只含笔画字母/通配（用于区分笔画与拆字），不含 `u` 前缀。
+    fn umode_looks_like_strokes(&self) -> bool {
+        self.input[1..]
+            .chars()
+            .all(|c| matches!(c, 'h' | 's' | 'p' | 'n' | 'z' | '*' | '\''))
+    }
+
+    /// 从词库单字读音构建「部件字 → 读音列表」（只用完整音节，去重保序）。
+    fn build_component_readings(&self) -> HashMap<char, Vec<String>> {
+        let mut map: HashMap<char, Vec<String>> = HashMap::new();
+        for (idx, _syl) in syllable::SYLLABLES.iter().enumerate() {
+            let id = idx as u16;
+            for (text, _w) in self.lexicon.lookup_exact(&[id]) {
+                let mut it = text.chars();
+                if let (Some(c), None) = (it.next(), it.next()) {
+                    let list = map.entry(c).or_default();
+                    let name = syllable::name_of(id).to_string();
+                    if !list.contains(&name) {
+                        list.push(name);
+                    }
+                }
+            }
+        }
+        map
+    }
+
+    /// R-83：u 模式候选计算。
+    /// - 笔画：`h/s/p/n/z` → 1..5，`*` 匹配任意单笔；按笔画前缀筛选，完整命中优先，再按常用度排名；
+    /// - 拆字：`u` 后跟 2–4 个部件的拼音（`'` 可分隔），按部件顺序匹配字形拆字；
+    ///   全部部件都拼完的精确匹配在前，只拼出前几个部件（或正在输入下一个部件）的字随后作为前缀候选；
+    /// 两类候选都接入既有上屏/分页/繁体输出链路，只产生单字候选。
+    fn recompute_umode(&mut self) {
+        let input_len = self.input.len();
+        let Some(query) = self.input.strip_prefix('u') else { return };
+        let query = query.to_string();
+        if query.is_empty() {
+            return;
+        }
+        let Some(glyph) = self.glyph.clone() else { return };
+        let cleaned: String = query.chars().filter(|&c| c != '\'').collect();
+        if cleaned.is_empty() {
+            return;
+        }
+        let strokes_like = self.umode_looks_like_strokes();
+        // (匹配层级 0 精确/1 前缀, 前缀具体度越小越好, 常用度键, 部件数, 汉字)
+        let mut matches: Vec<(u8, u32, u32, usize, char)> = Vec::new();
+        if strokes_like {
+            if cleaned.len() > 64 || !cleaned.bytes().all(|b| matches!(b, b'h' | b's' | b'p' | b'n' | b'z' | b'*')) {
+                return;
+            }
+            let pat: Vec<u8> = cleaned
+                .bytes()
+                .map(|b| match b {
+                    b'h' => b'1',
+                    b's' => b'2',
+                    b'p' => b'3',
+                    b'n' => b'4',
+                    b'z' => b'5',
+                    b'*' => b'*',
+                    _ => 0,
+                })
+                .collect();
+            for i in 0..glyph.len() {
+                let Some(e) = glyph.entry_by_index(i) else { continue };
+                let strokes = glyph.strokes(e);
+                if strokes.len() < pat.len() {
+                    continue;
+                }
+                if pat.iter().zip(strokes.iter()).any(|(&p, &s)| p != b'*' && p != s) {
+                    continue;
+                }
+                let exact = if strokes.len() == pat.len() { 0 } else { 1 };
+                let rank_key = if e.rank > 0 { e.rank } else { u32::MAX };
+                matches.push((exact, 0, rank_key, strokes.len(), e.ch));
+            }
+        } else {
+            // 拆字查询只接受小写字母（'*' 等非拼音字符不匹配）
+            if !cleaned.bytes().all(|b| b.is_ascii_lowercase()) {
+                return;
+            }
+            // 长度 ≥ 4 的英文整词（user/update/unix…）直接交常规引擎：
+            // 避免 unix 被拆成「你+心」的部分前缀（您/慝）抢走首位，也省去首次构建部件读音。
+            if input_len >= 4 && self.lexicon.en_exact(&self.input).is_some() {
+                self.umode_active = false;
+                self.recompute_inner();
+                self.umode_active = true;
+                return;
+            }
+            if self.comp_readings.is_none() {
+                self.comp_readings = Some(self.build_component_readings());
+            }
+            if let Some(readings) = self.comp_readings.as_ref() {
+                for i in 0..glyph.len() {
+                    let Some(e) = glyph.entry_by_index(i) else { continue };
+                    let cc = e.comp_count as usize;
+                    if !(2..=4).contains(&cc) {
+                        continue;
+                    }
+                    if let Some((matched, all)) = glyph_components_match(&glyph, e, &cleaned, readings) {
+                        let rank_key = if e.rank > 0 { e.rank } else { u32::MAX };
+                        let (layer, spec) = if all {
+                            (0u8, 0u32)
+                        } else {
+                            (1u8, 1000 - (matched as u32 * 1000 / cc as u32))
+                        };
+                        matches.push((layer, spec, rank_key, cc, e.ch));
+                    }
+                }
+            }
+        }
+        // 像 v 模式一样兼容 u 开头的英文/原样字母：
+        // - 精确英文词（如 user/usb/update/unix，长度 ≥ 4 或拆字无命中）交给常规引擎输出英文候选；
+        // - 拆字无命中但存在英文前缀补全（如 upd → update）时同样交给常规引擎；
+        // - 拆字无命中且已不可能是任一部件拼音前缀时，像 v 面板一样给出原样字母候选，不再提示“继续输入部件”；
+        // - 仍可能是未拼完的部件拼音（如 ur → ri）或纯笔画输入时保持引导提示。
+        if !strokes_like {
+            // 拆字没有命中时，按英文整词/英文前缀走常规引擎（与 v 模式一致）；
+            // 前缀补全要求去掉前导 u 后至少 2 个字母（upd、usb…），避免 ur 这类
+            // 仍可能是未拼完部件（ri）的输入被英文补全抢走。
+            if matches.is_empty() {
+                let en_exact = self.lexicon.en_exact(&self.input).is_some();
+                let en_prefix_hit = !en_exact
+                    && cleaned.chars().count() >= 2
+                    && !self.lexicon.en_prefix(&self.input, 1).is_empty();
+                if en_exact || en_prefix_hit {
+                    self.umode_active = false;
+                    self.recompute_inner();
+                    self.umode_active = true;
+                    return;
+                }
+                // 拆字无命中且已不可能是部件拼音前缀（或输入已足够长，如 unix 这类英文词）时，
+                // 像 v 面板一样给出原样字母候选，不再一直提示“继续输入部件”。
+                let component_prefix = syllable::SYLLABLES
+                    .iter()
+                    .any(|syl| syl.starts_with(&cleaned) || cleaned.starts_with(syl));
+                if !component_prefix || cleaned.chars().count() >= 3 {
+                    matches.push((2, 0, 0, 0, '\0'));
+                }
+            }
+        }
+        matches.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)).then(a.3.cmp(&b.3)).then(a.4.cmp(&b.4)));
+        matches.truncate(UMODE_MAX_CANDIDATES);
+        for (i, &(_, _, _, _, ch)) in matches.iter().enumerate() {
+            if ch == '\0' {
+                self.candidates.push(Candidate {
+                    text: self.input.clone(),
+                    kind: CandidateKind::Word,
+                    comment: None,
+                    score: 0.0,
+                    consumed: input_len,
+                });
+                continue;
+            }
+            self.candidates.push(Candidate {
+                text: ch.to_string(),
+                kind: CandidateKind::Char,
+                comment: None,
+                score: 1000.0 - i as f64,
+                consumed: input_len,
+            });
+        }
+        if !strokes_like && !self.input.is_empty() {
+            if let Some(w) = self.lexicon.en_exact(&self.input) {
+                if self.candidates.iter().all(|c| !c.text.eq_ignore_ascii_case(&w.text)) {
+                    self.candidates.push(Candidate {
+                        text: w.text.clone(),
+                        kind: CandidateKind::Word,
+                        comment: None,
+                        score: -1.0,
+                        consumed: input_len,
+                    });
+                }
+            }
+        }
+        self.breaks = vec![input_len];
+    }
+
     fn recompute(&mut self) {
         self.recompute_inner();
+        // WP-08：z 临时拼音候选后显示反查得到的五笔编码（注释不参与上屏文本）
+        if self.wubi_z_pinyin() {
+            if let Some(table) = self.codetable().cloned() {
+                for c in &mut self.candidates {
+                    if c.comment.is_none() {
+                        if let Some(code) = table.word_code(&c.text) {
+                            c.comment = Some(code.to_string());
+                        }
+                    }
+                }
+            }
+        }
         self.refresh_layout_metrics();
+    }
+
+    /// WP-08：码表型方案候选计算（精确编码匹配，权重降序由码表预排序保证）。
+    fn recompute_codetable(&mut self, table: &CodeTable) {
+        self.candidates.clear();
+        self.breaks.clear();
+        self.cursor = 0;
+        self.page = 0;
+        self.sentence_words.clear();
+        self.normal_pages.clear();
+        self.grid_spans.clear();
+        self.grid_pages.clear();
+        let code = self.input.clone();
+        let entries = table.lookup(&code);
+        if entries.is_empty() {
+            return;
+        }
+        let show_remaining = self.options.wubi_show_remaining && code.len() < 4;
+        let max = self.options.max_candidates.max(self.page_size());
+        for (i, e) in entries.iter().take(max).enumerate() {
+            let comment = if show_remaining {
+                table.remaining_code(&e.text, &code).map(|s| s.to_string())
+            } else {
+                None
+            };
+            let kind = if e.text.chars().count() > 1 { CandidateKind::Word } else { CandidateKind::Char };
+            self.candidates.push(Candidate {
+                text: e.text.clone(),
+                kind,
+                comment,
+                score: 1_000_000.0 - i as f64,
+                consumed: self.input.len(),
+            });
+        }
+    }
+
+    /// 剪贴板面板候选的显示预览宽度（汉字宽单位）；其它候选返回 None 走常规估算。
+    fn clipboard_preview_units(&self, c: &Candidate) -> Option<f64> {
+        if !(self.v_prefix() && self.v_panel == VPanel::Clipboard) {
+            return None;
+        }
+        // 图片剪贴板候选由适配层显示为「图片 W×H」，宽度约 8 个汉字宽，不受路径长度影响
+        if self.clipboard_entry_image(&c.text).is_some() {
+            return Some(CLIPBOARD_PREVIEW_UNITS);
+        }
+        Some(display_units_limited(&c.text, CLIPBOARD_PREVIEW_UNITS))
+    }
+
+    /// 常规候选条中单个候选占用的宽度估算（行高单位）；剪贴板条目按预览宽度计算。
+    fn candidate_slot_units(&self, c: &Candidate) -> f64 {
+        match self.clipboard_preview_units(c) {
+            Some(units) => 1.0 + units * CHAR_UNITS_TO_LINE_UNITS,
+            None => candidate_slot_units(&c.text),
+        }
+    }
+
+    /// 展开网格跨列数；剪贴板条目按预览宽度（约 2 列）计算，不再按完整长文本占满整行。
+    fn candidate_grid_span(&self, c: &Candidate) -> usize {
+        let units = match self.clipboard_preview_units(c) {
+            Some(u) => u,
+            None => display_units_limited(&c.text, GRID_COLS as f64 * GRID_CELL_UNITS),
+        };
+        ((units / GRID_CELL_UNITS).ceil() as usize).clamp(1, GRID_COLS)
     }
 
     /// 刷新布局度量：
     /// - 常规候选条：固定宽度下按每个候选自身宽度流式装满一行（最多 9 个），
     ///   长候选只减少它所在页后面的候选数，其它页仍可放满 9 个短候选；
-    /// - 展开网格：固定 6 列宽，每个候选按自身宽度跨 1–6 列、放不下自动换行，
-    ///   每页最多 6 行（每页候选数随内容动态变化，避免长候选撑破屏幕）。
+    /// - 展开网格：固定 6 列等宽，每个候选按宽度跨 1–6 个相邻列、放不下自动换行，
+    ///   每页最多 6 行（每页候选数随内容动态变化，避免长候选撑破屏幕）；
+    /// - 剪贴板面板：按预览宽度（约 8 个汉字宽）估算，候选条/展开网格都能并排多条。
     fn refresh_layout_metrics(&mut self) {
         self.normal_pages.clear();
         let n = self.candidates.len();
@@ -1822,7 +2802,7 @@ impl Engine {
             let mut width = 0.0_f64;
             let mut count = 0usize;
             while end < n && count < MAX_NORMAL_CANDIDATES {
-                let slot = candidate_slot_units(&self.candidates[end].text);
+                let slot = self.candidate_slot_units(&self.candidates[end]);
                 if count > 0 && width + slot > CANDIDATE_WIDTH_BUDGET {
                     break;
                 }
@@ -1846,11 +2826,12 @@ impl Engine {
 
     /// 计算展开网格的跨列/分页结构（仅在展开时调用）。
     fn refresh_grid_metrics(&mut self) {
-        self.grid_spans = self
+        let spans: Vec<usize> = self
             .candidates
             .iter()
-            .map(|c| grid_span_for_text(&c.text))
+            .map(|c| self.candidate_grid_span(c))
             .collect();
+        self.grid_spans = spans;
         let all_rows = pack_grid_rows(&self.grid_spans, 0, self.candidates.len());
         self.grid_pages = all_rows
             .chunks(EXPANDED_ROWS)
@@ -1872,20 +2853,26 @@ impl Engine {
         self.grid_spans.clear();
         self.grid_pages.clear();
 
+        // R-83：u 模式（笔画 / 部件拆字）
+        if self.umode_active {
+            self.recompute_umode();
+            return;
+        }
+
         // 0) v 工具栏面板（符号 / 表情 / 常用语）与 v 计算器
-        if self.options.toolbar && self.input == "v" {
+        if self.is_v_toolbar_menu() {
             self.recompute_v_panel();
             return;
         }
         // v 工具栏关键词搜索：v + 纯字母（中文关键词也可直接输入拼音）
         // 若整串以 v 开头但本身是英文词/英文词前缀（vscode、vim…），不进入 v 面板搜索，
         // 否则输入中途会被表情搜索抢走或没有候选。
-        let v_english_like = self.input.starts_with('v')
+        let v_english_like = self.v_prefix()
             && self.input.len() > 1
             && (self.lexicon.en_exact(&self.input).is_some()
                 || !self.lexicon.en_prefix(&self.input, 1).is_empty());
         if self.options.toolbar
-            && self.input.starts_with('v')
+            && self.v_prefix()
             && self.input.len() > 1
             && self.input[1..].bytes().all(|b| b.is_ascii_alphabetic())
             && !v_english_like
@@ -1905,7 +2892,7 @@ impl Engine {
             }
             return;
         }
-        if self.input.starts_with('v')
+        if self.v_prefix()
             && self.input.len() > 1
             && !self.input[1..].bytes().all(|b| b.is_ascii_alphabetic())
             && self.options.calculator
@@ -1939,12 +2926,43 @@ impl Engine {
             self.breaks = vec![self.input.len()];
             return;
         }
-        let (norm, boundaries) = normalize_with_boundaries(&self.input);
+        if self.v_prefix_active {
+            // 方案下大写 V 前缀但工具栏关闭：不进入编码转换，避免把 V 当作编码键
+            self.breaks = vec![self.input.len()];
+            return;
+        }
+        // WP-08：码表型方案：普通编码走码表候选；z 临时拼音继续走下方通用拼音流程
+        if let Some(table) = self.codetable().cloned() {
+            if !self.wubi_z_pinyin() {
+                self.recompute_codetable(&table);
+                return;
+            }
+        }
+        let (norm, boundaries) = self.norm_and_boundaries();
         if norm.is_empty() {
             return;
         }
         // 1) 自定义词 / 常用语（精确编码或拼音前缀匹配，置顶）
         let mut seen: FastSet<String> = FastSet::default();
+        // 1.01) 含大写字母的混写输入（Shift+字母，如 RsType）：保留原始大小写的字面候选置顶；
+        // 其余中文/英文候选仍按小写归一化结果照常给出。
+        let mut case_literal = String::new();
+        let mut has_upper = false;
+        for ch in self.input.chars() {
+            if ch.is_ascii_alphabetic() {
+                has_upper |= ch.is_ascii_uppercase();
+                case_literal.push(ch);
+            }
+        }
+        if has_upper && !case_literal.is_empty() && seen.insert(case_literal.clone()) {
+            self.candidates.push(Candidate {
+                text: case_literal,
+                kind: CandidateKind::Word,
+                comment: None,
+                score: 1000.0,
+                consumed: norm.len(),
+            });
+        }
         // 1.0) 日期 / 时间 / 星期快捷词
         if self.options.date_time && boundaries.is_empty() {
             for text in crate::datetime::special_candidates(&norm) {
@@ -2156,6 +3174,34 @@ impl Engine {
         // 输入本身能完整解释为拼音（或末尾是未打完的拼音半成品，如 rug = ru + g → 如果）时，
         // 即使中文整句分数偏低也不能让英文整词（如 rug）排到第一。
         let pinyin_explainable = full_pinyin_syllables(&norm).is_some() || has_partial_tail(&norm);
+        // 用户回车自造英文词（如 gerrit，两次确认后入词库）：精确匹配置顶、前缀匹配补全。
+        let learned_en_exact: Option<Candidate> = if self.options.user_learning && !mixed && !pinyin_explainable {
+            self.user.learned_en_entries().find(|(w, _)| *w == norm).map(|(w, weight)| Candidate {
+                text: w.to_string(),
+                kind: CandidateKind::Word,
+                comment: None,
+                score: EN_SCORE + 0.6 + ((1.0 + weight).ln() * 0.05).min(1.0),
+                consumed: norm.len(),
+            })
+        } else {
+            None
+        };
+        let learned_en_prefixes: Vec<(String, f64)> = if self.options.user_learning
+            && !mixed
+            && !pinyin_explainable
+            && en_exact.is_none()
+            && learned_en_exact.is_none()
+            && norm.len() >= 2
+        {
+            self.user
+                .learned_en_entries()
+                .filter(|(w, _)| w.starts_with(&norm) && *w != norm)
+                .map(|(w, weight)| (w.to_string(), weight))
+                .take(3)
+                .collect()
+        } else {
+            Vec::new()
+        };
         // 英文前缀补全：gith → GitHub、goog → Google、pyth → Python。
         // 只在输入已不像正常拼音（否则 hel 应继续给「喝了/荷兰」）且中文结果明显不成立时置顶。
         let en_prefixes: Vec<crate::lexicon::EnWord> =
@@ -2167,7 +3213,10 @@ impl Engine {
             } else {
                 Vec::new()
             };
-        let promote_en = (en_exact.is_some() || !en_prefixes.is_empty())
+        let promote_en = (en_exact.is_some()
+            || learned_en_exact.is_some()
+            || !learned_en_prefixes.is_empty()
+            || !en_prefixes.is_empty())
             && best_cn_score < EN_PROMOTE_CN_BELOW
             && !pinyin_explainable
             && !mixed;
@@ -2176,8 +3225,27 @@ impl Engine {
             self.breaks = vec![norm.len()];
         }
         if promote_en {
+            if let Some(w) = &learned_en_exact {
+                if seen.insert(w.text.clone()) {
+                    self.candidates.push(w.clone());
+                }
+            }
             if let Some(w) = &en_exact {
-                self.candidates.push(w.clone());
+                if seen.insert(w.text.clone()) {
+                    self.candidates.push(w.clone());
+                }
+            }
+            for (i, (w, weight)) in learned_en_prefixes.iter().enumerate() {
+                if seen.insert(w.clone()) {
+                    self.candidates.push(Candidate {
+                        text: w.clone(),
+                        kind: CandidateKind::Word,
+                        comment: None,
+                        score: EN_SCORE - 0.55 - i as f64 * 0.02
+                            + ((1.0 + weight).ln() * 0.05).min(1.0),
+                        consumed: norm.len(),
+                    });
+                }
             }
             for (i, w) in en_prefixes.iter().enumerate() {
                 if seen.insert(w.text.clone()) {
@@ -2240,6 +3308,11 @@ impl Engine {
             }
         }
         if !promote_en {
+            if let Some(w) = &learned_en_exact {
+                if seen.insert(w.text.clone()) {
+                    self.candidates.push(w.clone());
+                }
+            }
             if let Some(w) = &en_exact {
                 if seen.insert(w.text.clone()) {
                     self.candidates.push(w.clone());
@@ -2994,6 +4067,127 @@ fn typo_corrections(norm: &str) -> Vec<(String, f64)> {
     cands
 }
 
+/// R-22：候选未覆盖完整输入（简拼/半成品）时的预编辑分段。
+/// 按强制边界（用户输入的隔音符）切段，每段用最少 token 覆盖，优先完整音节、较长 token。
+fn fallback_display_breaks(norm: &str, forced: &[usize]) -> Vec<usize> {
+    let n = norm.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut bounds: Vec<usize> = forced.iter().copied().filter(|&b| b > 0 && b < n).collect();
+    bounds.sort_unstable();
+    bounds.dedup();
+    let mut out: Vec<usize> = Vec::new();
+    let mut start = 0usize;
+    for &end in bounds.iter().chain(std::iter::once(&n)) {
+        if end <= start {
+            continue;
+        }
+        segment_region(norm, start, end, &mut out);
+        start = end;
+    }
+    if out.last() != Some(&n) {
+        out.push(n);
+    }
+    out
+}
+
+fn segment_region(norm: &str, start: usize, end: usize, out: &mut Vec<usize>) {
+    // 每段从 end 向前 DP：cost=(token 数, 前缀惩罚)，同代价优先较长首 token。
+    let mut cost: Vec<(usize, usize)> = vec![(usize::MAX, usize::MAX); end + 1];
+    let mut next: Vec<usize> = vec![end; end + 1];
+    cost[end] = (0, 0);
+    for pos in (start..end).rev() {
+        let mut cands: Vec<(usize, usize)> = Vec::new();
+        for t in tokens_at(norm, pos, end, None) {
+            if t.end <= pos || t.end > end {
+                continue;
+            }
+            let pri = match t.kind {
+                TokenKind::Full(_) => 0usize,
+                _ => 1usize,
+            };
+            cands.push((t.end, pri));
+        }
+        // 兜底：任何单个字符都单独成段，保证覆盖完整输入
+        cands.push((pos + 1, 2));
+        let mut best = (usize::MAX, usize::MAX);
+        let mut best_next = end;
+        for (e, pri) in cands {
+            if e <= pos || e > end || cost[e].0 == usize::MAX {
+                continue;
+            }
+            let c = (cost[e].0 + 1, cost[e].1 + pri);
+            if c < best || (c == best && e > best_next) {
+                best = c;
+                best_next = e;
+            }
+        }
+        if best.0 != usize::MAX {
+            cost[pos] = best;
+            next[pos] = best_next;
+        }
+    }
+    let mut pos = start;
+    while pos < end {
+        let mut e = next[pos];
+        if e <= pos || e > end {
+            e = end.min(pos + 1);
+        }
+        out.push(e);
+        pos = e;
+    }
+}
+
+/// 判断某个字的拆字部件序列能否按顺序拼出部件拼音查询串（每个部件可有多读音）。
+/// 返回 `Some((已完整匹配的部件数, 是否全部部件精确拼完))`：
+/// - 全部部件拼完：`(cc, true)`；
+/// - 已拼出至少 1 个完整部件作为前缀，或正在输入下一个部件的读音：`(matched, false)`；
+/// - 第一个部件都还没拼出（如只打了一个首字母）：`None`（保持引导提示，不刷候选）。
+fn glyph_components_match(
+    glyph: &GlyphData,
+    e: GlyphEntry,
+    query: &str,
+    readings: &HashMap<char, Vec<String>>,
+) -> Option<(usize, bool)> {
+    let cc = e.comp_count as usize;
+    let mut positions: Vec<usize> = vec![0];
+    let mut partial: Option<usize> = None;
+    for i in 0..cc {
+        let Some(ch) = glyph.component_at(e, i) else { return None };
+        let Some(rs) = readings.get(&ch) else { return None };
+        let mut next: Vec<usize> = Vec::new();
+        for &p in &positions {
+            for r in rs {
+                if query[p..].starts_with(r.as_str()) {
+                    let np = p + r.len();
+                    if !next.contains(&np) {
+                        next.push(np);
+                    }
+                }
+            }
+        }
+        if next.is_empty() {
+            // 正在输入第 i 个部件：至少已完整拼出 1 个部件时才作为前缀候选
+            if i > 0 && positions.iter().any(|&p| {
+                p < query.len() && rs.iter().any(|r| r.starts_with(&query[p..]))
+            }) {
+                return Some((i, false));
+            }
+            return partial.filter(|&n| n > 0).map(|n| (n, false));
+        }
+        if partial.is_none() && next.contains(&query.len()) {
+            partial = Some(i + 1);
+        }
+        positions = next;
+    }
+    if positions.contains(&query.len()) {
+        Some((cc, true))
+    } else {
+        partial.filter(|&n| n > 0).map(|n| (n, false))
+    }
+}
+
 fn normalize(input: &str) -> String {
     input.chars().filter(|c| c.is_ascii_alphabetic()).map(|c| c.to_ascii_lowercase()).collect()
 }
@@ -3287,9 +4481,12 @@ fn tokens_at(norm: &str, pos: usize, limit_end: usize, fuzzy: Option<&FuzzyOptio
         }
     }
     // 半成品：结尾剩下的整段是某个音节的真前缀（如 zhongg 的 g 已由单字母声母覆盖；
-    // 这里覆盖 gu 这类多字母前缀，如 zhonggu → 中国）。只在 pos > 0 时启用，
-    // 避免单音节输入 "ni" 匹配到 nian/niao。可与完整音节并存但会按简拼计罚分。
-    if pos > 0 && limit_end == norm.len() && rest.len() >= 1 {
+    // 这里覆盖 gu 这类多字母前缀，如 zhonggu → 中国）。
+    // pos > 0 时始终启用；pos == 0 时仅当整段并非完整音节时启用（如 con → cong、
+    // zho → zhong/zhou），避免完整单音节输入 "ni" 额外匹配到 nian/niao。
+    if limit_end == norm.len() && rest.len() >= 1
+        && (pos > 0 || full_pinyin_syllables(rest).is_none())
+    {
         for s in syllable::SYLLABLES {
             if s.len() > rest.len() && s.starts_with(rest) {
                 out.push(Token { end: limit_end, kind: TokenKind::Prefix(rest.to_string()), penalty: 0.0 });
@@ -3949,6 +5146,31 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_panel_uses_compact_preview_spans_and_pages() {
+        let mut e = Engine::new(
+            std::sync::Arc::new(crate::lexicon::Builder::new().finish()),
+            Options { clipboard_history: true, calculator: true, toolbar: true, ..Options::default() },
+        );
+        let long = "这是一条很长的剪贴板文本用于验证候选预览不会独占一整行";
+        for i in 0..20 {
+            e.add_clipboard_item_at(&format!("{long}{i}"), 1000 + i as u64);
+        }
+        assert_eq!(e.open_v_panel(3), Action::Update);
+        assert!(e.is_clipboard_panel());
+        // 剪贴板候选按约 8 个汉字宽预览：常规候选条每页 3 条（而不是 1 条）
+        assert_eq!(e.page_size(), 3, "剪贴板面板每页应并排 3 条长文本预览");
+        // 展开网格：每条跨 2 列 → 每行 3 条、最多 6 行（18 条/页）
+        assert_eq!(e.set_expanded(true), Action::Update);
+        assert!(e.is_expanded());
+        assert_eq!(e.grid_span_at(0), 2);
+        assert_eq!(e.grid_span_at(1), 2);
+        assert_eq!(e.page_size(), 18, "展开每行 3 条、6 行共 18 条");
+        // 提交仍然使用完整剪贴板文本，而不是截断后的预览
+        let first = e.candidates()[0].text.clone();
+        assert_eq!(first, format!("{long}19"));
+    }
+
+    #[test]
     fn phrases_panel_sorted_by_weight_and_uses_recent_emoji() {
         let quotes = crate::user::Phrases::parse("a\t甲\t10\nb\t乙\t100\n");
         let mut e = Engine::new(
@@ -4047,8 +5269,8 @@ mod tests {
         type_str(&mut e, "ceshi");
         assert_eq!(e.page_size(), 9);
 
-        // 很长的候选（如剪贴板文本）→ 常规每页 1 个；展开网格仍固定 6 列，长候选跨多列。
-        // 4 个长候选各跨 2 列，一行放不下会换行，所以可正常展开。
+        // 很长的候选（如剪贴板文本）→ 常规每页 1 个；展开网格固定 6 列，长候选占满一行。
+        // 4 个长候选各独占一行（≤ 6 行），所以可正常展开且同页展示。
         let longs = [
             "这是一个非常非常长的剪贴板候选文本内容超过预算",
             "这是另一个非常非常长的剪贴板候选文本内容超过预算",
@@ -4066,7 +5288,7 @@ mod tests {
         let _ = e2.set_expanded(true);
         assert!(e2.is_expanded());
         assert_eq!(e2.grid_span_at(0), super::grid_span_for_text(longs[0]));
-        // 每个长候选截断到 7 字宽（约 82 槽），一行只能放 2 个，4 个候选排成 2 行
+        // 长候选占满 6 列（独占一行），4 个候选排成 4 行，全部在一页
         assert_eq!(e2.page_size(), 4);
     }
 
@@ -4117,23 +5339,35 @@ mod tests {
 
     #[test]
     fn grid_spans_follow_candidate_width_and_pack_per_row() {
-        // 槽位 = (序号 0.65 + 文本宽 + 间距 0.5) × 10；每行预算 220 槽
-        assert_eq!(super::grid_span_for_text("甲乙丙丁戊己"), 72);
-        assert_eq!(super::grid_span_for_text("甲乙丙"), 42);
-        assert_eq!(super::grid_span_for_text("甲"), 22);
-        // 6 字长词(72) + 两个 2 字词(32×2=64) = 136；再加一个 2 字词 168、再加 200，第 5 个 232 超预算换行
+        // 固定 6 列等宽网格，每列约 5 个汉字宽；长候选占多个相邻列，最多占满整行
+        assert_eq!(super::grid_span_for_text("甲"), 1);
+        assert_eq!(super::grid_span_for_text("甲乙丙"), 1);
+        assert_eq!(super::grid_span_for_text("甲乙丙丁戊"), 1);
+        assert_eq!(super::grid_span_for_text("甲乙丙丁戊己"), 2);
+        assert_eq!(super::grid_span_for_text("甲乙丙丁戊己庚辛壬癸"), 2);
+        assert_eq!(super::grid_span_for_text("甲".repeat(11).as_str()), 3);
+        assert_eq!(super::grid_span_for_text("甲".repeat(30).as_str()), 6);
+        // 10 字长候选（2 列）×3 恰好占满一行，下一行继续排短词
+        let ten = super::grid_span_for_text("甲".repeat(10).as_str());
+        assert_eq!(ten, 2);
+        let long_row = vec![ten, ten, ten, 1, 1, 1];
+        let rows = super::pack_grid_rows(&long_row, 0, long_row.len());
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].len(), 3);
+        assert_eq!(rows[1].len(), 3);
+        // 6 列网格：2 列长词 + 4 个 1 列词占满一行，其余 4 个排到第 2 行
         let long = super::grid_span_for_text("甲乙丙丁戊己");
         let two = super::grid_span_for_text("乙经");
+        assert_eq!(two, 1);
         let spans = vec![long, two, two, two, two, two, two, two, two];
         let rows = super::pack_grid_rows(&spans, 0, spans.len());
         assert_eq!(rows[0].len(), 5);
         assert_eq!(rows[1].len(), 4);
-        // 单字(22 槽)一行能放 9 个（198 槽 ≤ 216），不再固定每行 6 个；
-        // 上限 9 个保证行内序号 1–9 都能用数字键选择
+        // 单字每行固定 6 个（6 列等宽，上下行列对齐）
         let singles = vec![super::grid_span_for_text("甲"); 11];
         let rows = super::pack_grid_rows(&singles, 0, singles.len());
-        assert_eq!(rows[0].len(), 9);
-        assert_eq!(rows[1].len(), 2);
+        assert_eq!(rows[0].len(), 6);
+        assert_eq!(rows[1].len(), 5);
     }
 
     #[test]
@@ -4158,7 +5392,7 @@ mod tests {
     fn expanded_grid_moves_by_column_and_row() {
         let mut b = crate::lexicon::Builder::new();
         let syl = s("ce shi");
-        // 两字词每项 32 槽 → 一行 6 个（192 槽），共 10 个排 2 行
+        // 两字词每项占 1 列 → 一行 6 个，共 10 个排 2 行
         let words = ["甲乙", "丙丁", "戊己", "庚辛", "壬癸", "子丑", "寅卯", "辰巳", "午未", "申酉"];
         for (i, text) in words.iter().enumerate() {
             b.insert(text, &syl, 500_000 - i as u32 * 1000);
@@ -4194,6 +5428,79 @@ mod tests {
     }
 
     #[test]
+    fn initial_incomplete_syllable_prefix_matches_longer_syllable() {
+        let mut b = crate::lexicon::Builder::new();
+        b.insert("从", &s("cong"), 500_000);
+        b.insert("聪", &s("cong"), 300_000);
+        b.insert("葱", &s("cong"), 200_000);
+        let lex = std::sync::Arc::new(b.finish());
+        let mut e = Engine::new(lex, Options::default());
+        // con 不是完整音节，但为 cong 的真前缀：应给出「从」等中文候选，而不是只剩原样字母
+        type_str(&mut e, "con");
+        assert_eq!(e.candidates()[0].text, "从");
+        assert!(e.candidates().iter().any(|c| c.text == "聪"));
+        // 完整音节 ni 仍以精确同音字为首选（不被更长音节前缀抢占）
+        let mut b2 = crate::lexicon::Builder::new();
+        b2.insert("你", &s("ni"), 500_000);
+        b2.insert("年", &s("nian"), 400_000);
+        let mut e2 = Engine::new(std::sync::Arc::new(b2.finish()), Options::default());
+        type_str(&mut e2, "ni");
+        assert_eq!(e2.candidates()[0].text, "你");
+    }
+
+    #[test]
+    fn shift_uppercase_enters_composition_with_case_literal_candidate() {
+        let mut e = test_engine();
+        for c in "RsType".chars() {
+            assert_eq!(e.process_char(c), Action::Update);
+        }
+        // 预编辑保留输入大小写且不按音节插分隔符
+        assert_eq!(e.preedit(), "RsType");
+        // 第一候选保留原始大小写的字面词
+        assert_eq!(top(&e)[0], "RsType");
+        assert_eq!(e.select(0), Action::Commit("RsType".into()));
+        // 回车原样上屏同样保留大小写
+        let mut e2 = test_engine();
+        for c in "RsType".chars() {
+            e2.process_char(c);
+        }
+        assert_eq!(e2.commit_raw(), Action::Commit("RsType".into()));
+        // 全小写输入保持原有分音节显示与候选行为
+        let mut e3 = test_engine();
+        type_str(&mut e3, "nihao");
+        assert_eq!(e3.preedit(), "ni'hao");
+        assert_eq!(top(&e3)[0], "你好");
+    }
+
+    #[test]
+    fn raw_entered_english_word_learned_after_two_confirms() {
+        let lex = std::sync::Arc::new(crate::lexicon::Lexicon::build(vec![
+            ("你".to_string(), s("ni"), 500_000),
+        ]));
+        let mut e = Engine::new(lex, Options::default());
+        type_str(&mut e, "gerrit");
+        assert_eq!(e.commit_raw(), Action::Commit("gerrit".into()));
+        assert_eq!(e.user().pending_hits("gerrit"), 1);
+        assert!(!e.candidates().iter().any(|c| c.text == "gerrit"));
+        type_str(&mut e, "gerrit");
+        assert_eq!(e.commit_raw(), Action::Commit("gerrit".into()));
+        assert_eq!(e.user().pending_hits("gerrit"), 0);
+        // 两次确认后再次输入：精确推荐该英文词并置顶
+        type_str(&mut e, "gerrit");
+        assert_eq!(e.candidates()[0].text, "gerrit");
+        // 前缀补全同样推荐已学英文词
+        let _ = e.cancel();
+        type_str(&mut e, "gerr");
+        assert!(top(&e).contains(&"gerrit".to_string()), "{:?}", top(&e));
+        // 合法拼音串（如 nihao）回车原样上屏不写入英文自造词
+        let _ = e.cancel();
+        type_str(&mut e, "nihao");
+        assert_eq!(e.commit_raw(), Action::Commit("nihao".into()));
+        assert_eq!(e.user().pending_hits("nihao"), 0);
+        assert!(!e.user().learned_en_entries().any(|(w, _)| w == "nihao"));
+    }
+
+    #[test]
     fn partial_pinyin_beats_english_exact_candidate() {
         let mut b = crate::lexicon::Builder::new();
         b.insert("如果", &s("ru guo"), 900_000);
@@ -4222,9 +5529,9 @@ mod tests {
         let normal = e.page_size();
         assert_eq!(normal, 9);
         assert_eq!(e.set_expanded(true), Action::Update);
-        // 单字每项 22 槽 → 一行 9 个、最多 6 行；此用例候选总数不足 54，全部一页展开
+        // 单字每项占 1 列 → 一行 6 个、最多 6 行（每页最多 36 个）；此用例候选总数不足 36，全部一页展开
         assert!(e.is_expanded());
-        assert_eq!(e.page_size(), e.candidates().len().min(54));
+        assert_eq!(e.page_size(), e.candidates().len().min(36));
         assert!(e.page_size() > normal);
         let _ = e.set_expanded(false);
         assert_eq!(e.page_size(), normal);
@@ -4491,5 +5798,1013 @@ mod tests {
         assert!(!pinyin_tokens_cover("github"));
         assert_eq!(full_pinyin_syllables("woxiangqubeijing"), Some(5));
         assert!(full_pinyin_syllables("github").is_none());
+    }
+
+    #[test]
+    fn auto_space_switches_are_independent_and_default_off() {
+        // 默认关闭：不改变正常上屏与直出
+        let mut e = test_engine();
+        type_str(&mut e, "nihao");
+        assert_eq!(e.commit_current(), Action::Commit("你好".into()));
+        assert!(!e.external_char_prefix('L'));
+        type_str(&mut e, "nihao");
+        assert_eq!(e.commit_current(), Action::Commit("你好".into()));
+
+        // 仅开汉字↔字母
+        let mut alpha_only = Options::default();
+        alpha_only.auto_space_cjk_alpha = true;
+        let mut e = Engine::new(test_lexicon(), alpha_only.clone());
+        type_str(&mut e, "nihao");
+        assert_eq!(e.commit_current(), Action::Commit("你好".into()));
+        // 汉字→字母补空格；连续字母不重复补
+        assert!(e.external_char_prefix('L'));
+        assert!(!e.external_char_prefix('i'));
+        // 字母→汉字补空格（如已上屏 Linux 后再上屏中文）
+        type_str(&mut e, "nihao");
+        assert_eq!(e.commit_current(), Action::Commit(" 你好".into()));
+        // 数字开关独立关闭：汉字↔数字不补空格
+        assert!(!e.external_char_prefix('5'));
+        type_str(&mut e, "nihao");
+        assert_eq!(e.commit_current(), Action::Commit("你好".into()));
+
+        // 仅开汉字↔数字
+        let digit_only = Options {
+            auto_space_cjk_digit: true,
+            ..Options::default()
+        };
+        let mut e = Engine::new(test_lexicon(), digit_only);
+        type_str(&mut e, "nihao");
+        assert_eq!(e.commit_current(), Action::Commit("你好".into()));
+        assert!(e.external_char_prefix('5'));
+        assert!(!e.external_char_prefix('6'));
+        type_str(&mut e, "nihao");
+        assert_eq!(e.commit_current(), Action::Commit(" 你好".into()));
+        assert!(!e.external_char_prefix('L'), "字母开关关闭：数字/汉字→字母不补");
+
+        // 标点等非目标字符重置边界；失焦重置后不再凭空补空格
+        let both = Options {
+            auto_space_cjk_alpha: true,
+            auto_space_cjk_digit: true,
+            ..Options::default()
+        };
+        let mut e = Engine::new(test_lexicon(), both);
+        type_str(&mut e, "nihao");
+        let _ = e.commit_current();
+        e.note_output_text("，");
+        assert!(!e.external_char_prefix('a'));
+        type_str(&mut e, "nihao");
+        let _ = e.commit_current();
+        e.reset_auto_space();
+        assert!(!e.external_char_prefix('a'));
+    }
+
+    #[test]
+    fn select_keys_pick_second_and_third_candidates() {
+        // 默认关闭：分号不是选词键，引号仍是隔音符
+        let mut e = test_engine();
+        type_str(&mut e, "ni");
+        assert!(e.candidates().len() >= 3, "{:?}", top(&e));
+        assert_eq!(e.shortcut_select(';'), Action::NotHandled);
+        assert_eq!(e.process_char(';'), Action::NotHandled);
+        assert_eq!(e.process_char('\''), Action::Update);
+        assert_eq!(e.input(), "ni'");
+
+        // 开启后 `;` 选第 2 候选
+        let on = Options {
+            semicolon_select: true,
+            ..Options::default()
+        };
+        let mut e = Engine::new(test_lexicon(), on.clone());
+        type_str(&mut e, "ni");
+        let expect2 = e.candidates()[1].text.clone();
+        assert_eq!(e.shortcut_select(';'), Action::Commit(expect2));
+        assert!(!e.is_composing());
+
+        // 开启后 `'` 选第 3 候选
+        let mut e = Engine::new(test_lexicon(), on);
+        type_str(&mut e, "ni");
+        let expect3 = e.candidates()[2].text.clone();
+        assert_eq!(e.process_char('\''), Action::Commit(expect3));
+        assert!(!e.is_composing());
+
+        // 候选不足时回退：分号不处理，引号仍作隔音符
+        let lex = Arc::new(Lexicon::build(vec![("你".to_string(), s("ni"), 500_000)]));
+        let mut e = Engine::new(
+            lex,
+            Options {
+                semicolon_select: true,
+                ..Options::default()
+            },
+        );
+        type_str(&mut e, "ni");
+        assert_eq!(e.shortcut_select(';'), Action::NotHandled);
+        assert_eq!(e.process_char('\''), Action::Update);
+        assert_eq!(e.input(), "ni'");
+    }
+
+    #[test]
+    fn preedit_segments_partial_and_separator() {
+        // 默认开启分音节：完整拼音按音节分隔，上屏不带分隔符
+        let mut e = test_engine();
+        type_str(&mut e, "nihao");
+        assert_eq!(e.preedit(), "ni'hao");
+        assert_eq!(e.preedit_cursor(), 6);
+        assert_eq!(e.commit_current(), Action::Commit("你好".into()));
+
+        // 半成品与简拼也分
+        let mut e = test_engine();
+        type_str(&mut e, "nih");
+        assert_eq!(e.preedit(), "ni'h");
+        let mut e = test_engine();
+        type_str(&mut e, "zhongg");
+        assert_eq!(e.preedit(), "zhong'g");
+        let mut e = test_engine();
+        type_str(&mut e, "bjdx");
+        assert_eq!(e.preedit(), "b'j'd'x");
+        // 用户输入的隔音符尊重
+        let mut e = test_engine();
+        type_str(&mut e, "xi'an");
+        assert_eq!(e.preedit(), "xi'an");
+
+        // 可选空格分隔
+        let space = Options {
+            syllable_separator: SyllableSeparator::Space,
+            ..Options::default()
+        };
+        let mut e = Engine::new(test_lexicon(), space);
+        type_str(&mut e, "nihao");
+        assert_eq!(e.preedit(), "ni hao");
+        assert_eq!(e.preedit_cursor(), 6);
+
+        // 关闭分音节：返回原始输入（不插入分隔符）
+        let off = Options {
+            pre_segment: false,
+            ..Options::default()
+        };
+        let mut e = Engine::new(test_lexicon(), off);
+        type_str(&mut e, "nih");
+        assert_eq!(e.preedit(), "nih");
+        let mut e = Engine::new(
+            test_lexicon(),
+            Options {
+                pre_segment: false,
+                ..Options::default()
+            },
+        );
+        type_str(&mut e, "xi'an");
+        assert_eq!(e.preedit(), "xi'an");
+    }
+
+    #[test]
+    fn cursor_move_mode_inserts_and_deletes_at_caret() {
+        let opts = Options {
+            cursor_move_mode: true,
+            ..Options::default()
+        };
+        // 在输入串中间插字母：nhao -> 左移 3 到 n 后插 i -> nihao
+        let mut e = Engine::new(test_lexicon(), opts.clone());
+        type_str(&mut e, "nhao");
+        assert_eq!(e.input_cursor(), 4);
+        for _ in 0..3 {
+            assert_eq!(e.arrow_horizontal(-1), Action::Update);
+        }
+        assert_eq!(e.input_cursor(), 1);
+        assert_eq!(e.process_char('i'), Action::Update);
+        assert_eq!(e.input(), "nihao");
+        assert_eq!(e.input_cursor(), 2);
+        assert_eq!(e.preedit(), "ni'hao");
+        assert_eq!(e.preedit_cursor(), 3);
+        assert_eq!(e.commit_current(), Action::Commit("你好".into()));
+        assert_eq!(e.input_cursor(), 0);
+
+        // 中间退格删字母
+        let mut e = Engine::new(test_lexicon(), opts.clone());
+        type_str(&mut e, "nihxao");
+        assert_eq!(e.arrow_horizontal(-1), Action::Update);
+        assert_eq!(e.arrow_horizontal(-1), Action::Update);
+        assert_eq!(e.input_cursor(), 4);
+        assert_eq!(e.backspace(), Action::Update);
+        assert_eq!(e.input(), "nihao");
+        assert_eq!(e.input_cursor(), 3);
+        assert_eq!(e.commit_current(), Action::Commit("你好".into()));
+
+        // 左右键移动输入光标而不是候选光标；PgUp/PgDn 仍可翻页
+        let many: Vec<(String, Vec<u16>, u32)> = "甲乙丙丁戊己庚辛壬癸子丑寅卯辰"
+            .chars()
+            .enumerate()
+            .map(|(i, ch)| (ch.to_string(), s("shi"), 1000 - i as u32 * 10))
+            .collect();
+        let lex = Arc::new(Lexicon::build(many));
+        let mut e = Engine::new(lex, opts);
+        type_str(&mut e, "shi");
+        let page_before = e.page();
+        assert!(e.page_count() > 1, "应有多页候选以验证翻页");
+        assert_eq!(e.turn_page(1), Action::Update);
+        assert_eq!(e.page(), page_before + 1);
+        assert_eq!(e.cursor(), e.page_start());
+        assert_eq!(e.input_cursor(), 3);
+        let page_cursor = e.cursor();
+        let _ = e.arrow_horizontal(-1);
+        assert_eq!(e.input_cursor(), 2);
+        assert_eq!(e.cursor(), page_cursor);
+
+        // 关闭开关恢复原行为：方向键移动候选光标，不移动输入光标
+        let mut e = test_engine();
+        type_str(&mut e, "nihao");
+        assert_eq!(e.arrow_horizontal(1), Action::Update);
+        assert_eq!(e.cursor(), 1);
+        assert_eq!(e.input_cursor(), 5);
+        assert_eq!(e.preedit_cursor(), 6);
+    }
+
+    #[test]
+    fn traditional_output_candidates_commit_learning_and_phrases() {
+        let bytes = crate::traditional::build_trad_table(
+            &[
+                ("学".to_string(), "學".to_string()),
+                ("国".to_string(), "國".to_string()),
+            ],
+            &[
+                ("中国".to_string(), "中國".to_string()),
+                ("北京大学".to_string(), "北京大學".to_string()),
+                ("中国公园".to_string(), "中國公園".to_string()),
+            ],
+        )
+        .unwrap();
+        let table = Arc::new(crate::traditional::TradTable::parse(&bytes).unwrap());
+        let mut e = test_engine();
+        e.set_traditional_table(Some(table));
+        let mut opts = e.options().clone();
+        opts.traditional_output = true;
+        e.set_options(opts);
+
+        // 候选展示与上屏一致；内部词库/学习仍记录简体
+        type_str(&mut e, "zhongguo");
+        let first = e.candidates()[0].text.clone();
+        assert_eq!(first, "中国");
+        assert_eq!(e.output_text(&first), "中國");
+        assert_eq!(e.commit_current(), Action::Commit("中國".into()));
+        assert!(e.user().boost("中国", 1.0) > 0.0, "学习应记录简体词");
+        assert_eq!(e.user().boost("中國", 1.0), 0.0, "不应把繁体输出写入用户词库");
+        assert_eq!(e.context_word(), "中国", "上文仍按简体保存以匹配语料/短语");
+
+        // 词组映射优先于逐字映射
+        type_str(&mut e, "beijingdaxue");
+        assert_eq!(e.output_text(&e.candidates()[0].text), "北京大學");
+
+        // 常用语：展示与上屏转繁体，存储原文不变
+        let mut phrases = Phrases::new();
+        phrases.add("gongyuan", "中国公园", 5000);
+        let _ = e.cancel();
+        e.set_phrases(phrases);
+        type_str(&mut e, "gongyuan");
+        let phrase_text = e.candidates()[0].text.clone();
+        assert_eq!(phrase_text, "中国公园");
+        assert_eq!(e.output_text(&phrase_text), "中國公園");
+        assert_eq!(e.commit_current(), Action::Commit("中國公園".into()));
+        assert_eq!(e.phrases().entries()[0].text, "中国公园");
+
+        // 关闭开关恢复简体输出（映射表仍在）
+        let mut opts = e.options().clone();
+        opts.traditional_output = false;
+        e.set_options(opts);
+        type_str(&mut e, "zhongguo");
+        assert_eq!(e.output_text(&e.candidates()[0].text), "中国");
+        assert_eq!(e.commit_current(), Action::Commit("中国".into()));
+
+        // 数据缺失降级：开关打开但映射表未加载 → 仍输出简体，不丢字不崩溃
+        let mut opts = e.options().clone();
+        opts.traditional_output = true;
+        e.set_options(opts);
+        e.set_traditional_table(None);
+        assert!(!e.traditional_loaded());
+        type_str(&mut e, "zhongguo");
+        assert_eq!(e.output_text(&e.candidates()[0].text), "中国");
+        assert_eq!(e.commit_current(), Action::Commit("中国".into()));
+    }
+
+    fn umode_glyph() -> Arc<crate::glyph::GlyphData> {
+        let bytes = crate::glyph::build_glyph(&[
+            crate::glyph::GlyphBuildEntry { ch: '一', strokes: "1".into(), comps: vec![], rank: 1 },
+            crate::glyph::GlyphBuildEntry { ch: '二', strokes: "11".into(), comps: vec![], rank: 2 },
+            crate::glyph::GlyphBuildEntry { ch: '七', strokes: "15".into(), comps: vec![], rank: 3 },
+            crate::glyph::GlyphBuildEntry { ch: '丁', strokes: "12".into(), comps: vec![], rank: 5 },
+            crate::glyph::GlyphBuildEntry { ch: '明', strokes: "25113511".into(), comps: vec!['日', '月'], rank: 10 },
+            crate::glyph::GlyphBuildEntry { ch: '好', strokes: "531521".into(), comps: vec!['女', '子'], rank: 4 },
+            crate::glyph::GlyphBuildEntry { ch: '淼', strokes: "253425342534".into(), comps: vec!['水', '水', '水'], rank: 0 },
+            crate::glyph::GlyphBuildEntry { ch: '晶', strokes: "251125112511".into(), comps: vec!['日', '日', '日'], rank: 9 },
+        ])
+        .unwrap();
+        Arc::new(crate::glyph::GlyphData::parse(&bytes).unwrap())
+    }
+
+    fn umode_lexicon() -> Arc<Lexicon> {
+        let mut b = crate::lexicon::Builder::new();
+        for (text, syl, weight) in [
+            ("日", "ri", 1000u32),
+            ("月", "yue", 1000),
+            ("水", "shui", 1000),
+            ("女", "nv", 1000),
+            ("子", "zi", 1000),
+            ("你", "ni", 500_000),
+            ("好", "hao", 400_000),
+            ("你好", "ni hao", 600_000),
+        ] {
+            b.insert(text, &s(syl), weight);
+        }
+        for (text, weight) in [("user", 1000u32), ("Unix", 1000), ("update", 1000), ("upgrade", 900), ("URI", 1000)] {
+            b.insert_en(text, weight);
+        }
+        Arc::new(b.finish())
+    }
+
+    fn umode_engine(glyph: Option<Arc<crate::glyph::GlyphData>>, opts: Options) -> Engine {
+        let mut e = Engine::new(umode_lexicon(), opts);
+        e.set_glyph(glyph);
+        e
+    }
+
+    #[test]
+    fn umode_stroke_wildcard_ranking_backspace_and_escape() {
+        let mut e = umode_engine(Some(umode_glyph()), Options::default());
+        type_str(&mut e, "u");
+        assert!(e.is_umode(), "单打 u 进入 u 模式");
+        assert_eq!(e.preedit(), "u");
+        assert!(e.candidates().is_empty());
+        assert!(e.is_hint_active());
+        assert!(e.hint_text().unwrap().contains("笔画"));
+
+        // 笔画 h=横：一 完整命中排第一，其余横起笔按常用度排名
+        type_str(&mut e, "h");
+        assert_eq!(e.preedit(), "uh");
+        assert!(e.hint_text().is_none());
+        assert_eq!(top(&e)[0], "一");
+        assert!(top(&e).contains(&"丁".to_string()));
+
+        // 退格逐字回退：uh → u（仍在 u 模式）→ 空（退出 u 模式）
+        assert_eq!(e.backspace(), Action::Update);
+        assert_eq!(e.input(), "u");
+        assert!(e.is_umode());
+        assert_eq!(e.backspace(), Action::Update);
+        assert_eq!(e.input(), "");
+        assert!(!e.is_umode());
+        assert_eq!(e.preedit(), "");
+
+        // 通配 * 匹配任意单笔：h* 只接受 2 笔且首笔横的字，按常用度排序（二 rank2 > 七 rank3 > 丁 rank5）
+        type_str(&mut e, "uh*");
+        let names: Vec<String> = top(&e);
+        assert_eq!(names, vec!["二", "七", "丁"], "candidates: {names:?}");
+
+        // Esc 退出并清空
+        let _ = e.cancel();
+        assert!(!e.is_umode());
+        assert_eq!(e.preedit(), "");
+        assert!(e.candidates().is_empty());
+    }
+
+    #[test]
+    fn umode_decompose_with_separator_commit_and_no_pinyin_learning() {
+        let mut e = umode_engine(Some(umode_glyph()), Options::default());
+        type_str(&mut e, "uriyue");
+        assert_eq!(e.preedit(), "uriyue");
+        assert_eq!(top(&e)[0], "明");
+        // 部件拼音可用 ' 分隔，匹配结果一致
+        let _ = e.cancel();
+        type_str(&mut e, "uri'yue");
+        assert_eq!(e.preedit(), "uri'yue");
+        assert_eq!(top(&e)[0], "明");
+        // 上屏接入现有链路，清空组合但不上屏拼音学习
+        assert_eq!(e.commit_current(), Action::Commit("明".into()));
+        assert!(!e.is_umode());
+        assert_eq!(e.input(), "");
+        assert_eq!(e.user().boost("明", 1.0), 0.0, "u 模式不应写入拼音用户词库");
+
+        // 3 部件拆字：淼 = 水水水
+        type_str(&mut e, "ushuishuishui");
+        assert_eq!(top(&e)[0], "淼");
+        let _ = e.cancel();
+        // 2 部件拆字：好 = 女子
+        type_str(&mut e, "unvzi");
+        assert_eq!(top(&e)[0], "好");
+        let _ = e.cancel();
+        // 1 个部件的查询不产生拆字候选（仅 2–4 部件）
+        type_str(&mut e, "uzi");
+        assert!(e.candidates().is_empty());
+        // 拆字逐步出候选：拼出第一个完整部件即出现前缀候选，全部拼完精确匹配排最前
+        let _ = e.cancel();
+        type_str(&mut e, "uri");
+        assert_eq!(e.preedit(), "uri");
+        let partial = top(&e);
+        assert!(partial.contains(&"明".to_string()) && partial.contains(&"晶".to_string()), "{partial:?}");
+        assert!(!e.is_hint_active(), "有前缀候选时不再显示引导提示");
+        type_str(&mut e, "y");
+        assert!(top(&e).contains(&"明".to_string()), "输入下一个部件首字母仍保留前缀候选");
+        type_str(&mut e, "ue");
+        assert_eq!(e.preedit(), "uriyue");
+        assert_eq!(top(&e)[0], "明");
+        assert_eq!(top(&e).len(), 1, "精确匹配的字不再混入只拼出「日」的前缀候选: {:?}", top(&e));
+    }
+
+    #[test]
+    fn umode_progressive_component_candidates_and_hints() {
+        let mut e = umode_engine(Some(umode_glyph()), Options::default());
+        type_str(&mut e, "u");
+        let hint = e.hint_text().unwrap_or_default();
+        // 提示条保持简短（不再带大量示例），但仍保留笔画说明
+        assert!(hint.contains("笔画") && hint.chars().count() <= 48, "hint too long: {hint}");
+        assert!(hint.contains("回车输出原字母"));
+        // 只打了首个部件的前半个音节（r）：尚未拼出完整部件，保持提示态、候选条不消失
+        type_str(&mut e, "r");
+        assert!(e.candidates().is_empty());
+        assert!(e.is_hint_active(), "部件未拼出时保持提示态，候选条不消失");
+        let progress = e.hint_text().unwrap_or_default();
+        assert!(!progress.is_empty() && progress.chars().count() <= 36, "progress hint: {progress}");
+        assert_eq!(e.preedit(), "ur");
+        // 拼出第一个部件「日」后立即出现前缀候选（明/晶），随输入逐步收敛
+        type_str(&mut e, "iri");
+        assert_eq!(e.preedit(), "uriri");
+        assert!(!e.candidates().is_empty());
+        assert!(top(&e).contains(&"晶".to_string()), "{:?}", top(&e));
+        assert!(!e.is_hint_active() && e.hint_text().is_none());
+        // 输入完整 uririri（日+日+日）→ 晶
+        type_str(&mut e, "ri");
+        assert_eq!(e.preedit(), "uririri");
+        assert!(!e.is_hint_active());
+        assert!(e.hint_text().is_none());
+        assert_eq!(top(&e)[0], "晶");
+        // 退格回到未完成态：仍有前缀候选（晶），不退回空白提示
+        assert_eq!(e.backspace(), Action::Update);
+        assert_eq!(e.preedit(), "uririr");
+        assert!(!e.candidates().is_empty());
+        assert!(top(&e).contains(&"晶".to_string()));
+        assert!(!e.is_hint_active());
+        // 继续退格到未拼出完整部件：重新显示短提示，候选条不消失
+        for _ in 0..4 { let _ = e.backspace(); }
+        assert_eq!(e.preedit(), "ur");
+        assert!(e.candidates().is_empty());
+        assert!(e.is_hint_active());
+        assert!(!e.hint_text().unwrap_or_default().is_empty());
+        // 笔画前缀无候选的输入态不出现空提示；有候选时恢复候选栏
+        let _ = e.cancel();
+        type_str(&mut e, "uh");
+        assert!(!e.is_hint_active());
+        assert!(e.hint_text().is_none());
+        let _ = e.backspace();
+        assert!(e.is_umode());
+        assert!(e.hint_text().unwrap_or_default().contains("笔画"));
+        // 笔画输入暂未命中任何字时同样保持提示态
+        let _ = e.cancel();
+        type_str(&mut e, "up");
+        assert!(e.is_umode() && e.candidates().is_empty());
+        assert!(e.is_hint_active());
+        assert!(e.hint_text().unwrap_or_default().contains("继续输入笔画"));
+    }
+
+    #[test]
+    fn umode_english_words_and_literal_fallback_like_v_mode() {
+        let mut e = umode_engine(Some(umode_glyph()), Options::default());
+        // 英文整词：user / update / unix 应像 v 模式一样给出英文候选，而不是“继续输入部件”提示
+        for (typed, expect) in [("user", "user"), ("update", "update"), ("unix", "Unix"), ("usb", "USB")] {
+            let _ = e.cancel();
+            type_str(&mut e, typed);
+            assert_eq!(e.preedit(), typed);
+            let texts = top(&e);
+            assert!(texts[0].eq_ignore_ascii_case(expect), "{typed}: {texts:?}");
+            assert!(!e.is_hint_active(), "{typed} 不应停留在继续输入部件的提示态");
+            assert!(e.hint_text().is_none(), "{typed}: {:?}", e.hint_text());
+        }
+        // 英文前缀：upd → update/upgrade 等补全
+        let _ = e.cancel();
+        type_str(&mut e, "upd");
+        let texts = top(&e);
+        assert!(texts.iter().any(|t| t.eq_ignore_ascii_case("update")), "{texts:?}");
+        assert!(!e.is_hint_active(), "英文前缀补全阶段不显示部件引导提示");
+        // 未知字母串：不再一直提示继续输入部件，而是像 v 面板一样给出原样字母候选
+        let _ = e.cancel();
+        type_str(&mut e, "uqqq");
+        assert_eq!(top(&e)[0], "uqqq");
+        assert!(!e.is_hint_active() && e.hint_text().is_none());
+        assert_eq!(e.commit_current(), Action::Commit("uqqq".into()));
+        // 仍可能是未拼完的部件（ur → ri）时保持引导提示
+        let _ = e.cancel();
+        type_str(&mut e, "ur");
+        assert!(e.candidates().is_empty() && e.is_hint_active());
+        // 笔画优先：us/uh 仍按笔画出候选，不被英文 us 抢走
+        let _ = e.cancel();
+        type_str(&mut e, "us");
+        assert!(!e.is_hint_active() && !top(&e).is_empty());
+        let _ = e.cancel();
+        type_str(&mut e, "uri");
+        let texts = top(&e);
+        assert!(texts.contains(&"明".to_string()), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "URI"), "短英文缩写作为次选保留: {texts:?}");
+    }
+
+    #[test]
+    fn umode_literal_u_commit_and_v_preedit_shown() {
+        // u 模式：单打 u 在中文模式下也能正常输出字母 u（回车或空格原样上屏）
+        let mut e = umode_engine(Some(umode_glyph()), Options::default());
+        type_str(&mut e, "u");
+        assert_eq!(e.preedit(), "u");
+        assert!(e.is_hint_active());
+        assert_eq!(e.commit_current(), Action::Commit("u".into()));
+        assert!(!e.is_umode());
+        assert_eq!(e.preedit(), "");
+        type_str(&mut e, "u");
+        assert_eq!(e.commit_raw(), Action::Commit("u".into()));
+        // u 开头但并非 u 模式词组的字母串也可原样输出（如 usb）
+        type_str(&mut e, "usb");
+        assert_eq!(e.preedit(), "usb");
+        assert_eq!(e.commit_current(), Action::Commit("usb".into()));
+        // 带通配符的 u 模式原样输出保留 * 与隔音符
+        type_str(&mut e, "uh*");
+        assert_eq!(e.commit_raw(), Action::Commit("uh*".into()));
+        // 有候选时空格仍选候选，回车原样输出
+        type_str(&mut e, "uh");
+        assert_eq!(e.commit_current(), Action::Commit("一".into()));
+        type_str(&mut e, "uh");
+        assert_eq!(e.commit_raw(), Action::Commit("uh".into()));
+
+        // v 模式：触发字母 v 在预编辑中先显示出来；回车可原样输出 v
+        let mut f = test_engine();
+        type_str(&mut f, "v");
+        assert!(f.is_v_toolbar_menu());
+        assert_eq!(f.preedit(), "v");
+        assert_eq!(f.commit_raw(), Action::Commit("v".into()));
+        type_str(&mut f, "v");
+        type_str(&mut f, "=1+2");
+        assert_eq!(f.preedit(), "v1+2");
+        let _ = f.cancel();
+        // 大写 V 双拼下同样先显示 v
+        let natural = include_str!("../../../data/schemes/natural.txt");
+        let mut sp = scheme_engine(natural);
+        assert_eq!(sp.process_char('V'), Action::Update);
+        assert!(sp.is_v_toolbar_menu());
+        assert_eq!(sp.preedit(), "v");
+    }
+
+    #[test]
+    fn umode_disabled_or_missing_glyph_falls_back_to_normal_pinyin() {
+        let glyph = umode_glyph();
+        let mut off = Options::default();
+        off.umode_enabled = false;
+        let mut e_off = umode_engine(Some(glyph.clone()), off);
+        type_str(&mut e_off, "u");
+        assert!(!e_off.is_umode(), "关闭开关后 u 不进入 u 模式");
+        assert!(e_off.hint_text().is_none());
+        let off_preedit = e_off.preedit();
+        let off_cands: Vec<String> = e_off.candidates().iter().map(|c| c.text.clone()).collect();
+
+        // 字库缺失：与关闭开关的原全拼行为一致
+        let mut e_missing = umode_engine(None, Options::default());
+        assert!(!e_missing.umode_loaded());
+        type_str(&mut e_missing, "u");
+        assert!(!e_missing.is_umode());
+        assert_eq!(e_missing.preedit(), off_preedit);
+        assert_eq!(e_missing.candidates().iter().map(|c| c.text.clone()).collect::<Vec<_>>(), off_cands);
+        let _ = e_missing.cancel();
+        type_str(&mut e_missing, "nihao");
+        assert_eq!(top(&e_missing)[0], "你好", "全拼不受影响");
+
+        // u 模式进行中字库被移除/关闭：立即退出 u 模式，不崩溃
+        let mut e = umode_engine(Some(glyph), Options::default());
+        type_str(&mut e, "uh");
+        assert!(e.is_umode());
+        e.set_glyph(None);
+        assert!(!e.is_umode());
+        assert_eq!(e.input(), "");
+        let mut e2 = umode_engine(None, Options::default());
+        e2.set_glyph(Some(umode_glyph()));
+        type_str(&mut e2, "uh");
+        assert!(e2.is_umode());
+        let mut opts2 = e2.options().clone();
+        opts2.umode_enabled = false;
+        e2.set_options(opts2);
+        assert!(!e2.is_umode());
+        assert_eq!(e2.input(), "");
+    }
+
+    // -----------------------------------------------------------------------
+    // R-32：输入方案（双拼映射）
+    // -----------------------------------------------------------------------
+
+    fn scheme_of(src: &str) -> Arc<ShuangpinScheme> {
+        Arc::new(ShuangpinScheme::parse_text(src).unwrap())
+    }
+
+    fn natural_scheme() -> Arc<ShuangpinScheme> {
+        scheme_of(include_str!("../../../data/schemes/natural.txt"))
+    }
+
+    fn scheme_engine(src: &str) -> Engine {
+        let mut e = test_engine();
+        e.set_scheme(Some(SchemeData::Mapping(scheme_of(src))));
+        e
+    }
+
+    #[test]
+    fn scheme_maps_keys_to_pinyin_and_edits_as_full_pinyin() {
+        let cases: &[(&str, &str, &str, &str)] = &[
+            ("natural", include_str!("../../../data/schemes/natural.txt"), "vsgo", "中国"),
+            ("flypy", include_str!("../../../data/schemes/flypy.txt"), "jk", "京"),
+            ("mspy", include_str!("../../../data/schemes/mspy.txt"), "j;", "京"),
+            ("sogou", include_str!("../../../data/schemes/sogou.txt"), "j;", "京"),
+            ("abc", include_str!("../../../data/schemes/abc.txt"), "asgo", "中国"),
+            ("jiajia", include_str!("../../../data/schemes/jiajia.txt"), "vygo", "中国"),
+            ("ziguang", include_str!("../../../data/schemes/ziguang.txt"), "uhgo", "中国"),
+        ];
+        for (id, src, raw, want) in cases {
+            let mut e = scheme_engine(src);
+            assert_eq!(e.scheme_id(), *id);
+            assert!(e.upper_v_mode(), "{id}: 双拼下大写 V 为面板入口");
+            type_str(&mut e, raw);
+            assert_eq!(top(&e)[0], *want, "{id}: {raw} → {:?}", top(&e));
+        }
+        // 编辑区显示转换后的全拼（按音节分隔），不显示按键串
+        let mut natural = scheme_engine(include_str!("../../../data/schemes/natural.txt"));
+        type_str(&mut natural, "vsgo");
+        assert_eq!(natural.preedit(), "zhong'guo");
+        let mut abc = scheme_engine(include_str!("../../../data/schemes/abc.txt"));
+        type_str(&mut abc, "xm");
+        assert_eq!(abc.preedit(), "xue");
+        assert_eq!(top(&abc)[0], "学");
+        // 切回全拼后旧行为完全不变
+        natural.set_scheme(None);
+        assert_eq!(natural.scheme_id(), "full");
+        assert!(!natural.upper_v_mode());
+        assert_eq!(natural.input(), "");
+        type_str(&mut natural, "nihao");
+        assert_eq!(top(&natural)[0], "你好");
+        assert_eq!(natural.preedit(), "ni'hao");
+    }
+
+    #[test]
+    fn scheme_upper_v_opens_panel_and_calculator_while_lower_v_is_initial() {
+        let natural = include_str!("../../../data/schemes/natural.txt");
+        // 大写 V：进入 v 工具栏，可进计算器
+        let mut e = scheme_engine(natural);
+        assert_eq!(e.process_char('V'), Action::Update);
+        assert!(e.is_v_mode());
+        assert!(e.is_v_toolbar_menu());
+        assert!(!e.is_calc_mode());
+        assert_eq!(e.preedit(), "v");
+        let names: Vec<String> = e.candidates().iter().map(|c| c.text.clone()).collect();
+        assert!(names.contains(&"计算".to_string()) && names.contains(&"符号".to_string()), "{names:?}");
+        let calc_idx = names.iter().position(|x| x == "计算").unwrap();
+        assert_eq!(e.select(calc_idx), Action::Update);
+        assert!(e.is_calc_mode());
+        type_str(&mut e, "1+2");
+        assert_eq!(e.candidates()[0].text, "3");
+        assert_eq!(e.preedit(), "v1+2");
+        assert_eq!(e.commit_current(), Action::Commit("3".into()));
+        assert!(!e.is_v_mode());
+
+        // 小写 v 是声母键（zh），不进 v 面板/计算器
+        let mut e = scheme_engine(natural);
+        assert_eq!(e.process_char('v'), Action::Update);
+        assert!(!e.is_v_mode());
+        assert!(!e.is_calc_mode());
+        assert_eq!(e.preedit(), "zh");
+        assert_eq!(e.process_char('1'), Action::NotHandled);
+        // 全拼下保持原行为：小写 v 即 v 面板
+        let mut f = test_engine();
+        assert!(!f.upper_v_mode());
+        type_str(&mut f, "v");
+        assert!(f.is_v_toolbar_menu());
+        type_str(&mut f, "=1+2");
+        assert!(f.is_calc_mode());
+    }
+
+    #[test]
+    fn scheme_partial_commit_keeps_remaining_raw_keys_and_raw_commit() {
+        let lex = Lexicon::build(vec![
+            ("居中".to_string(), s("ju zhong"), 100_000),
+            ("打开".to_string(), s("da kai"), 100_000),
+        ]);
+        let mut e = Engine::new(Arc::new(lex), Options::default());
+        e.set_scheme(Some(SchemeData::Mapping(natural_scheme())));
+        // natural: ju=jv zhong=vs da=da kai=kl
+        type_str(&mut e, "jvvsdakl");
+        assert_eq!(e.preedit(), "ju'zhong'da'kai");
+        let idx = e
+            .candidates()
+            .iter()
+            .position(|c| c.text == "居中" && c.kind == CandidateKind::Word)
+            .expect("候选里应有「居中」");
+        let page = idx / e.page_size();
+        e.goto_page(page);
+        assert_eq!(e.select(idx % e.page_size()), Action::Commit("居中".into()));
+        assert!(e.is_composing());
+        assert_eq!(e.input(), "dakl", "剩余按键应保持原始双拼键位");
+        assert_eq!(top(&e)[0], "打开");
+        assert_eq!(e.commit_current(), Action::Commit("打开".into()));
+
+        // 回车原样上屏按键字母（含分号），不输出转换后的全拼
+        let mut e = scheme_engine(include_str!("../../../data/schemes/mspy.txt"));
+        type_str(&mut e, "m;");
+        assert_eq!(e.commit_raw(), Action::Commit("m;".into()));
+        assert!(!e.is_composing());
+    }
+
+    #[test]
+    fn scheme_switch_clears_composition_and_ignores_single_u_umode() {
+        let natural = include_str!("../../../data/schemes/natural.txt");
+        let flypy = include_str!("../../../data/schemes/flypy.txt");
+        let mut e = scheme_engine(natural);
+        type_str(&mut e, "vs");
+        assert!(e.is_composing());
+        // 切换方案：清空未完成组合
+        e.set_scheme(Some(SchemeData::Mapping(scheme_of(flypy))));
+        assert_eq!(e.scheme_id(), "flypy");
+        assert!(!e.is_composing());
+        assert_eq!(e.input(), "");
+        // 同方案热重载：保留组合并重新计算
+        type_str(&mut e, "jk");
+        assert_eq!(top(&e)[0], "京");
+        e.set_scheme(Some(SchemeData::Mapping(scheme_of(flypy))));
+        assert_eq!(e.input(), "jk");
+        assert_eq!(top(&e)[0], "京");
+
+        // 双拼下 u 不是 u 模式入口（u 为声母键 sh）
+        let mut e = Engine::new(umode_lexicon(), Options::default());
+        e.set_glyph(Some(umode_glyph()));
+        e.set_scheme(Some(SchemeData::Mapping(scheme_of(natural))));
+        type_str(&mut e, "u");
+        assert!(!e.is_umode());
+        assert_eq!(e.preedit(), "sh");
+        // 全拼下 u 模式仍正常
+        e.set_scheme(None);
+        let _ = e.cancel();
+        type_str(&mut e, "u");
+        assert!(e.is_umode());
+    }
+
+    #[test]
+    fn scheme_shift_u_enters_umode_and_falls_back_when_unavailable() {
+        let natural = include_str!("../../../data/schemes/natural.txt");
+        let mut e = Engine::new(umode_lexicon(), Options::default());
+        e.set_glyph(Some(umode_glyph()));
+        e.set_scheme(Some(SchemeData::Mapping(scheme_of(natural))));
+        // 双拼下小写 u 是声母键，Shift+U（'U'）进入 u 模式
+        assert_eq!(e.process_char('U'), Action::Update);
+        assert!(e.is_umode());
+        assert_eq!(e.preedit(), "u");
+        assert!(e.is_hint_active());
+        type_str(&mut e, "h");
+        assert_eq!(top(&e)[0], "一", "双拼下 u 模式笔画应可用：{:?}", top(&e));
+        let _ = e.cancel();
+        // u 模式内拆字部件沿用全拼（riyue → 明）
+        type_str(&mut e, "U");
+        type_str(&mut e, "riyue");
+        assert!(top(&e).contains(&"明".to_string()), "{:?}", top(&e));
+
+        // 配置关闭：Shift+U 不进入 u 模式，也不折成方案键 u，交适配层直出大写 U
+        let mut off = Engine::new(umode_lexicon(), Options::default());
+        off.set_glyph(Some(umode_glyph()));
+        off.set_scheme(Some(SchemeData::Mapping(scheme_of(natural))));
+        let mut opts = off.options().clone();
+        opts.umode_enabled = false;
+        off.set_options(opts);
+        assert_eq!(off.process_char('U'), Action::NotHandled);
+        assert!(!off.is_umode());
+        assert!(!off.is_composing());
+        // 字库缺失：同样不进入，交适配层直出大写 U
+        let mut missing = Engine::new(umode_lexicon(), Options::default());
+        missing.set_scheme(Some(SchemeData::Mapping(scheme_of(natural))));
+        assert_eq!(missing.process_char('U'), Action::NotHandled);
+        assert!(!missing.is_umode());
+        assert!(!missing.is_composing());
+    }
+
+    // -----------------------------------------------------------------------
+    // WP-08：R-31 码表型方案（五笔 86）
+    // -----------------------------------------------------------------------
+
+    fn wubi_rows() -> Vec<(String, String, u64)> {
+        vec![
+            ("一".to_string(), "g".to_string(), 100),
+            ("工".to_string(), "a".to_string(), 90),
+            ("好".to_string(), "vb".to_string(), 50),
+            ("好".to_string(), "vbg".to_string(), 90),
+            ("中国".to_string(), "khlg".to_string(), 80),
+            ("你好".to_string(), "wqvb".to_string(), 70),
+            ("王".to_string(), "gggg".to_string(), 90),
+            ("五一".to_string(), "gggg".to_string(), 60),
+            ("发".to_string(), "v".to_string(), 80),
+            ("测".to_string(), "abcd".to_string(), 100),
+            ("第一".to_string(), "wxyb".to_string(), 90),
+            ("第二".to_string(), "wxyb".to_string(), 70),
+        ]
+    }
+
+    fn wubi_table() -> Arc<CodeTable> {
+        let bytes = crate::scheme::build_codetable("wubi86", "五笔86", 1, &wubi_rows()).unwrap();
+        Arc::new(CodeTable::from_bytes(&bytes).unwrap())
+    }
+
+    fn wubi_engine_with(mut opts: Options) -> Engine {
+        opts.user_learning = true;
+        let mut e = Engine::new(test_lexicon(), opts);
+        e.set_scheme(Some(SchemeData::CodeTable(wubi_table())));
+        e
+    }
+
+    fn wubi_engine() -> Engine {
+        wubi_engine_with(Options::default())
+    }
+
+    #[test]
+    fn wubi_shift_u_enters_umode_while_lower_u_is_code() {
+        let mut e = Engine::new(umode_lexicon(), Options::default());
+        e.set_glyph(Some(umode_glyph()));
+        e.set_scheme(Some(SchemeData::CodeTable(wubi_table())));
+        assert_eq!(e.process_char('u'), Action::Update);
+        assert!(!e.is_umode(), "小写 u 仍为五笔编码键");
+        let _ = e.cancel();
+        // Shift+U（大写 U）进入 u 模式，部件/笔画沿用全拼
+        assert_eq!(e.process_char('U'), Action::Update);
+        assert!(e.is_umode());
+        assert_eq!(e.preedit(), "u");
+        type_str(&mut e, "h");
+        assert!(top(&e).contains(&"一".to_string()), "{:?}", top(&e));
+    }
+
+    fn top_comments(e: &Engine) -> Vec<Option<String>> {
+        e.candidates().iter().map(|c| c.comment.clone()).collect()
+    }
+
+    #[test]
+    fn wubi_codetable_lookup_remaining_and_manual_commit() {
+        let mut e = wubi_engine();
+        assert_eq!(e.scheme_id(), "wubi86");
+        assert!(e.upper_v_mode());
+        type_str(&mut e, "g");
+        assert_eq!(e.preedit(), "g");
+        assert_eq!(top(&e), vec!["一"]);
+        assert_eq!(top_comments(&e), vec![None]);
+        // 候选后显示余码（可关）：vb -> 好，首选全码 vbg，余码 g
+        let _ = e.cancel();
+        type_str(&mut e, "vb");
+        assert_eq!(top(&e), vec!["好"]);
+        assert_eq!(top_comments(&e), vec![Some("g".to_string())]);
+        assert_eq!(e.commit_current(), Action::Commit("好".into()));
+        assert!(!e.is_composing());
+        // 关闭余码提示
+        let mut opts = Options::default();
+        opts.wubi_show_remaining = false;
+        let mut e = wubi_engine_with(opts);
+        type_str(&mut e, "vb");
+        assert_eq!(top_comments(&e), vec![None]);
+        let _ = e.cancel();
+        type_str(&mut e, "a");
+        assert_eq!(top(&e), vec!["工"]);
+        assert_eq!(top_comments(&e), vec![None]);
+        // 四码多候选：不自动上屏，空格/数字选择
+        let mut e = wubi_engine();
+        type_str(&mut e, "gggg");
+        assert!(e.is_composing());
+        assert_eq!(e.preedit(), "gggg");
+        assert_eq!(top(&e), vec!["王", "五一"]);
+        assert_eq!(e.commit_current(), Action::Commit("王".into()));
+        assert!(!e.is_composing());
+        // 标点顶字语义：组合中（addon 标点路径）先上屏当前首候选
+        let mut e = wubi_engine();
+        type_str(&mut e, "wxyb");
+        assert_eq!(top(&e), vec!["第一", "第二"]);
+        assert_eq!(e.commit_current(), Action::Commit("第一".into()));
+        // 数字选词
+        let mut e = wubi_engine();
+        type_str(&mut e, "wxyb");
+        assert_eq!(e.select(1), Action::Commit("第二".into()));
+    }
+
+    #[test]
+    fn wubi_four_code_unique_auto_commit_switchable() {
+        for code in ["khlg", "abcd"] {
+            let mut e = wubi_engine();
+            let chars: Vec<char> = code.chars().collect();
+            for &ch in &chars[..3] {
+                assert_eq!(e.process_char(ch), Action::Update);
+            }
+            let expect = if code == "khlg" { "中国" } else { "测" };
+            assert_eq!(e.process_char(chars[3]), Action::Commit(expect.into()));
+            assert!(!e.is_composing());
+            assert_eq!(e.preedit(), "");
+            assert!(e.candidates().is_empty());
+        }
+        // 关闭四码唯一自动上屏：保持组合，可空格上屏
+        let mut opts = Options::default();
+        opts.wubi_auto_commit = false;
+        let mut e = wubi_engine_with(opts);
+        assert_eq!(e.process_char('k'), Action::Update);
+        assert_eq!(e.process_char('h'), Action::Update);
+        assert_eq!(e.process_char('l'), Action::Update);
+        assert_eq!(e.process_char('g'), Action::Update);
+        assert!(e.is_composing());
+        assert_eq!(e.preedit(), "khlg");
+        assert_eq!(top(&e), vec!["中国"]);
+        assert_eq!(e.commit_current(), Action::Commit("中国".into()));
+    }
+
+    #[test]
+    fn wubi_fifth_code_commit_and_empty_code_hint() {
+        // 第五码顶字：gggg 多候选时按第 5 键 g → 上屏首候选「王」，第 5 键作为新编码首键
+        let mut e = wubi_engine();
+        type_str(&mut e, "gggg");
+        assert_eq!(top(&e), vec!["王", "五一"]);
+        assert_eq!(e.process_char('g'), Action::Commit("王".into()));
+        assert!(e.is_composing());
+        assert_eq!(e.input(), "g");
+        assert_eq!(top(&e), vec!["一"]);
+        assert_eq!(e.commit_current(), Action::Commit("一".into()));
+
+        // 空码提示：无对应条目时给出提示，空格只清空不上屏原始字母
+        let mut e = wubi_engine();
+        type_str(&mut e, "uu");
+        assert!(e.candidates().is_empty());
+        assert!(e.hint_text().unwrap_or_default().contains("空码"));
+        assert!(e.preedit() == "uu");
+        assert_eq!(e.commit_current(), Action::Update);
+        assert!(!e.is_composing());
+        // Esc 清空
+        let mut e = wubi_engine();
+        type_str(&mut e, "uu");
+        assert_eq!(e.cancel(), Action::Update);
+        assert!(!e.is_composing());
+        // 编码中途 z 不是合法键，不进入临时拼音
+        let mut e = wubi_engine();
+        type_str(&mut e, "gg");
+        assert_eq!(e.process_char('z'), Action::NotHandled);
+        assert_eq!(e.input(), "gg");
+    }
+
+    #[test]
+    fn wubi_z_temp_pinyin_reverse_lookup_and_no_pinyin_learning() {
+        let mut e = wubi_engine();
+        // 单打 z：提示临时拼音
+        assert_eq!(e.process_char('z'), Action::Update);
+        assert!(e.hint_text().unwrap_or_default().contains("临时拼音"));
+        assert_eq!(e.preedit(), "z");
+        // 继续输入拼音：编辑区按拼音分节显示（前导 z 保留）
+        type_str(&mut e, "nihao");
+        assert_eq!(e.input(), "znihao");
+        assert_eq!(e.preedit(), "z'ni'hao");
+        assert_eq!(top(&e)[0], "你好");
+        // 候选后显示反查五笔码
+        assert_eq!(e.candidates()[0].comment.as_deref(), Some("wqvb"));
+        assert_eq!(e.commit_current(), Action::Commit("你好".into()));
+        assert!(!e.is_composing());
+        assert_eq!(e.preedit(), "");
+        assert!(e.user().learned_entries().next().is_none(), "z 临时拼音不写入拼音用户词库");
+        // 上屏后回到五笔编码
+        type_str(&mut e, "g");
+        assert_eq!(top(&e), vec!["一"]);
+        assert_eq!(e.candidates()[0].comment, None);
+        // 五笔正常上屏同样不学习、不进入联想
+        assert_eq!(e.commit_current(), Action::Commit("一".into()));
+        assert!(e.user().learned_entries().next().is_none(), "五笔不写入拼音用户词库");
+        assert!(!e.has_associations());
+        // 临时拼音中隔音符仍可作音节分隔
+        let mut e = wubi_engine();
+        type_str(&mut e, "zni'hao");
+        assert_eq!(e.preedit(), "z'ni'hao");
+        assert_eq!(top(&e)[0], "你好");
+        // 临时拼音中取消/退格回五笔
+        let _ = e.cancel();
+        assert!(!e.is_composing());
+        let mut e = wubi_engine();
+        type_str(&mut e, "z");
+        let _ = e.backspace();
+        assert!(!e.is_composing());
+        type_str(&mut e, "g");
+        assert_eq!(top(&e), vec!["一"]);
+    }
+
+    #[test]
+    fn wubi_upper_v_panel_and_switch_back_to_full() {
+        let mut e = wubi_engine();
+        // 小写 v 是编码键（发），不是 v 面板
+        type_str(&mut e, "v");
+        assert!(!e.is_v_mode());
+        assert_eq!(top(&e), vec!["发"]);
+        assert_eq!(e.preedit(), "v");
+        let _ = e.cancel();
+        // 大写 V 打开 v 工具栏/计算器
+        assert_eq!(e.process_char('V'), Action::Update);
+        assert!(e.is_v_mode());
+        assert!(e.is_v_toolbar_menu());
+        let names: Vec<String> = e.candidates().iter().map(|c| c.text.clone()).collect();
+        let calc_idx = names.iter().position(|x| x == "计算").unwrap();
+        assert_eq!(e.select(calc_idx), Action::Update);
+        type_str(&mut e, "1+2");
+        assert_eq!(e.candidates()[0].text, "3");
+        assert_eq!(e.commit_current(), Action::Commit("3".into()));
+        // 切回全拼：旧行为恢复
+        e.set_scheme(None);
+        assert_eq!(e.scheme_id(), "full");
+        assert!(!e.upper_v_mode());
+        type_str(&mut e, "nihao");
+        assert_eq!(top(&e)[0], "你好");
+        assert_eq!(e.preedit(), "ni'hao");
     }
 }

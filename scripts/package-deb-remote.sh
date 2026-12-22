@@ -208,10 +208,21 @@ log "生成源码快照（当前工作区，忽略 .gitignore / .git/info/exclud
 ) || die "生成源码快照失败"
 
 [ -f "$ROOT/data/lexicon.bin" ] || die "缺少 data/lexicon.bin（词库快照未生成；见 README 词库构建说明）"
-if [ ! -f "$UPLOAD/rstype-data.tar.gz" ] || [ "$ROOT/data/lexicon.bin" -nt "$UPLOAD/rstype-data.tar.gz" ]; then
-    log "打包词库快照 data/lexicon.bin"
-    tar -C "$ROOT" -czf "$UPLOAD/rstype-data.tar.gz" data/lexicon.bin
+[ -f "$ROOT/data/trad.bin" ] || die "缺少 data/trad.bin（v0.2 繁体映射表；先本机构建或运行 package-deb.sh）"
+[ -f "$ROOT/data/glyph.bin" ] || die "缺少 data/glyph.bin（v0.2 u 模式字库；先本机构建）"
+shopt -s nullglob
+scheme_files=("$ROOT"/data/schemes/*.scheme)
+[ "${#scheme_files[@]}" -gt 0 ] || die "缺少 data/schemes/*.scheme（v0.2 输入方案数据；先本机构建）"
+# 每次重新打包运行数据（词库 + 繁体映射 + 字库 + 方案），避免升级后仍上传旧版数据 tar
+data_files=(data/lexicon.bin data/trad.bin data/glyph.bin)
+if [ -f "$ROOT/data/lexicon.bin.topwords" ]; then
+    data_files+=(data/lexicon.bin.topwords)
 fi
+for f in "${scheme_files[@]}"; do
+    data_files+=("data/schemes/$(basename "$f")")
+done
+log "打包运行数据（词库/繁体映射/字库/方案）→ rstype-data.tar.gz"
+tar -C "$ROOT" -czf "$UPLOAD/rstype-data.tar.gz" "${data_files[@]}"
 
 ensure_fcitx_sources() {
     if [ ! -f "$ROOT/.cache/fcitx5-5.1.12.tar.gz" ]; then

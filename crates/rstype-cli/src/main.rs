@@ -17,7 +17,7 @@ use std::time::Instant;
 
 use rstype_config::Config;
 use rstype_core::lexicon::Lexicon;
-use rstype_core::{paths, CandidateKind, Engine, Options, Phrases, UserModel};
+use rstype_core::{paths, Action, CandidateKind, Engine, Options, Phrases, UserModel};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -87,9 +87,41 @@ fn load_engine(lexicon_arg: &Option<PathBuf>, config_arg: &Option<PathBuf>) -> R
     };
     let cfg = if cfg_path.exists() { Config::load(&cfg_path) } else { Config::default() };
     let options: Options = cfg.to_options();
-    let engine = Engine::new(Arc::new(lex), options)
-        .with_user(UserModel::load(&paths::user_model_path()))
+    // R-32/WP-08：按配置加载输入方案（双拼映射 / 五笔码表）；缺失或损坏时提示并回退全拼
+    let mut scheme = None;
+    let mut scheme_id = "full".to_string();
+    if !cfg.scheme.is_empty() && cfg.scheme != "full" {
+        match rstype_core::scheme::load_scheme_any(&cfg.scheme, None) {
+            Ok(s) => {
+                scheme_id = s.id().to_string();
+                scheme = Some(s);
+            }
+            Err(e) => eprintln!("rstype: {e}"),
+        }
+    }
+    let user_path = if scheme_id == "full" {
+        paths::user_model_path()
+    } else {
+        paths::data_dir().join(format!("user-{scheme_id}.tsv"))
+    };
+    let mut engine = Engine::new(Arc::new(lex), options)
+        .with_user(UserModel::load(&user_path))
         .with_phrases(Phrases::load(&paths::phrases_path()));
+    if let Some(s) = scheme {
+        engine.set_scheme(Some(s));
+    }
+    if cfg.traditional_output {
+        match rstype_core::traditional::load_trad_default(None) {
+            Ok(t) => engine.set_traditional_table(Some(Arc::new(t))),
+            Err(e) => eprintln!("rstype: 繁体映射表不可用，回退简体输出（{e}）"),
+        }
+    }
+    if cfg.umode_enabled {
+        match rstype_core::glyph::load_glyph_default(None) {
+            Ok(g) => engine.set_glyph(Some(Arc::new(g))),
+            Err(e) => eprintln!("rstype: {e}"),
+        }
+    }
     Ok(engine)
 }
 
@@ -114,18 +146,43 @@ fn kind_tag(k: CandidateKind) -> &'static str {
 fn cmd_type(lexicon_arg: &Option<PathBuf>, config_arg: &Option<PathBuf>, input: &str) -> Result<(), String> {
     let mut e = load_engine(lexicon_arg, config_arg)?;
     let t0 = Instant::now();
+    let mut committed: Vec<String> = Vec::new();
     for c in input.chars() {
-        e.process_char(c);
+        if let Action::Commit(text) = e.process_char(c) {
+            committed.push(text);
+        }
     }
     let elapsed = t0.elapsed();
     println!("输入: {input}");
+    let scheme_label = match e.scheme() {
+        Some(s) => format!("{}（{}）", s.name(), s.id()),
+        None => "全拼".to_string(),
+    };
+    println!("方案: {scheme_label}");
+    if !committed.is_empty() {
+        println!("上屏: {}", committed.join(""));
+    }
+    if let Some(h) = e.hint_text() {
+        if !h.is_empty() {
+            println!("提示: {}", h.replace('\n', " / "));
+        }
+    }
     println!("预编辑: {}", e.preedit());
     println!("候选 ({} 个，{:.2} ms):", e.candidates().len(), elapsed.as_secs_f64() * 1000.0);
     for (i, c) in e.candidates().iter().enumerate() {
         let page = i / e.page_size();
         let idx = i % e.page_size() + 1;
         let page_mark = if page == 0 { String::new() } else { format!("(第{}页) ", page + 1) };
-        println!("  {page_mark}{idx}. [{}] {}  ({:.2})", kind_tag(c.kind), c.text.replace('\n', "⏎"), c.score);
+        let comment = match c.comment.as_deref() {
+            Some(cm) if !cm.is_empty() => format!("  码: {cm}"),
+            _ => String::new(),
+        };
+        println!(
+            "  {page_mark}{idx}. [{}] {}  ({:.2}){comment}",
+            kind_tag(c.kind),
+            e.output_text(&c.text).replace('\n', "⏎"),
+            c.score
+        );
         if i >= 319 {
             break;
         }

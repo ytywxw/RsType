@@ -21,13 +21,60 @@ License: MIT or Apache-2.0
 Files: usr/share/rstype/lexicon.bin*
 Copyright: rime-ice contributors and other data sources
 License: GPL-3.0 (rime-ice) and other upstream terms
- 本包内置的词库快照由雾凇拼音 rime-ice（GPL-3.0）及项目文档列出的语料/
+' 本包内置的词库快照由雾凇拼音 rime-ice（GPL-3.0）及项目文档列出的语料/
  词表构建，数据来源与许可声明见 /usr/share/doc/rstype/README.md 与
- /usr/share/doc/rstype/THIRD_PARTY_NOTICES.md；分发时请遵守对应上游许可。
+ /usr/share/doc/rstype/THIRD_PARTY_NOTICES.md；完整许可文本见
+ /usr/share/doc/rstype/licenses/rime-ice-GPL-3.0.txt。
+
+Files: usr/share/rstype/trad.bin
+Copyright: BYVoid and OpenCC contributors
+License: Apache-2.0
+' 本包内置的简繁映射表由 OpenCC（Apache-2.0）的 STCharacters.txt 与
+ STPhrases.txt 构建（rstype-dict build-trad），来源与许可见
+ /usr/share/doc/rstype/THIRD_PARTY_NOTICES.md；完整许可文本见
+ /usr/share/doc/rstype/licenses/OpenCC-Apache-2.0.txt。
+
+Files: usr/share/rstype/glyph.bin
+Copyright: togscc contributors, chinese-character-strokes contributors, Conway contributors, hanzi_chaizi contributors
+License: MIT (togscc), ISC (chinese-character-strokes), CC-BY-4.0 (Conway stroke data), CC0-1.0 (Conway ranking), Apache-2.0 (hanzi_chaizi)
+' 本包内置的 u 模式字库（笔画/拆字/常用度）由上述数据经 rstype-dict build-glyph
+ 生成，来源与许可见 /usr/share/doc/rstype/THIRD_PARTY_NOTICES.md；完整许可文本见
+ /usr/share/doc/rstype/licenses/togscc-MIT.txt、
+ /usr/share/doc/rstype/licenses/chinese-character-strokes-ISC.txt、
+ /usr/share/doc/rstype/licenses/Conway-stroke-data-CC-BY-4.0.txt、
+ /usr/share/doc/rstype/licenses/Conway-ranking-CC0-1.0.txt 与
+ /usr/share/doc/rstype/licenses/hanzi_chaizi-Apache-2.0.txt。
+
+Files: usr/share/rstype/schemes/wubi86.scheme
+Copyright: rime-wubi contributors
+License: LGPL-3.0
+' 本包内置的五笔 86 码表由 rime-wubi 的 wubi86.dict.yaml（LGPL-3.0）
+ 经 rstype-dict build-wubi 生成；完整许可文本见
+ /usr/share/doc/rstype/licenses/rime-wubi-LGPL-3.0.txt（对应源码获取方式：
+ 上游 rime-wubi 仓库的 wubi86.dict.yaml，由 scripts/fetch-wubi.sh 获取），
+ 来源与许可见 /usr/share/doc/rstype/THIRD_PARTY_NOTICES.md。
+
+Files: usr/share/rstype/schemes/wubi98.scheme
+Copyright: Lxsbw/wubi98 contributors (based on superwubi and rime-wubi98 data)
+License: LGPL-3.0
+' 本包内置的五笔 98 码表由 Lxsbw/wubi98 的 wubi98.dict.yaml（LGPL-3.0）
+ 经 rstype-dict build-wubi 生成；完整许可文本见
+ /usr/share/doc/rstype/licenses/wubi98-LGPL-3.0.txt（对应源码获取方式：
+ 上游 Lxsbw/wubi98 仓库的 wubi98.dict.yaml，由 scripts/fetch-wubi.sh 获取），
+ 来源与许可见 /usr/share/doc/rstype/THIRD_PARTY_NOTICES.md。
+
+Files: usr/share/rstype/schemes/*
+Copyright: RsType Contributors
+License: MIT or Apache-2.0
+ 本包内置的双拼键位方案数据由仓库 data/schemes/*.txt 经
+ rstype-dict build-scheme 打包生成；键位对应关系参考公开键位表核对，
+ 声明式映射数据为项目自行整理（wubi86.scheme / wubi98.scheme 许可见对应条目）。
+ 来源与许可说明见 /usr/share/doc/rstype/THIRD_PARTY_NOTICES.md。
 
 Files: usr/bin/fcitx5, usr/bin/fcitx5-remote, usr/lib/*/libFcitx5*, usr/lib/*/fcitx5/*
 Copyright: Fcitx5 contributors
 License: LGPL-2.1-or-later
- 内置的 fcitx5 5.1.12 运行时来自 fcitx5 上游，并按仓库 patches/ 下的补丁
- 修改（候选网格接口、classicui 布局、托盘菜单、dbus 前端 flush 等）；
- 完整许可文本见 fcitx5 上游 LICENSE。
+' 内置的 fcitx5 5.1.12 运行时来自 fcitx5 上游，并按仓库 patches/ 下的补丁
+ 修改（候选网格接口、classicui 布局、托盘菜单、dbus 前端 flush、旧前端名称队列交接等）；
+ 完整许可文本见 /usr/share/doc/rstype/licenses/fcitx5-LGPL-2.1-or-later.txt，
+ 对应源码可经 scripts/build-fcitx5-dev.sh 从上游获取并应用 patches/ 重建。

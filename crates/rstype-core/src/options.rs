@@ -45,6 +45,13 @@ impl Default for FuzzyOptions {
     }
 }
 
+/// R-22：预编辑音节分隔符样式（默认 `'`，可选空格）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyllableSeparator {
+    Apostrophe,
+    Space,
+}
+
 #[derive(Clone, Debug)]
 pub struct Options {
     /// 候选总数上限。
@@ -73,6 +80,26 @@ pub struct Options {
     pub emoji_suggest: bool,
     /// v 工具栏中的剪贴板历史（仅内存 20 条）。
     pub clipboard_history: bool,
+    /// R-18：汉字与 ASCII 字母之间自动补空格（默认关）。
+    pub auto_space_cjk_alpha: bool,
+    /// R-18：汉字与 ASCII 数字之间自动补空格（默认关）。
+    pub auto_space_cjk_digit: bool,
+    /// R-20：组合中 `;` 选第 2 候选、`'` 选第 3 候选（默认关）。
+    pub semicolon_select: bool,
+    /// R-22：预编辑按音节显示分隔符（默认开；关闭后显示原始输入）。
+    pub pre_segment: bool,
+    /// R-22：音节分隔符样式（默认 `'`）。
+    pub syllable_separator: SyllableSeparator,
+    /// R-21：方向键在未完成拼音内移动插入光标（默认关）。
+    pub cursor_move_mode: bool,
+    /// R-12：繁体输出（简→繁转换，默认关；映射表缺失/损坏时回退简体）。
+    pub traditional_output: bool,
+    /// R-83：u 模式（笔画 / 部件拆字，默认开；glyph.bin 缺失/损坏时自动禁用且不影响全拼）。
+    pub umode_enabled: bool,
+    /// WP-08：码表型方案（五笔等）四码唯一自动上屏（默认开）。
+    pub wubi_auto_commit: bool,
+    /// WP-08：码表型方案（五笔等）候选后显示余码（默认开）。
+    pub wubi_show_remaining: bool,
 }
 
 impl Default for Options {
@@ -92,6 +119,16 @@ impl Default for Options {
             associate: true,
             emoji_suggest: true,
             clipboard_history: true,
+            auto_space_cjk_alpha: false,
+            auto_space_cjk_digit: false,
+            semicolon_select: false,
+            pre_segment: true,
+            syllable_separator: SyllableSeparator::Apostrophe,
+            cursor_move_mode: false,
+            traditional_output: false,
+            umode_enabled: true,
+            wubi_auto_commit: true,
+            wubi_show_remaining: true,
         }
     }
 }

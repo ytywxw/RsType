@@ -30,7 +30,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 export PATH="$HOME/.cargo/bin:$PATH"
 
 VERSION="${VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)}"
-[ -n "$VERSION" ] || VERSION="0.1.0"
+[ -n "$VERSION" ] || VERSION="0.2.0"
 ARCH="${ARCH:-$(dpkg --print-architecture)}"
 MULTIARCH="${MULTIARCH:-$(dpkg-architecture -a"$ARCH" -qDEB_HOST_MULTIARCH 2>/dev/null || true)}"
 if [ -z "$MULTIARCH" ]; then
@@ -60,14 +60,26 @@ command -v python3 >/dev/null || die "缺少 python3"
 # ---------------------------------------------------------------------------
 log "1/7 构建 Rust 组件（rstype-ffi / rstype-cli / rstype-config / rstype-clipboardd）"
 cd "$ROOT"
-cargo build --release -p rstype-ffi -p rstype-cli -p rstype-config -p rstype-clipboardd -p rstype-inputd
+cargo build --release -p rstype-ffi -p rstype-cli -p rstype-dict -p rstype-config -p rstype-clipboardd -p rstype-inputd
 
 # ---------------------------------------------------------------------------
 # 2) fcitx5 插件（使用带补丁的 Fcitx5Core 头文件）
 # ---------------------------------------------------------------------------
 log "2/7 构建 fcitx5 插件 librstype.so"
 ADDON_BUILD="$ROOT/.cache/build-addon-deb"
-PKG_CONFIG_PATH="$HOME/.local/lib/$MULTIARCH/pkgconfig:$ROOT/.cache/sysroot/usr/lib/$MULTIARCH/pkgconfig:${PKG_CONFIG_PATH:-}"
+ORIG_PKG_CONFIG_PATH="${PKG_CONFIG_PATH:-}"
+# addon 用 pkg-config 取 fcitx5（~/.local）与 GIO（sysroot）。目标机可能没有系统级
+# glib/libmount 开发头文件，直接使用 sysroot 的 .pc 会得到不存在的 /usr/include/...
+# 路径；这里为 sysroot .pc 生成一份把 /usr 映射到 $SYSROOT/usr 的临时副本。
+ADDON_PC="$ROOT/.cache/addon-pkgconfig"
+SYSROOT="${SYSROOT:-$ROOT/.cache/sysroot}"
+rm -rf "$ADDON_PC"
+mkdir -p "$ADDON_PC"
+for pc in "$SYSROOT/usr/lib/$MULTIARCH/pkgconfig"/*.pc "$SYSROOT/usr/share/pkgconfig"/*.pc; do
+    [ -f "$pc" ] || continue
+    sed "s|/usr|$SYSROOT/usr|g" "$pc" > "$ADDON_PC/$(basename "$pc")"
+done
+PKG_CONFIG_PATH="$HOME/.local/lib/$MULTIARCH/pkgconfig:$ADDON_PC${ORIG_PKG_CONFIG_PATH:+:$ORIG_PKG_CONFIG_PATH}"
 export PKG_CONFIG_PATH
 cmake -S "$ROOT/addon" -B "$ADDON_BUILD" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
@@ -85,9 +97,27 @@ if [ ! -d "$FCITX5_SRC/src/lib/fcitx" ]; then
     [ -f "$FCITX5_TARBALL" ] || die "找不到 fcitx5 源码 $FCITX5_SRC 与 $FCITX5_TARBALL"
     log "解压 $FCITX5_TARBALL 并应用补丁"
     tar xzf "$FCITX5_TARBALL" -C "$ROOT/.cache"
-    for p in classicui-grid classicui-menu-grab frontend-commit-flush notificationitem-menu-update classicui-dpi-dark tray-menu-clean; do
+    for p in classicui-grid classicui-menu-grab frontend-commit-flush notificationitem-menu-update classicui-dpi-dark tray-menu-clean tray-status-fallback fcitx4-handover-queue; do
         patch -d "$FCITX5_SRC" -p1 --batch < "$ROOT/patches/fcitx5-5.1.12-$p.patch"
     done
+fi
+
+# 复用旧源码缓存时补齐托盘状态动作回退补丁（无焦点上下文时仍显示完整托盘菜单）。
+if ! grep -q '常驻的 dummy 上下文' \
+        "$FCITX5_SRC/src/modules/notificationitem/dbusmenu.cpp" 2>/dev/null; then
+    pf="$ROOT/patches/fcitx5-5.1.12-tray-status-fallback.patch"
+    [ -f "$pf" ] || die "缺少补丁文件 $pf"
+    log "应用补丁 tray-status-fallback"
+    patch -d "$FCITX5_SRC" -p1 --batch < "$pf" || die "补丁 tray-status-fallback 应用失败"
+fi
+
+# 复用旧源码缓存时补齐后续新增补丁（fcitx4 兼容前端排队交接 + 地址文件重写）。
+if ! grep -q 'RequestNameFlag::Queue' \
+        "$FCITX5_SRC/src/frontend/fcitx4frontend/fcitx4frontend.cpp" 2>/dev/null; then
+    pf="$ROOT/patches/fcitx5-5.1.12-fcitx4-handover-queue.patch"
+    [ -f "$pf" ] || die "缺少补丁文件 $pf"
+    log "应用补丁 fcitx4-handover-queue"
+    patch -d "$FCITX5_SRC" -p1 --batch < "$pf" || die "补丁 fcitx4-handover-queue 应用失败"
 fi
 
 # gettext 0.19.8 的 appdata ITS 规则只匹配 *.appdata.xml，不匹配 *.metainfo.xml.in；
@@ -115,7 +145,7 @@ if [ ! -f "$FCITX5_BUILD/build.ninja" ] || [ "${RSTYPE_DEB_RECONFIGURE_FCITX5:-0
     fi
     if [ -d "$SYSROOT/usr/include" ]; then
         export PKG_CONFIG_SYSROOT_DIR="$SYSROOT"
-        export PKG_CONFIG_PATH="$SYSROOT/usr/lib/$MULTIARCH/pkgconfig:$HOME/.local/lib/$MULTIARCH/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+        export PKG_CONFIG_PATH="$SYSROOT/usr/lib/$MULTIARCH/pkgconfig:$HOME/.local/lib/$MULTIARCH/pkgconfig${ORIG_PKG_CONFIG_PATH:+:$ORIG_PKG_CONFIG_PATH}"
     fi
     cmake -S "$FCITX5_SRC" -B "$FCITX5_BUILD" -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
@@ -215,6 +245,17 @@ cp -R "$ROOT/themes/rstype" "$ROOT/themes/rstype-dark" \
     "$ROOT/themes/rstype-1x" "$ROOT/themes/rstype-dark-1x" \
     "$STAGE/usr/share/fcitx5/themes/"
 install -Dm644 "$ROOT/addon/data/rstype.svg" "$STAGE/usr/share/icons/hicolor/scalable/apps/rstype.svg"
+for sz in 16 22 24 32 48 64 128 256; do
+    install -Dm644 "$ROOT/addon/data/tray-icons/${sz}x${sz}/rstype-tray-light.png" \
+        "$STAGE/usr/share/icons/hicolor/${sz}x${sz}/apps/rstype-tray-light.png"
+    install -Dm644 "$ROOT/addon/data/tray-icons/${sz}x${sz}/rstype-tray-dark.png" \
+        "$STAGE/usr/share/icons/hicolor/${sz}x${sz}/apps/rstype-tray-dark.png"
+done
+# 兼容回退：无 mask 的 evenodd 镂空 SVG（旧面板缓存 scalable/apps 路径或缺少 PNG 时也能正确显示）
+for n in light dark; do
+    install -Dm644 "$ROOT/addon/data/tray-src/rstype-tray-${n}.svg" \
+        "$STAGE/usr/share/icons/hicolor/scalable/apps/rstype-tray-${n}.svg"
+done
 if [ -f "$ROOT/assets/logo/rstype-logo-128.png" ]; then
     install -Dm644 "$ROOT/assets/logo/rstype-logo-128.png" "$STAGE/usr/share/icons/hicolor/128x128/apps/rstype.png"
 fi
@@ -229,6 +270,39 @@ if [ ! -f "$ROOT/data/lexicon.bin.topwords" ]; then
     "$ROOT/target/release/rstype-cli" --lexicon "$ROOT/data/lexicon.bin" top-words
 fi
 install -Dm644 "$ROOT/data/lexicon.bin.topwords" "$STAGE/usr/share/rstype/lexicon.bin.topwords"
+if [ ! -f "$ROOT/data/trad.bin" ]; then
+    log "构建繁体映射表 trad.bin"
+    "$ROOT/scripts/fetch-opencc.sh"
+    "$ROOT/target/release/rstype-dict" build-trad --dict-dir "$ROOT/.cache/opencc/dictionary" --out "$ROOT/data/trad.bin"
+fi
+install -Dm644 "$ROOT/data/trad.bin" "$STAGE/usr/share/rstype/trad.bin"
+if [ ! -f "$ROOT/data/glyph.bin" ]; then
+    log "构建 u 模式字库 glyph.bin"
+    "$ROOT/scripts/fetch-glyph-data.sh"
+    "$ROOT/target/release/rstype-dict" build-glyph --data-dir "$ROOT/.cache/glyph" --out "$ROOT/data/glyph.bin"
+fi
+install -Dm644 "$ROOT/data/glyph.bin" "$STAGE/usr/share/rstype/glyph.bin"
+if ! ls "$ROOT"/data/schemes/*.scheme >/dev/null 2>&1; then
+    log "构建输入方案数据 schemes/*.scheme"
+    "$ROOT/target/release/rstype-dict" build-scheme --dir "$ROOT/data/schemes" --out "$ROOT/data/schemes"
+fi
+if [ ! -f "$ROOT/data/schemes/wubi86.scheme" ] || [ ! -f "$ROOT/data/schemes/wubi98.scheme" ]; then
+    log "获取并构建五笔 86 / 98 码表方案"
+    "$ROOT/scripts/fetch-wubi.sh"
+    if [ ! -f "$ROOT/data/schemes/wubi86.scheme" ]; then
+        "$ROOT/target/release/rstype-dict" build-wubi \
+            --dict "$ROOT/.cache/wubi/wubi86.dict.yaml" --id wubi86 --name 五笔86 \
+            --out "$ROOT/data/schemes/wubi86.scheme"
+    fi
+    if [ ! -f "$ROOT/data/schemes/wubi98.scheme" ]; then
+        "$ROOT/target/release/rstype-dict" build-wubi \
+            --dict "$ROOT/.cache/wubi98/wubi98.dict.yaml" --id wubi98 --name 五笔98 \
+            --out "$ROOT/data/schemes/wubi98.scheme"
+    fi
+fi
+for f in "$ROOT"/data/schemes/*.scheme; do
+    install -Dm644 "$f" "$STAGE/usr/share/rstype/schemes/$(basename "$f")"
+done
 
 # 系统默认配置与桌面启动器
 install -Dm644 "$ROOT/packaging/deb/profile" "$STAGE/etc/xdg/fcitx5/profile"
@@ -254,6 +328,9 @@ install -m644 "$ROOT/LICENSE" "$STAGE/usr/share/doc/rstype/LICENSE"
 install -m644 "$ROOT/LICENSE-APACHE" "$STAGE/usr/share/doc/rstype/LICENSE-APACHE"
 install -m644 "$ROOT/THIRD_PARTY_NOTICES.md" "$STAGE/usr/share/doc/rstype/THIRD_PARTY_NOTICES.md"
 install -m644 "$ROOT/packaging/deb/copyright" "$STAGE/usr/share/doc/rstype/copyright"
+mkdir -p "$STAGE/usr/share/doc/rstype/licenses"
+install -m644 "$ROOT"/packaging/deb/licenses/*.txt "$STAGE/usr/share/doc/rstype/licenses/"
+install -m644 "$ROOT/packaging/deb/licenses/README.md" "$STAGE/usr/share/doc/rstype/licenses/README.md"
 install -m644 "$ROOT/README.md" "$STAGE/usr/share/doc/rstype/README.md"
 install -m644 "$ROOT/docs/快捷键.md" "$STAGE/usr/share/doc/rstype/快捷键.md"
 

@@ -1,6 +1,6 @@
 //! 软件更新：清单解析、版本比较、自动检查状态与频率控制、校验和。
 //!
-//! 更新源返回一个扁平 JSON 清单（`update.json`），字段：
+//! 更新接口返回一个扁平 JSON 清单（`update.json`），字段：
 //! `version`（如 "0.2.0"）、`url`（安装包/发布页地址）、`sha256`（安装包 SHA256）、
 //! `notes`（可选）、`published_at`（可选）、`arch`（可选，默认 amd64）、`channel`（可选）。
 //!
@@ -22,8 +22,8 @@ pub const AUTO_RETRY_INTERVAL_SECS: u64 = 3600;
 /// 禁用自动检查的环境变量（与常见输入法习惯保持一致）。
 pub const NO_UPDATE_CHECK_ENV: &str = "RSTYPE_NO_UPDATE_CHECK";
 
-/// 内置更新源仓库（GitHub `owner/repo`）。正式发布后从这里分隔出的 Releases 获取最新更新清单，
-/// 所有用户默认从该仓库 Releases 的最新更新清单检查更新，无需自行配置。
+/// 内置更新清单仓库（GitHub `owner/repo`）。正式发布后从该仓库 Releases 获取最新更新清单，
+/// 所有用户默认使用该地址检查更新，无需自行配置。
 /// 也可在构建时用环境变量 `RSTYPE_UPDATE_REPO` 覆盖。
 pub const DEFAULT_UPDATE_REPO: &str = "ytywxw/RsType";
 
@@ -37,7 +37,7 @@ pub fn github_update_url(repo: &str, arch: &str) -> String {
     format!("https://github.com/{repo}/releases/latest/download/update-{arch}.json")
 }
 
-/// 内置默认更新源地址（无需用户配置）。尚未配置仓库时返回空串。
+/// 内置默认更新清单地址（无需用户配置）。尚未配置仓库时返回空串。
 pub fn default_update_url(arch: &str) -> String {
     let repo = option_env!("RSTYPE_UPDATE_REPO")
         .map(|s| s.trim())

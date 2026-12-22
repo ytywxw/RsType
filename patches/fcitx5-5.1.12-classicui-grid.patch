@@ -25,7 +25,7 @@
  
 --- a/src/ui/classic/inputwindow.h
 +++ b/src/ui/classic/inputwindow.h
-@@ -80,18 +80,24 @@
+@@ -80,18 +80,25 @@
      void setFontDPI(int dpi);
      void resizeCandidates(size_t n);
      void appendText(std::string &s, PangoAttrList *attrList,
@@ -48,21 +48,22 @@
 +                                  bool dim = false);
      int highlight() const;
  
-+    // 展开网格每个候选的宽度槽位（1 槽 = 0.1 个汉字宽，由候选列表提供，
-+    // 与当前页候选一一对应；每行按 220 槽预算流式排布，不再固定列数）
++    // 展开网格：固定 6 列等宽网格（由候选列表提供列数，默认 6），
++    // 每个候选按引擎给出的跨列数占 1..gridColumns 个相邻列，上下行列对齐。
 +    std::vector<int> gridSpans_;
++    int gridColumns_ = 6;
      ClassicUI *parent_;
      GObjectUniquePtr<PangoFontMap> fontMap_;
      double fontMapDefaultDPI_ = 96.0;
-@@ -117,6 +123,27 @@
+@@ -117,6 +124,27 @@
      int hoverIndex_ = -1;
  
  private:
 +    struct GridCell {
 +        int row = 0;
-+        // 行内起始槽位（1 槽 = 0.1 个汉字宽）
++        // 行内起始列（0..gridColumns-1）
 +        int col = 0;
-+        // 宽度槽位
++        // 跨越的列数（1..gridColumns）
 +        int span = 1;
 +    };
 +    struct GridLayoutInfo {
@@ -84,7 +85,16 @@
  
 --- a/src/ui/classic/inputwindow.cpp
 +++ b/src/ui/classic/inputwindow.cpp
-@@ -134,7 +134,7 @@
+@@ -35,6 +35,8 @@
+ #include "fcitx/misc_p.h"
+ #include "fcitx/text.h"
+ #include "fcitx/userinterface.h"
++#include "fcitx-utils/key.h"
++#include "fcitx-utils/keysym.h"
+ #include "classicui.h"
+ #include "common.h"
+ #include "theme.h"
+@@ -134,7 +136,7 @@
  }
  
  void InputWindow::insertAttr(PangoAttrList *attrList, TextFormatFlags format,
@@ -93,7 +103,7 @@
      if (format & TextFormatFlag::Underline) {
          auto *attr = pango_attr_underline_new(PANGO_UNDERLINE_SINGLE);
          attr->start_index = start;
-@@ -164,6 +164,10 @@
+@@ -164,6 +166,10 @@
              ? parent_->theme().inputPanelHighlightText()
              : (highlight ? parent_->theme().inputPanelHighlightCandidateText()
                           : parent_->theme().inputPanelText());
@@ -104,7 +114,7 @@
      const auto scale = std::numeric_limits<uint16_t>::max();
      auto *attr = pango_attr_foreground_new(
          color.redF() * scale, color.greenF() * scale, color.blueF() * scale);
-@@ -200,7 +204,7 @@
+@@ -200,7 +206,7 @@
  
  void InputWindow::appendText(std::string &s, PangoAttrList *attrList,
                               PangoAttrList *highlightAttrList,
@@ -113,7 +123,7 @@
      for (size_t i = 0, e = text.size(); i < e; i++) {
          auto start = s.size();
          s.append(text.stringAt(i));
-@@ -209,9 +213,10 @@
+@@ -209,9 +215,10 @@
              continue;
          }
          const auto format = text.formatAt(i);
@@ -126,7 +136,7 @@
          }
      }
  }
-@@ -229,7 +234,7 @@
+@@ -229,7 +236,7 @@
  
  void InputWindow::setTextToMultilineLayout(InputContext *inputContext,
                                             MultilineLayout &layout,
@@ -135,7 +145,7 @@
      auto lines = text.splitByLine();
      layout.lines_.clear();
      layout.attrLists_.clear();
-@@ -241,14 +246,14 @@
+@@ -241,14 +248,14 @@
          layout.highlightAttrLists_.emplace_back();
          setTextToLayout(inputContext, layout.lines_.back().get(),
                          &layout.attrLists_.back(),
@@ -152,7 +162,7 @@
      auto *newAttrList = pango_attr_list_new();
      if (attrList) {
          // PangoAttrList does not have "clear()". So when we set new text,
-@@ -263,7 +268,7 @@
+@@ -263,7 +270,7 @@
      }
      std::string line;
      for (const auto &text : texts) {
@@ -161,7 +171,7 @@
      }
  
      const auto *entry = parent_->instance()->inputMethodEntry(inputContext);
-@@ -325,7 +330,7 @@
+@@ -325,7 +332,7 @@
  
      auto auxDown = instance->outputFilter(inputContext, inputPanel.auxDown());
      setTextToLayout(inputContext, lowerLayout_.get(), nullptr, nullptr,
@@ -170,15 +180,17 @@
  
      if (auto candidateList = inputPanel.candidateList()) {
          // Count non-placeholder candidates.
-@@ -342,6 +347,7 @@
+@@ -342,6 +349,9 @@
  
          candidateIndex_ = -1;
          int localIndex = 0;
++        const int gridCols = candidateList->gridColumns();
++        gridColumns_ = gridCols > 0 ? gridCols : 6;
 +        gridSpans_.clear();
          for (int i = 0, e = candidateList->size(); i < e; i++) {
              const auto &candidate = candidateList->candidate(i);
              // Skip placeholder.
-@@ -353,13 +359,15 @@
+@@ -353,13 +363,15 @@
                  candidateIndex_ = localIndex;
              }
  
@@ -195,7 +207,7 @@
              auto candidateText = instance->outputFilter(
                  inputContext, candidate.textWithComment());
              setTextToMultilineLayout(
-@@ -376,6 +384,7 @@
+@@ -376,6 +388,7 @@
              hasNext_ = false;
          }
      } else {
@@ -203,7 +215,7 @@
          nCandidates_ = 0;
          candidateIndex_ = -1;
          hasPrev_ = false;
-@@ -397,6 +406,92 @@
+@@ -397,6 +410,87 @@
      return {width, height};
  }
  
@@ -211,19 +223,17 @@
 +InputWindow::computeHorizontalLayout(int fontHeight, int extraW,
 +                                     bool withArrows) {
 +    HorizontalLayoutInfo info;
-+    // 普通横排候选条与展开网格使用同一固定总宽，候选数量/长度变化都不会改变面板宽度。
-+    info.fixedTotal = 22 * fontHeight;
++    const int maxTotal = 22 * fontHeight;
 +    int arrowW = 0;
 +    if (withArrows) {
 +        auto &theme = parent_->theme();
-+        const auto &prev = theme.loadAction(*theme.inputPanel->prev);
++        // 候选条右侧用向下箭头提示可按 ↓ 展开候选网格（替代原先的左右翻页箭头）
 +        const auto &next = theme.loadAction(*theme.inputPanel->next);
-+        if (prev.valid() && next.valid()) {
-+            arrowW = prev.width() + next.width();
++        if (next.valid()) {
++            arrowW = next.width();
 +        }
 +    }
 +    info.arrowReserve = arrowW;
-+    const int avail = std::max(0, info.fixedTotal - arrowW);
 +    int natural = 0;
 +    for (size_t i = 0; i < nCandidates_; i++) {
 +        int lw = labelLayouts_[i].characterCount() ? labelLayouts_[i].width() : 0;
@@ -232,44 +242,41 @@
 +                     : 0;
 +        natural += lw + cw + extraW;
 +    }
-+    if (nCandidates_ == 1) {
-+        // 单候选也保持固定总宽，避免候选数量变化时面板忽宽忽窄；
-+        // 仅当极长候选超出固定宽度时按内容加宽，保证文字不被裁切。
-+        info.fixedTotal = std::max(info.fixedTotal, natural + arrowW);
-+        return info;
++    // 候选条宽度随候选内容自适应：候选少时按自然宽度收缩，不再撑满整条而留出大片空白；
++    // 多候选时上限与引擎单页宽度预算一致（约 22 个行高），长候选/单候选允许按内容加宽。
++    int total = natural + arrowW;
++    if (nCandidates_ > 1 && total > maxTotal) {
++        total = maxTotal;
 +    }
-+    if (nCandidates_ > 0) {
-+        int extra = avail - natural;
-+        // 固定宽度内把剩余空间平均分给所有候选，使候选从左到右均匀铺满整条面板。
-+        info.extraGap =
-+            extra > 0 ? extra / static_cast<int>(nCandidates_) : 0;
-+    }
++    info.fixedTotal = std::max(total, 1);
++    info.extraGap = 0;
 +    return info;
 +}
 +
 +InputWindow::GridLayoutInfo
-+InputWindow::computeGridLayout(int fontHeight, int extraW) const {
++InputWindow::computeGridLayout(int fontHeight, int extraH) const {
 +    GridLayoutInfo info;
 +    if (nCandidates_ == 0) {
 +        return info;
 +    }
-+    // 展开面板与普通候选条共用固定总宽（约 22 个行高像素）。
-+    // 候选按宽度槽位（1 槽 = 0.1 个汉字宽，由引擎按文本长度估算）流式铺满每行，
-+    // 不再固定 6 列：短候选（单字）一行能排约 10 个，长词/长句一行只排 2–4 个。
++    // 展开面板固定 6 列等宽网格（简约风格）：普通候选条按内容自适应（见
++    // computeHorizontalLayout）。每行 6 个等宽格子、上下行列对齐；候选按引擎给出的
++    // 跨列数占 1..cols 个相邻格，放不下自动换行。长候选占多个相邻格，超出一整行时
++    // 占满整行并由适配层按行宽截断。
 +    const int fixedTotal = 22 * fontHeight;
-+    constexpr int kRowSlots = 216; // 与引擎 GRID_ROW_SLOTS 保持一致（单字一行最多 9 个）
++    const int cols = std::max(1, gridColumns_);
 +    info.cells.resize(nCandidates_);
 +    int curRow = 0;
-+    int usedSlots = 0;
++    int usedCols = 0;
 +    for (size_t i = 0; i < nCandidates_; i++) {
-+        int span = i < gridSpans_.size() ? gridSpans_[i] : 10;
-+        span = std::clamp(span, 1, kRowSlots);
-+        if (usedSlots + span > kRowSlots && usedSlots > 0) {
++        int span = i < gridSpans_.size() ? gridSpans_[i] : 1;
++        span = std::clamp(span, 1, cols);
++        if (usedCols + span > cols && usedCols > 0) {
 +            curRow++;
-+            usedSlots = 0;
++            usedCols = 0;
 +        }
-+        info.cells[i] = {curRow, usedSlots, span};
-+        usedSlots += span;
++        info.cells[i] = {curRow, usedCols, span};
++        usedCols += span;
 +    }
 +    const size_t rowCount = static_cast<size_t>(curRow + 1);
 +    info.rowHeights.assign(rowCount, 0);
@@ -282,7 +289,7 @@
 +                     : 0;
 +        int itemH = std::max({fontHeight, lh, ch});
 +        info.rowHeights[info.cells[i].row] =
-+            std::max(info.rowHeights[info.cells[i].row], itemH + extraW);
++            std::max(info.rowHeights[info.cells[i].row], itemH + extraH);
 +    }
 +    info.wholeW = static_cast<size_t>(fixedTotal);
 +    size_t totalH = 0;
@@ -296,7 +303,7 @@
  std::pair<unsigned int, unsigned int> InputWindow::sizeHint() {
      auto &theme = parent_->theme();
      auto *fontDesc =
-@@ -437,7 +532,8 @@
+@@ -437,7 +531,8 @@
      }
      if (pango_layout_get_character_count(lowerLayout_.get())) {
          pango_layout_get_pixel_size(lowerLayout_.get(), &w, &h);
@@ -306,7 +313,7 @@
          updateIfLarger(width, w + extraW);
      }
  
-@@ -447,9 +543,12 @@
+@@ -447,9 +542,12 @@
      } else if (layoutHint_ == CandidateLayoutHint::Horizontal) {
          vertical = false;
      }
@@ -319,7 +326,7 @@
      for (size_t i = 0; i < nCandidates_; i++) {
          size_t candidateW = 0;
          size_t candidateH = 0;
-@@ -467,14 +566,25 @@
+@@ -467,14 +565,25 @@
          }
          candidateW += extraW;
  
@@ -331,7 +338,7 @@
              updateIfLarger(wholeW, candidateW);
          } else {
 -            wholeW += candidateW;
-+            // 横排候选条由 computeHorizontalLayout() 固定总宽并均分候选间距
++            // 横排候选条由 computeHorizontalLayout() 按内容自适应宽度
              updateIfLarger(wholeH, candidateH);
          }
      }
@@ -341,13 +348,13 @@
 +        wholeH = gridLayout.wholeH;
 +    } else if (horizontal && nCandidates_ > 0) {
 +        auto hLayout = computeHorizontalLayout(
-+            fontHeight, static_cast<int>(extraW), hasPrev_ || hasNext_);
++            fontHeight, static_cast<int>(extraW), nCandidates_ > 1);
 +        wholeW = static_cast<size_t>(hLayout.fixedTotal);
 +    }
      updateIfLarger(width, wholeW);
      candidatesHeight_ = wholeH;
      height += wholeH;
-@@ -482,7 +592,7 @@
+@@ -482,7 +591,7 @@
      width += *margin.marginLeft + *margin.marginRight;
      height += *margin.marginTop + *margin.marginBottom;
  
@@ -356,7 +363,7 @@
          const auto &prev = theme.loadAction(*theme.inputPanel->prev);
          const auto &next = theme.loadAction(*theme.inputPanel->next);
          if (prev.valid() && next.valid()) {
-@@ -546,8 +656,8 @@
+@@ -546,8 +655,8 @@
      if (pango_layout_get_character_count(lowerLayout_.get())) {
          renderLayout(cr, lowerLayout_.get(), *textMargin.marginLeft,
                       *textMargin.marginTop + currentHeight);
@@ -367,7 +374,7 @@
      }
  
      bool vertical = parent_->config().verticalCandidateList.value();
-@@ -561,6 +671,56 @@
+@@ -561,6 +670,38 @@
      candidateRegions_.reserve(nCandidates_);
      size_t wholeW = 0;
      size_t wholeH = 0;
@@ -376,13 +383,13 @@
 +    HorizontalLayoutInfo hLayout;
 +    if (horizontal && nCandidates_ > 0) {
 +        hLayout = computeHorizontalLayout(fontHeight, static_cast<int>(extraW),
-+                                          hasPrev_ || hasNext_);
++                                          nCandidates_ > 1);
 +    }
 +    GridLayoutInfo gridLayout;
 +    std::vector<int> gridRowY;
-+    std::vector<int> gridRowGap;
-+    std::vector<int> gridRowUsedX;
 +    int gridLabelW = 0;
++    int gridCols = 1;
++    int gridInnerW = 1;
 +    if (grid) {
 +        for (size_t i = 0; i < nCandidates_; i++) {
 +            if (labelLayouts_[i].characterCount()) {
@@ -392,39 +399,21 @@
 +        gridLayout = computeGridLayout(fontHeight, static_cast<int>(extraH));
 +        wholeW = gridLayout.wholeW;
 +        wholeH = gridLayout.wholeH;
++        gridCols = std::max(1, gridColumns_);
++        gridInnerW = std::max(
++            1, static_cast<int>(wholeW) - *textMargin.marginLeft -
++                   *textMargin.marginRight);
 +        gridRowY.resize(gridLayout.rowHeights.size(), 0);
-+        gridRowGap.assign(gridLayout.rowHeights.size(), 0);
-+        gridRowUsedX.assign(gridLayout.rowHeights.size(), 0);
 +        int acc = static_cast<int>(currentHeight);
 +        for (size_t r = 0; r < gridLayout.rowHeights.size(); r++) {
 +            gridRowY[r] = acc;
 +            acc += gridLayout.rowHeights[r];
 +        }
-+        // 每行按自然宽度（统一序号宽 + 候选文本宽 + 间距）从左到右排列，
-+        // 把该行剩余宽度平均分给行内候选，与普通候选条风格一致。
-+        std::vector<int> rowNatural(gridLayout.rowHeights.size(), 0);
-+        std::vector<int> rowCount(gridLayout.rowHeights.size(), 0);
-+        for (size_t i = 0; i < nCandidates_; i++) {
-+            const auto &cell = gridLayout.cells[i];
-+            int cw = gridLabelW +
-+                     (candidateLayouts_[i].characterCount()
-+                          ? candidateLayouts_[i].width()
-+                          : 0) +
-+                     static_cast<int>(extraW);
-+            rowNatural[cell.row] += cw;
-+            rowCount[cell.row]++;
-+        }
-+        const int gridTotalW = static_cast<int>(wholeW);
-+        for (size_t r = 0; r < rowNatural.size(); r++) {
-+            int extra = gridTotalW - rowNatural[r];
-+            gridRowGap[r] =
-+                rowCount[r] > 0 && extra > 0 ? extra / rowCount[r] : 0;
-+        }
 +    }
  
      // size of text = textMargin + actual text size.
      // HighLight = HighLight margin + TEXT.
-@@ -569,7 +729,21 @@
+@@ -569,7 +710,17 @@
      for (size_t i = 0; i < nCandidates_; i++) {
          int x;
          int y;
@@ -433,21 +422,17 @@
 +        int gridRowH = 0;
 +        if (grid) {
 +            const auto &cell = gridLayout.cells[i];
-+            int itemW = gridLabelW +
-+                        (candidateLayouts_[i].characterCount()
-+                             ? candidateLayouts_[i].width()
-+                             : 0) +
-+                        static_cast<int>(extraW) + gridRowGap[cell.row];
-+            gridSpanW = std::max(1, itemW);
-+            x = gridRowUsedX[cell.row];
-+            gridRowUsedX[cell.row] += itemW;
++            const int x0 = cell.col * gridInnerW / gridCols;
++            const int x1 = (cell.col + cell.span) * gridInnerW / gridCols;
++            gridSpanW = std::max(1, x1 - x0);
++            x = x0;
 +            y = gridRowY[cell.row];
 +            gridRowH = gridLayout.rowHeights[cell.row];
 +        } else if (vertical) {
              x = 0;
              y = currentHeight + wholeH;
          } else {
-@@ -590,13 +764,18 @@
+@@ -590,13 +741,18 @@
              candidateW = candidateLayouts_[i].width();
              candidateH = fontHeight * candidateLayouts_[i].size();
          }
@@ -468,7 +453,7 @@
          }
          const auto &highlightMargin = *theme.inputPanel->highlight->margin;
          const auto &clickMargin = *theme.inputPanel->highlight->clickMargin;
-@@ -622,17 +801,24 @@
+@@ -622,17 +778,24 @@
              highlight = true;
          }
          Rect candidateRegion;
@@ -504,16 +489,84 @@
          candidateRegions_.push_back(candidateRegion);
          if (labelLayouts_[i].characterCount()) {
              labelLayouts_[i].render(cr, x, y, fontHeight, highlight);
-@@ -646,7 +832,7 @@
+@@ -646,7 +809,7 @@
  
      prevRegion_ = Rect();
      nextRegion_ = Rect();
 -    if (nCandidates_ && (hasPrev_ || hasNext_)) {
-+    if (!grid && nCandidates_ && (hasPrev_ || hasNext_)) {
++    if (!grid && vertical && nCandidates_ && (hasPrev_ || hasNext_)) {
          const auto &prev = theme.loadAction(*theme.inputPanel->prev);
          const auto &next = theme.loadAction(*theme.inputPanel->next);
          if (prev.valid() && next.valid()) {
-@@ -817,14 +1003,7 @@
+@@ -722,6 +885,47 @@
+             cairo_restore(cr);
+         }
+     }
++    if (!grid && !vertical && nCandidates_ > 1) {
++        const auto &next = theme.loadAction(*theme.inputPanel->next);
++        if (next.valid()) {
++            // 单向下箭头提示「按 ↓ 可展开全部候选」；点击等同按 ↓
++            int hintY = 0;
++            switch (*theme.inputPanel->buttonAlignment) {
++            case PageButtonAlignment::Top:
++                hintY = *margin.marginTop;
++                break;
++            case PageButtonAlignment::FirstCandidate:
++                hintY = candidateRegions_.front().top() +
++                        (candidateRegions_.front().height() - next.height()) / 2.0;
++                break;
++            case PageButtonAlignment::LastCandidate:
++                hintY = candidateRegions_.back().top() +
++                        (candidateRegions_.back().height() - next.height()) / 2.0;
++                break;
++            case PageButtonAlignment::Bottom:
++                hintY = height - *margin.marginBottom - next.height();
++                break;
++            case PageButtonAlignment::Center:
++            default:
++                hintY = *margin.marginTop + (height - *margin.marginTop -
++                                             *margin.marginBottom - next.height()) / 2.0;
++                break;
++            }
++            Rect iconRect;
++            iconRect.setPosition(width - *margin.marginRight - next.width(), hintY);
++            iconRect.setSize(next.width(), next.height());
++            nextRegion_ = iconRect;
++            shrink(nextRegion_, *theme.inputPanel->next->clickMargin);
++            const double alpha = nextHovered_ ? 0.85 : 0.55;
++            cairo_save(cr);
++            cairo_translate(cr, iconRect.left() + next.width() / 2.0,
++                            iconRect.top() + next.height() / 2.0);
++            cairo_rotate(cr, 1.5707963267948966); // 右箭头旋转 90° → 向下箭头
++            cairo_translate(cr, -next.width() / 2.0, -next.height() / 2.0);
++            theme.paint(cr, *theme.inputPanel->next, alpha);
++            cairo_restore(cr);
++        }
++    }
+ }
+ 
+ void InputWindow::click(int x, int y) {
+@@ -733,6 +937,19 @@
+     if (!candidateList) {
+         return;
+     }
++    bool vertical = parent_->config().verticalCandidateList.value();
++    if (layoutHint_ == CandidateLayoutHint::Vertical) {
++        vertical = true;
++    } else if (layoutHint_ == CandidateLayoutHint::Horizontal) {
++        vertical = false;
++    }
++    if (!vertical && nextRegion_.contains(x, y)) {
++        // 点击候选条右侧展开提示：模拟按 ↓，由引擎决定是否展开网格
++        Key downKey(FcitxKey_Down, KeyStates{});
++        KeyEvent keyEvent(inputContext, downKey);
++        inputContext->keyEvent(keyEvent);
++        return;
++    }
+     if (auto *pageable = candidateList->toPageable()) {
+         if (pageable->hasPrev() && prevRegion_.contains(x, y)) {
+             pageable->prev();
+@@ -817,14 +1034,7 @@
      prevHovered = prevRegion_.contains(x, y);
      if (!prevHovered) {
          nextHovered = nextRegion_.contains(x, y);

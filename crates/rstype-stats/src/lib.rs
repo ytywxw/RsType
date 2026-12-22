@@ -84,7 +84,8 @@ impl StatsStore {
             use std::io::Write;
             let mut f = fs::File::create(&tmp)?;
             f.write_all(day.to_json().as_bytes())?;
-            f.sync_all()?;
+            // 统计在按键热路径上每 30 秒自动落盘一次，不做 fsync 避免偶发按键卡顿；
+            // 原子 rename 保证文件内容完整。
         }
         fs::rename(&tmp, &path)?;
         Ok(self.prune(&day.date).unwrap_or(0))
@@ -177,6 +178,98 @@ impl StatsStore {
         out.sort_by(|a, b| a.date.cmp(&b.date));
         out
     }
+
+    /// 只读汇总：今日统计、连续使用天数、累计与最近 7 个有记录的日期（供设置页/CLI 使用）。
+    pub fn summary(&self) -> StatsSummary {
+        self.summary_for(&datetime::now_date_string())
+    }
+
+    /// 指定基准日期的汇总（测试与离线查看用）。
+    pub fn summary_for(&self, today: &str) -> StatsSummary {
+        let days = self.list_days();
+        let today_day = self.load_day(today);
+        let mut total_keys = 0u64;
+        let mut committed_chars = 0u64;
+        let mut active_seconds = 0u64;
+        let mut active_dates = std::collections::HashSet::new();
+        for d in &days {
+            total_keys = total_keys.saturating_add(d.total_keys);
+            committed_chars = committed_chars.saturating_add(d.committed_chars);
+            active_seconds = active_seconds.saturating_add(d.active_seconds);
+            if d.total_keys > 0 || d.committed_chars > 0 || d.active_seconds > 0 {
+                if let Some(n) = date_to_days(&d.date) {
+                    active_dates.insert(n);
+                }
+            }
+        }
+        let mut streak_days = 0u32;
+        if let Some(today_n) = date_to_days(today) {
+            // 今天尚无活动时从昨天起算，避免一天未结束就显示连续天数归零
+            let mut anchor = if today_day.total_keys > 0
+                || today_day.committed_chars > 0
+                || today_day.active_seconds > 0
+            {
+                today_n
+            } else {
+                today_n - 1
+            };
+            while active_dates.contains(&anchor) {
+                streak_days = streak_days.saturating_add(1);
+                anchor -= 1;
+            }
+        }
+        let today_cpm = today_day.chars_per_minute();
+        let recent: Vec<StatsDay> = days.iter().rev().take(7).rev().cloned().collect();
+        StatsSummary {
+            today: today_day,
+            today_cpm,
+            tracked_days: days.len() as u32,
+            total_keys,
+            committed_chars,
+            active_seconds,
+            streak_days,
+            recent,
+        }
+    }
+}
+
+/// 统计只读汇总（字段封闭：只含计数与日期，不含任何内容）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatsSummary {
+    pub today: StatsDay,
+    pub today_cpm: u64,
+    pub tracked_days: u32,
+    pub total_keys: u64,
+    pub committed_chars: u64,
+    pub active_seconds: u64,
+    pub streak_days: u32,
+    /// 最近最多 7 个有记录的日期（升序）。
+    pub recent: Vec<StatsDay>,
+}
+
+impl StatsSummary {
+    /// 可人工审计的 JSON（不包含任何内容字段）。
+    pub fn to_json(&self) -> String {
+        let mut s = String::from("{\"today\":");
+        s.push_str(self.today.to_json().trim_end());
+        s.push_str(&format!(
+            ",\"today_cpm\":{},\"tracked_days\":{},\"total_keys\":{},\"committed_chars\":{},\"active_seconds\":{},\"streak_days\":{},\"recent\":[",
+            self.today_cpm,
+            self.tracked_days,
+            self.total_keys,
+            self.committed_chars,
+            self.active_seconds,
+            self.streak_days
+        ));
+        for (i, day) in self.recent.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push_str(day.to_json().trim_end());
+        }
+        s.push_str("]}\n");
+        s
+    }
 }
 
 #[cfg(test)]
@@ -244,6 +337,51 @@ mod tests {
         let removed = store.save_day(&StatsDay::new("2026-12-19")).unwrap();
         assert_eq!(removed, 1);
         assert_eq!(store.list_days().len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn summary_counts_streak_recent_and_closed_fields() {
+        let dir = temp_dir("summary");
+        let store = StatsStore::new(dir.clone(), 365);
+        for (date, keys, chars, secs) in [
+            ("2026-12-16", 1u64, 0u64, 0u64),
+            ("2026-12-17", 0, 0, 0),
+            ("2026-12-18", 10, 4, 6),
+            ("2026-12-19", 20, 8, 12),
+            ("2026-12-20", 30, 12, 18),
+        ] {
+            let mut d = StatsDay::new(date);
+            for _ in 0..keys {
+                d.record_key(0x61);
+            }
+            d.record_committed_chars(chars);
+            d.record_active_seconds(secs);
+            store.save_day(&d).unwrap();
+        }
+        let s = store.summary_for("2026-12-20");
+        assert_eq!(s.today.date, "2026-12-20");
+        assert_eq!(s.tracked_days, 5);
+        assert_eq!(s.total_keys, 61);
+        assert_eq!(s.committed_chars, 24);
+        assert_eq!(s.active_seconds, 36);
+        assert_eq!(s.today_cpm, 40); // 12*60/18
+        // 连续天数：16 号有活动但 17 号中断，18-20 连续 3 天
+        assert_eq!(s.streak_days, 3);
+        assert_eq!(s.recent.len(), 5);
+        assert_eq!(s.recent.last().unwrap().date, "2026-12-20");
+        // 今天尚无活动时从昨天起算：仍显示 3 天
+        let next_day = store.summary_for("2026-12-21");
+        assert_eq!(next_day.streak_days, 3);
+        assert_eq!(next_day.today.total_keys, 0);
+        // JSON 字段封闭：只有计数/日期字段，不含任何内容字段
+        let json = s.to_json();
+        for bad in ["text", "content", "candidate", "app", "sequence", "input"] {
+            assert!(!json.contains(&format!("\"{bad}\"")), "汇总 JSON 不应含字段 {bad}");
+        }
+        for good in ["\"today\"", "\"today_cpm\":40", "\"tracked_days\":5", "\"streak_days\":3", "\"recent\":["] {
+            assert!(json.contains(good), "汇总 JSON 缺少 {good}: {json}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

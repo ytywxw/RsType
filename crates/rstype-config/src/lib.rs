@@ -14,9 +14,10 @@ use std::io;
 use std::path::Path;
 
 use rstype_core::paths;
-use rstype_core::{FuzzyOptions, Options};
+use rstype_core::{FuzzyOptions, Options, SyllableSeparator};
 
 pub mod doctor;
+pub mod env_switch;
 pub mod ime;
 pub mod update;
 
@@ -137,7 +138,30 @@ pub struct Config {
     pub theme_mode: ThemeMode,
     pub show_status_bar: bool,
     pub check_update: bool,
-    /// 可选：覆盖更新清单地址（内部/镜像调试用；默认走内置 GitHub Releases 更新源，普通用户无需配置）。
+    /// R-18 自动空格（默认关）：汉字↔字母 / 汉字↔数字分别开关。
+    pub auto_space_cjk_alpha: bool,
+    pub auto_space_cjk_digit: bool,
+    /// R-20 分号/引号选词（默认关）。
+    pub semicolon_select: bool,
+    /// R-22 预编辑按音节显示分隔符（默认开）；关闭显示原始输入。
+    pub pre_segment: bool,
+    /// R-22 音节分隔符样式（默认 Apostrophe `'`，可选 Space 空格）。
+    pub syllable_separator: SyllableSeparator,
+    /// R-21 方向键在未完成拼音内移动插入光标（默认关）。
+    pub cursor_move_mode: bool,
+    /// R-12 繁体输出（简→繁转换，默认关；映射表缺失/损坏时回退简体）。
+    pub traditional_output: bool,
+    /// R-83 u 模式（笔画 / 部件拆字，默认开；数据缺失/损坏时启用禁用且全拼正常）。
+    pub umode_enabled: bool,
+    /// WP-08 五笔等码表方案：四码唯一自动上屏（默认开）。
+    pub wubi_auto_commit: bool,
+    /// WP-08 五笔等码表方案：候选后显示余码（默认开）。
+    pub wubi_show_remaining: bool,
+    /// R-32 输入方案：`full`（默认全拼）、内置双拼方案 id
+    ///（natural / flypy / mspy / sogou / abc / ziguang / jiajia）或码表型
+    /// `wubi86`（五笔 86）/ `wubi98`（五笔 98）；数据缺失/损坏时回退 full。
+    pub scheme: String,
+    /// 可选：覆盖更新清单地址（内部/镜像调试用；默认走内置地址，普通用户无需配置）。
     pub update_url: String,
     /// 写回时原样保留的未知行（含未知分组与键）。
     extra: String,
@@ -163,6 +187,17 @@ impl Default for Config {
             theme_mode: ThemeMode::System,
             show_status_bar: true,
             check_update: true,
+            auto_space_cjk_alpha: false,
+            auto_space_cjk_digit: false,
+            semicolon_select: false,
+            pre_segment: true,
+            syllable_separator: SyllableSeparator::Apostrophe,
+            cursor_move_mode: false,
+            traditional_output: false,
+            umode_enabled: true,
+            wubi_auto_commit: true,
+            wubi_show_remaining: true,
+            scheme: "full".to_string(),
             update_url: String::new(),
             extra: String::new(),
         }
@@ -319,6 +354,30 @@ impl Config {
             }
             "ShowStatusBar" => b!(show_status_bar),
             "CheckUpdate" => b!(check_update),
+            "AutoSpaceCJKAlpha" => b!(auto_space_cjk_alpha),
+            "AutoSpaceCJKDigit" => b!(auto_space_cjk_digit),
+            "SemicolonSelect" => b!(semicolon_select),
+            "PreSegment" => b!(pre_segment),
+            "SyllableSeparator" => {
+                self.syllable_separator = match val {
+                    "Apostrophe" => SyllableSeparator::Apostrophe,
+                    "Space" => SyllableSeparator::Space,
+                    _ => d.syllable_separator,
+                };
+            }
+            "CursorMoveMode" => b!(cursor_move_mode),
+            "TraditionalOutput" => b!(traditional_output),
+            "UmodeEnabled" => b!(umode_enabled),
+            "WubiAutoCommit" => b!(wubi_auto_commit),
+            "WubiShowRemaining" => b!(wubi_show_remaining),
+            "Scheme" => {
+                let v = val.trim().to_ascii_lowercase();
+                self.scheme = if rstype_core::scheme::is_known_scheme_id(&v) {
+                    v
+                } else {
+                    d.scheme.clone()
+                };
+            }
             "UpdateUrl" => self.update_url = val.trim().to_string(),
             _ => return false,
         }
@@ -384,6 +443,23 @@ impl Config {
         ));
         s.push_str(&format!("ShowStatusBar={}\n", b(self.show_status_bar)));
         s.push_str(&format!("CheckUpdate={}\n", b(self.check_update)));
+        s.push_str(&format!("AutoSpaceCJKAlpha={}\n", b(self.auto_space_cjk_alpha)));
+        s.push_str(&format!("AutoSpaceCJKDigit={}\n", b(self.auto_space_cjk_digit)));
+        s.push_str(&format!("SemicolonSelect={}\n", b(self.semicolon_select)));
+        s.push_str(&format!("PreSegment={}\n", b(self.pre_segment)));
+        s.push_str(&format!(
+            "SyllableSeparator={}\n",
+            match self.syllable_separator {
+                SyllableSeparator::Apostrophe => "Apostrophe",
+                SyllableSeparator::Space => "Space",
+            }
+        ));
+        s.push_str(&format!("CursorMoveMode={}\n", b(self.cursor_move_mode)));
+        s.push_str(&format!("TraditionalOutput={}\n", b(self.traditional_output)));
+        s.push_str(&format!("UmodeEnabled={}\n", b(self.umode_enabled)));
+        s.push_str(&format!("WubiAutoCommit={}\n", b(self.wubi_auto_commit)));
+        s.push_str(&format!("WubiShowRemaining={}\n", b(self.wubi_show_remaining)));
+        s.push_str(&format!("Scheme={}\n", self.scheme));
         s.push_str(&format!("UpdateUrl={}\n", self.update_url));
         if !self.extra.is_empty() {
             s.push('\n');
@@ -420,6 +496,16 @@ impl Config {
             associate: self.associate,
             emoji_suggest: self.emoji_suggest,
             clipboard_history: self.clipboard_history,
+            auto_space_cjk_alpha: self.auto_space_cjk_alpha,
+            auto_space_cjk_digit: self.auto_space_cjk_digit,
+            semicolon_select: self.semicolon_select,
+            pre_segment: self.pre_segment,
+            syllable_separator: self.syllable_separator,
+            cursor_move_mode: self.cursor_move_mode,
+            traditional_output: self.traditional_output,
+            umode_enabled: self.umode_enabled,
+            wubi_auto_commit: self.wubi_auto_commit,
+            wubi_show_remaining: self.wubi_show_remaining,
             ..Options::default()
         }
     }
@@ -503,6 +589,61 @@ mod tests {
     }
 
     #[test]
+    fn auto_space_and_select_keys_default_off_and_roundtrip() {
+        let d = Config::default();
+        assert!(!d.auto_space_cjk_alpha);
+        assert!(!d.auto_space_cjk_digit);
+        assert!(!d.semicolon_select);
+        let o = d.to_options();
+        assert!(!o.auto_space_cjk_alpha);
+        assert!(!o.auto_space_cjk_digit);
+        assert!(!o.semicolon_select);
+        // 两个自动空格开关彼此独立、默认关；非法布尔回退默认（False）
+        let c = Config::parse(
+            "AutoSpaceCJKAlpha=True\nAutoSpaceCJKDigit=bad\nSemicolonSelect=True\n",
+        );
+        assert!(c.auto_space_cjk_alpha);
+        assert!(!c.auto_space_cjk_digit);
+        assert!(c.semicolon_select);
+        let o = c.to_options();
+        assert!(o.auto_space_cjk_alpha);
+        assert!(!o.auto_space_cjk_digit);
+        assert!(o.semicolon_select);
+        let back = Config::parse(&c.to_ini());
+        assert_eq!(back, c);
+    }
+
+    #[test]
+    fn preedit_cursor_options_defaults_and_roundtrip() {
+        use rstype_core::SyllableSeparator;
+        let d = Config::default();
+        assert!(d.pre_segment, "分音节默认开启");
+        assert_eq!(d.syllable_separator, SyllableSeparator::Apostrophe);
+        assert!(!d.cursor_move_mode, "方向键编辑模式默认关闭");
+        let o = d.to_options();
+        assert!(o.pre_segment);
+        assert_eq!(o.syllable_separator, SyllableSeparator::Apostrophe);
+        assert!(!o.cursor_move_mode);
+
+        let c = Config::parse(
+            "PreSegment=False\nSyllableSeparator=Space\nCursorMoveMode=True\n",
+        );
+        assert!(!c.pre_segment);
+        assert_eq!(c.syllable_separator, SyllableSeparator::Space);
+        assert!(c.cursor_move_mode);
+        let o = c.to_options();
+        assert!(!o.pre_segment);
+        assert_eq!(o.syllable_separator, SyllableSeparator::Space);
+        assert!(o.cursor_move_mode);
+        assert_eq!(Config::parse(&c.to_ini()), c);
+
+        // 非法值回退默认
+        let bad = Config::parse("SyllableSeparator=Comma\nPreSegment=yes\n");
+        assert_eq!(bad.syllable_separator, SyllableSeparator::Apostrophe);
+        assert!(bad.pre_segment);
+    }
+
+    #[test]
     fn legacy_config_migrates_readonly_and_preserves_all_keys() {
         // 独立临时 XDG 目录，不触碰真实用户配置
         let tmp = std::env::temp_dir().join(format!("rstype-config-migrate-{}", std::process::id()));
@@ -534,5 +675,99 @@ mod tests {
             None => std::env::remove_var("XDG_CONFIG_HOME"),
         }
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn traditional_option_default_and_roundtrip() {
+        let d = Config::default();
+        assert!(!d.traditional_output, "繁体输出默认关闭");
+        assert!(!d.to_options().traditional_output);
+        let ini = d.to_ini();
+        assert!(ini.contains("TraditionalOutput=False\n"));
+        let c = Config::parse("TraditionalOutput=True\n");
+        assert!(c.traditional_output);
+        assert!(c.to_options().traditional_output);
+        assert_eq!(Config::parse(&c.to_ini()), c);
+        // 非法值回退默认（关闭）
+        let bad = Config::parse("TraditionalOutput=1\n");
+        assert!(!bad.traditional_output);
+    }
+
+    #[test]
+    fn umode_option_default_and_roundtrip() {
+        let d = Config::default();
+        assert!(d.umode_enabled, "u 模式默认开启");
+        assert!(d.to_options().umode_enabled);
+        let ini = d.to_ini();
+        assert!(ini.contains("UmodeEnabled=True\n"));
+        let c = Config::parse("UmodeEnabled=False\n");
+        assert!(!c.umode_enabled);
+        assert!(!c.to_options().umode_enabled);
+        assert_eq!(Config::parse(&c.to_ini()), c);
+        // 非法值回退默认（开启）
+        let bad = Config::parse("UmodeEnabled=0\n");
+        assert!(bad.umode_enabled);
+    }
+
+    #[test]
+    fn scheme_option_default_and_roundtrip() {
+        let d = Config::default();
+        assert_eq!(d.scheme, "full", "默认全拼");
+        assert!(d.to_ini().contains("Scheme=full\n"));
+        for id in ["natural", "flypy", "mspy", "sogou", "abc", "ziguang", "jiajia", "wubi86", "wubi98"] {
+            let c = Config::parse(&format!("Scheme={id}\n"));
+            assert_eq!(c.scheme, id);
+            assert_eq!(Config::parse(&c.to_ini()), c);
+        }
+        // 大小写归一 + 非法/未知值回退默认（full）
+        assert_eq!(Config::parse("Scheme=NATURAL\n").scheme, "natural");
+        assert_eq!(Config::parse("Scheme=WUBI86\n").scheme, "wubi86");
+        assert_eq!(Config::parse("Scheme=wubi98\n").scheme, "wubi98");
+        assert_eq!(Config::parse("Scheme=WUBI98\n").scheme, "wubi98");
+        assert_eq!(Config::parse("Scheme=unknown\n").scheme, "full");
+        assert_eq!(Config::parse("Scheme=\n").scheme, "full");
+    }
+
+    #[test]
+    fn wubi_rule_options_default_on_and_roundtrip() {
+        let d = Config::default();
+        assert!(d.wubi_auto_commit, "四码唯一自动上屏默认开");
+        assert!(d.wubi_show_remaining, "余码提示默认开");
+        let o = d.to_options();
+        assert!(o.wubi_auto_commit);
+        assert!(o.wubi_show_remaining);
+        let ini = d.to_ini();
+        assert!(ini.contains("WubiAutoCommit=True\n"));
+        assert!(ini.contains("WubiShowRemaining=True\n"));
+        // 关闭开关 / 非法值回退默认
+        let c = Config::parse("WubiAutoCommit=False\nWubiShowRemaining=False\n");
+        assert!(!c.wubi_auto_commit);
+        assert!(!c.wubi_show_remaining);
+        let o = c.to_options();
+        assert!(!o.wubi_auto_commit);
+        assert!(!o.wubi_show_remaining);
+        assert_eq!(Config::parse(&c.to_ini()), c);
+        let bad = Config::parse("WubiAutoCommit=off\nWubiShowRemaining=yes\n");
+        assert!(bad.wubi_auto_commit);
+        assert!(bad.wubi_show_remaining);
+    }
+
+    #[test]
+    fn stats_options_defaults_clamp_and_roundtrip() {
+        let d = Config::default();
+        assert!(!d.stats_enabled, "打字统计默认关闭");
+        assert_eq!(d.stats_retention_days, 90);
+        let ini = d.to_ini();
+        assert!(ini.contains("StatsEnabled=False\n"));
+        assert!(ini.contains("StatsRetentionDays=90\n"));
+        let c = Config::parse("StatsEnabled=True\nStatsRetentionDays=30\n");
+        assert!(c.stats_enabled);
+        assert_eq!(c.stats_retention_days, 30);
+        assert_eq!(Config::parse(&c.to_ini()), c);
+        // 保留期夹取到 1..=365；非法值回退默认 90
+        assert_eq!(Config::parse("StatsRetentionDays=0\n").stats_retention_days, 1);
+        assert_eq!(Config::parse("StatsRetentionDays=9999\n").stats_retention_days, 365);
+        assert_eq!(Config::parse("StatsRetentionDays=abc\n").stats_retention_days, 90);
+        assert!(Config::parse("StatsEnabled=yes\n").stats_enabled == false);
     }
 }

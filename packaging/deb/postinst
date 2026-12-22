@@ -1,6 +1,79 @@
 #!/bin/sh
 set -e
 
+# 安装/升级完成时，若存在活动的本地 X11 图形会话，则以该桌面用户身份触发会话
+# 启动器：内置 fcitx5 先预热，再通过 D-Bus 名称队列原子接管正在运行的旧输入法，
+# 已打开的应用通常无需重启即可继续输入。无活动会话或触发失败时不影响安装，
+# 下次登录仍会由自启动项自动接管。
+trigger_active_session() {
+    [ -x /usr/libexec/rstype/rstype-session-start ] || return 1
+    command -v loginctl >/dev/null 2>&1 || return 1
+    command -v runuser >/dev/null 2>&1 || return 1
+    sessions=$(loginctl list-sessions --no-legend 2>/dev/null | awk '{print $1}') || return 1
+    for sid in $sessions; do
+        name=""
+        uid=""
+        stype=""
+        disp=""
+        remote=""
+        active=""
+        state=""
+        desktop=""
+        info=$(loginctl show-session "$sid" \
+            -p Name -p User -p Type -p Display -p Remote -p Active -p State -p Desktop 2>/dev/null) || continue
+        while IFS='=' read -r k v; do
+            case "$k" in
+                Name) name=$v ;;
+                User) uid=$v ;;
+                Type) stype=$v ;;
+                Display) disp=$v ;;
+                Remote) remote=$v ;;
+                Active) active=$v ;;
+                State) state=$v ;;
+                Desktop) desktop=$v ;;
+            esac
+        done <<EOF
+$info
+EOF
+        [ -n "$name" ] && [ -n "$uid" ] || continue
+        [ "$stype" = "x11" ] || continue
+        [ "$remote" = "no" ] || [ -z "$remote" ] || continue
+        [ "$active" = "yes" ] || [ "$state" = "active" ] || continue
+        [ -n "$disp" ] || disp=":0"
+        runtime="/run/user/$uid"
+        [ -d "$runtime" ] || continue
+        home=$(getent passwd "$uid" 2>/dev/null | cut -d: -f6) || home=""
+        [ -n "$home" ] || continue
+        xauth=""
+        [ -f "$home/.Xauthority" ] && xauth="$home/.Xauthority"
+        # 补齐会话桌面环境标识：否则由 postinst 拉起的 fcitx5 会丢掉
+        # XDG_CURRENT_DESKTOP（被当成 Unknown 桌面，托盘菜单多出「退出」等项）。
+        [ -n "$desktop" ] && [ "$desktop" != "unknown" ] || desktop=""
+        if [ -n "$xauth" ]; then
+            runuser -u "$name" -- env \
+                HOME="$home" USER="$name" LOGNAME="$name" \
+                XDG_RUNTIME_DIR="$runtime" \
+                DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime/bus" \
+                DISPLAY="$disp" XAUTHORITY="$xauth" LANG=zh_CN.UTF-8 \
+                XDG_SESSION_TYPE="$stype" \
+                ${desktop:+XDG_CURRENT_DESKTOP="$desktop" DESKTOP_SESSION="$desktop" XDG_SESSION_DESKTOP="$desktop"} \
+                /usr/libexec/rstype/rstype-session-start >/dev/null 2>&1 && return 0
+        else
+            runuser -u "$name" -- env \
+                HOME="$home" USER="$name" LOGNAME="$name" \
+                XDG_RUNTIME_DIR="$runtime" \
+                DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime/bus" \
+                DISPLAY="$disp" LANG=zh_CN.UTF-8 \
+                XDG_SESSION_TYPE="$stype" \
+                ${desktop:+XDG_CURRENT_DESKTOP="$desktop" DESKTOP_SESSION="$desktop" XDG_SESSION_DESKTOP="$desktop"} \
+                /usr/libexec/rstype/rstype-session-start >/dev/null 2>&1 && return 0
+        fi
+    done
+    return 1
+}
+
+TARGET_SESSION_ACTIVE=0
+
 case "$1" in
     configure)
         # 刷新共享库缓存（本包把补丁版 fcitx5 5.1.12 运行时装在 /usr/lib/<multiarch>）
@@ -13,18 +86,38 @@ case "$1" in
         if command -v gtk-update-icon-cache >/dev/null 2>&1; then
             gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor >/dev/null 2>&1 || true
         fi
+        # R-84：安装时记录系统级输入法环境基准（只读、仅配置与路径，不改全局自启动）。
+        # 已有基准不覆盖，保证其不随用户/后续升级变化。
+        if [ -x /usr/bin/rstype-config ] && [ ! -f /usr/share/rstype/env-baseline.json ]; then
+            mkdir -p /usr/share/rstype
+            RSTYPE_ENV_IGNORE_SELF_FCITX5=1 /usr/bin/rstype-config env baseline \
+                --out /usr/share/rstype/env-baseline.json >/dev/null 2>&1 || true
+        fi
+        if trigger_active_session; then
+            TARGET_SESSION_ACTIVE=1
+        fi
         cat <<'MSG'
 RsType 已安装（含补丁版 fcitx5 5.1.12 运行时、RsType 插件、浅/暗主题、词库与设置窗口）。
 
-  · 新登录的桌面会话会自动切换到 RsType（停止原 fcitx4 后启动内置 fcitx5）；
-  · 当前会话立即生效：以桌面用户运行 /usr/libexec/rstype/rstype-session-start，
-    或注销后重新登录；
+  · 新登录的桌面会话会自动切换到 RsType，旧 fcitx4 停止后由已预热的 fcitx5 接管；
+  · 切回 RsType / 安装时无缝接管：旧输入法进程退出后由内置 fcitx5 通过名称队列交接，
+    已打开的应用通常无需重启即可继续输入（个别应用异常时重开该应用即可）；
   · 打开设置：应用菜单「RsType 设置」或命令 rstype-settings；
   · 快捷键速查：rstype-config shortcuts；环境自检：rstype-config doctor；
-  · 用户配置（~/.config/fcitx5、~/.local/share/rstype）升级时不会被覆盖。
+  · 用户配置（~/.config/fcitx5、~/.local/share/rstype）升级时不会被覆盖；
+  · 切回原输入法：设置窗口「高级 → 输入法环境」或 rstype-config env use-system（仅当前用户，
+    不调用 pkexec；切回系统输入法后需重开应用或注销重登）；
+    再切回 RsType：rstype-config env use-rstype（无缝接管，无需重启应用）。
 
 卸载：sudo apt remove rstype 后注销重新登录，系统默认 fcitx4 自启动会恢复。
 MSG
+        if [ "$TARGET_SESSION_ACTIVE" = 1 ]; then
+            echo "  · 已在当前活动图形会话中触发无缝接管；若当前会话仍显示旧输入法，可注销重新登录。"
+        else
+            echo "  · 未检测到活动的本地 X11 图形会话（或自动触发未成功）："
+            echo "    当前会话可运行 /usr/libexec/rstype/rstype-session-start，或注销后重新登录。"
+        fi
+        echo
         ;;
     abort-upgrade|abort-remove|abort-deconfigure)
         ;;

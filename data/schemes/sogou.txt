@@ -1,0 +1,8 @@
+# RsType 内置双拼方案数据（公开键位表；由 rstype-dict build-scheme 打包为带校验的 .scheme）
+id=sogou
+name=搜狗双拼
+kind=shuangpin
+version=1
+initial=b:b p:p m:m f:f d:d t:t n:n l:l g:g k:k h:h j:j q:q x:x zh:v ch:i sh:u r:r z:z c:c s:s y:y w:w
+final=a:a o:o e:e i:i u:u v:y ai:l ei:z ui:v ao:k ou:b iu:q ie:x ue:t ve:t er:r an:j en:f in:n un:p ang:h eng:g ing:; ong:s ia:w iao:c ian:m iang:d iong:s ua:w uai:y uan:r uang:d uo:o
+zero=a:oa ai:ol an:oj ang:oh ao:ok e:oe ei:oz en:of eng:og er:or o:oo ou:ob

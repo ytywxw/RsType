@@ -75,7 +75,7 @@ GIT_TERMINAL_PROMPT=0 git push origin develop
 | `update-<arch>.json` | 自动更新清单，由 `scripts/make-update-manifest.sh` 生成，含 `version`/`url`/`sha256`/`notes`/`arch` |
 | `SHA256SUMS` | 上述文件的校验和 |
 
-客户端内置更新源为 `DEFAULT_UPDATE_REPO = "ytywxw/RsType"`，检查地址固定为：
+客户端内置更新清单仓库为 `DEFAULT_UPDATE_REPO = "ytywxw/RsType"`，检查地址固定为：
 `https://github.com/ytywxw/RsType/releases/latest/download/update-<arch>.json`。
 因此每个 Release 都必须包含对应架构的 `update-<arch>.json`，且其中 `url` 指向同一 Release 下的 `.deb`。
 

@@ -192,6 +192,45 @@ impl UserModel {
         }
     }
 
+    /// 记录一次中文模式下回车原样上屏的英文词：前两次进入待确认缓冲，
+    /// 达到确认次数后写入正式用户词库（无拼音），后续输入时作为英文候选推荐。
+    pub fn record_raw_en_word(&mut self, word: &str) {
+        let w = word.to_ascii_lowercase();
+        if w.len() < 2 || !w.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return;
+        }
+        if self.counts.get(&w).is_some_and(|(_, _, py)| py.is_none()) {
+            self.record(&w);
+            return;
+        }
+        let now = today();
+        let hits = {
+            let e = self
+                .pending
+                .entry(w.clone())
+                .or_insert((0, String::new(), now));
+            e.0 = e.0.saturating_add(1);
+            e.2 = now;
+            e.0
+        };
+        self.dirty = true;
+        if hits >= NEW_WORD_CONFIRM_HITS {
+            self.pending.remove(&w);
+            self.record(&w);
+        }
+    }
+
+    /// 已确认的英文自造词（无拼音条目且全为 ASCII 字母），返回 `(词, 权重)`。
+    pub fn learned_en_entries(&self) -> impl Iterator<Item = (&str, f64)> {
+        self.counts.iter().filter_map(|(word, (w, _, py))| {
+            if py.is_none() && *w >= 0.05 && word.len() >= 2 && word.bytes().all(|b| b.is_ascii_alphabetic()) {
+                Some((word.as_str(), *w))
+            } else {
+                None
+            }
+        })
+    }
+
     /// 某个新词当前处于待确认阶段的出现次数（0 表示不在待确认缓冲）。
     pub fn pending_hits(&self, word: &str) -> u32 {
         self.pending.get(word).map(|e| e.0).unwrap_or(0)
@@ -316,19 +355,15 @@ impl UserModel {
             }
         }
         let tmp = path.with_extension("tmp");
-        // 崩溃/断电不丢数据：先 write + fsync 临时文件，再原子 rename 覆盖正式文件
+        // 原子写：先写临时文件再 rename 覆盖正式文件。
+        // 上屏热路径每次提交都会调用 save()，这里不做 fsync（避免每次上屏阻塞等待磁盘）；
+        // 进程崩溃最多丢失最近一次学习记录，文件本身仍保持完整可读。
         {
             use std::io::Write;
             let mut f = fs::File::create(&tmp)?;
             f.write_all(lines.as_bytes())?;
-            f.sync_all()?;
         }
         fs::rename(&tmp, path)?;
-        if let Some(parent) = path.parent() {
-            if let Ok(dir) = fs::File::open(parent) {
-                let _ = dir.sync_all();
-            }
-        }
         self.dirty = false;
         Ok(())
     }

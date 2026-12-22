@@ -5,6 +5,8 @@
 //!   rstype-config setup [--no-restart]
 //!   rstype-config reload
 //!   rstype-config shortcuts
+//!   rstype-config stats [summary] [--json] | stats clear
+//!   rstype-config env status [--json] | baseline [--out 路径] | use-system | use-rstype | toggle | redetect | mode
 //!   rstype-config check-update [--auto] [--json] [--url URL]
 //!   rstype-config update [--install] [--url URL]
 //!   rstype-config logs
@@ -14,11 +16,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+use rstype_config::env_switch;
 use rstype_config::{doctor, Config};
 use rstype_core::paths;
+use rstype_stats::StatsStore;
 
 fn cmd_setup(no_restart: bool) -> Result<(), String> {
     println!("RsType 一键配置");
+    // R-84：首次启用时先以系统基准 + 用户配置固化环境快照（在任何 fcitx5 配置改动之前）
+    if let Err(e) = env_switch::ensure_snapshot() {
+        eprintln!("rstype: 环境快照生成失败（不影响输入法配置）: {e}");
+    }
     let lex = paths::lexicon_candidates().into_iter().find(|p| p.exists());
     if lex.is_none() {
         return Err(format!(
@@ -95,6 +103,61 @@ fn cmd_setup(no_restart: bool) -> Result<(), String> {
     }
     println!("完成。");
     Ok(())
+}
+
+fn cmd_stats(args: &[String]) -> Result<(), String> {
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("summary");
+    let _ = rstype_config::migrate_legacy_config_if_needed();
+    let conf_path = paths::config_path();
+    let cfg = if conf_path.exists() {
+        Config::load(&conf_path)
+    } else {
+        Config::default()
+    };
+    let store = StatsStore::new(paths::stats_dir(), cfg.stats_retention_days);
+    match sub {
+        "summary" => {
+            let s = store.summary();
+            if args.iter().any(|a| a == "--json") {
+                print!("{}", s.to_json());
+            } else {
+                println!(
+                    "打字统计: {}（保留 {} 天，目录 {}）",
+                    if cfg.stats_enabled { "已开启" } else { "已关闭" },
+                    cfg.stats_retention_days,
+                    store.dir().display()
+                );
+                println!(
+                    "今日 ({}): 按键 {}，上屏 {} 字，活跃 {} 秒，速度 {} 字/分",
+                    s.today.date,
+                    s.today.total_keys,
+                    s.today.committed_chars,
+                    s.today.active_seconds,
+                    s.today_cpm
+                );
+                println!(
+                    "连续使用: {} 天；记录天数: {} 天（累计按键 {}，上屏 {} 字，活跃 {} 秒）",
+                    s.streak_days,
+                    s.tracked_days,
+                    s.total_keys,
+                    s.committed_chars,
+                    s.active_seconds
+                );
+            }
+            Ok(())
+        }
+        "clear" => {
+            let removed = store.clear_all().map_err(|e| format!("清空统计失败: {e}"))?;
+            println!("已清空 {} 天统计记录（{}）", removed, store.dir().display());
+            if cfg.stats_enabled {
+                println!(
+                    "提示: 当前配置已开启统计；若 fcitx5 正在运行，请在设置窗口「统计」页清空以同步内存累计，或重启 fcitx5"
+                );
+            }
+            Ok(())
+        }
+        other => Err(format!("未知 stats 子命令: {other}（可用 summary [--json] / clear）")),
+    }
 }
 
 fn cmd_reload() -> Result<(), String> {
@@ -222,7 +285,7 @@ fn fetch_manifest_text(url: &str) -> Result<String, String> {
         }
         String::from_utf8(out.stdout).map_err(|_| "更新清单不是 UTF-8 文本".to_string())
     } else {
-        Err("更新源仅支持 http(s):// 或 file:// 地址".into())
+        Err("更新地址仅支持 http(s):// 或 file:// 地址".into())
     }
 }
 
@@ -248,7 +311,7 @@ fn download_to_file(url: &str, dest: &Path) -> Result<(), String> {
         }
         Ok(())
     } else {
-        Err("更新源仅支持 http(s):// 或 file:// 地址".into())
+        Err("更新地址仅支持 http(s):// 或 file:// 地址".into())
     }
 }
 
@@ -331,7 +394,7 @@ fn cmd_check_update(url_arg: Option<&str>, auto: bool, notify: bool, json: bool)
         if json {
             println!("{}", update_json("no_source", current, None, ""));
         } else if !auto {
-            println!("当前版本 v{current}：尚未配置内置更新源（开发版本，待发布后通过 GitHub Releases 自动提供）。");
+            println!("当前版本 v{current}：暂无可用更新检查地址（开发版本，待发布后自动提供）。");
             println!("调试可临时使用 --url <update.json 地址> 或环境变量 RSTYPE_UPDATE_URL。");
         }
         return Ok(());
@@ -441,7 +504,7 @@ fn cmd_update(url_arg: Option<&str>, install: bool) -> Result<(), String> {
     let mut state = UpdateState::load(&state_path);
     let url = resolve_update_url(&cfg, url_arg);
     if url.is_empty() {
-        return Err("尚未配置内置更新源（开发版本）；调试可临时使用 --url <update.json 地址> 或环境变量 RSTYPE_UPDATE_URL。".into());
+        return Err("暂无可用更新检查地址（开发版本）；调试可临时使用 --url <update.json 地址> 或环境变量 RSTYPE_UPDATE_URL。".into());
     }
     println!("检查更新：{url}");
     let body = fetch_manifest_text(&url)?;
@@ -566,6 +629,175 @@ fn cmd_update(url_arg: Option<&str>, install: bool) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_env(args: &[String]) -> Result<(), String> {
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("status");
+    let has = |flag: &str| args.iter().any(|a| a == flag);
+    let value_of = |flag: &str| -> Option<String> {
+        args.iter()
+            .position(|a| a == flag)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
+    match sub {
+        "mode" => {
+            println!("{}", env_switch::read_mode());
+            Ok(())
+        }
+        "baseline" => {
+            let out = value_of("--out")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| paths::data_dir().join("env-baseline.json"));
+            if out.exists() && !has("--force") {
+                return Err(format!(
+                    "系统基准已存在: {}（只读基准不随用户变化；如需重新生成请加 --force）",
+                    out.display()
+                ));
+            }
+            let b = env_switch::capture_baseline();
+            if let Some(parent) = out.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("创建目录 {} 失败: {e}", parent.display()))?;
+            }
+            rstype_config::write_atomic(&out, &b.to_json_text())
+                .map_err(|e| format!("写入 {} 失败: {e}", out.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&out, fs::Permissions::from_mode(0o644));
+            }
+            println!("已生成系统输入法环境基准（只读、仅配置与路径，不改全局自启动）");
+            println!("  路径: {}", out.display());
+            println!(
+                "  原默认框架: {}（启动命令: {}）",
+                b.framework,
+                if b.framework_bin.is_empty() { "(无)" } else { &b.framework_bin }
+            );
+            println!("  系统自启动项: {} 项", b.autostart.len());
+            for e in &b.autostart {
+                println!("    {} — {}", e.name, e.exec);
+            }
+            let env_pairs: Vec<String> = env_switch::IM_ENV_KEYS
+                .iter()
+                .map(|k| {
+                    let v = b.env.get(*k).map(|s| s.as_str()).unwrap_or("");
+                    format!("{k}={}", if v.is_empty() { "(未设置)" } else { v })
+                })
+                .collect();
+            println!("  环境变量: {}", env_pairs.join(" "));
+            println!(
+                "  im-config: 默认模式={}，首选规则={}",
+                if b.im_config.default_mode.is_empty() { "(未读取)" } else { &b.im_config.default_mode },
+                if b.im_config.preferred_rule.is_empty() { "(未读取)" } else { &b.im_config.preferred_rule }
+            );
+            Ok(())
+        }
+        "ensure-snapshot" => {
+            env_switch::ensure_snapshot()?;
+            Ok(())
+        }
+        "status" => {
+            let _ = env_switch::ensure_snapshot();
+            let st = env_switch::status();
+            if !st.snapshot_error.is_empty() {
+                eprintln!("rstype: {}", st.snapshot_error);
+            }
+            if has("--json") {
+                print!("{}", st.to_json_text());
+            } else {
+                print!("{}", env_switch::render_status(&st));
+            }
+            Ok(())
+        }
+        "use-system" | "use-rstype" | "toggle" => {
+            let mode = match sub {
+                "use-system" => env_switch::MODE_SYSTEM,
+                "use-rstype" => env_switch::MODE_RSTYPE,
+                // 托盘菜单入口：按当前模式取反（rstype↔system），仅作用于当前用户
+                _ => {
+                    if env_switch::read_mode() == env_switch::MODE_SYSTEM {
+                        env_switch::MODE_RSTYPE
+                    } else {
+                        env_switch::MODE_SYSTEM
+                    }
+                }
+            };
+            let report = env_switch::apply_mode(mode, false)?;
+            if has("--json") {
+                let esc = rstype_config::update::json_escape;
+                println!(
+                    "{{\"mode\":\"{}\",\"framework\":\"{}\",\"session\":{},\"actions\":[{}],\"warnings\":[{}]}}",
+                    esc(&report.mode),
+                    esc(&report.framework),
+                    report.session,
+                    report.actions.iter().map(|a| format!("\"{}\"", esc(a))).collect::<Vec<_>>().join(","),
+                    report.warnings.iter().map(|w| format!("\"{}\"", esc(w))).collect::<Vec<_>>().join(","),
+                );
+                return Ok(());
+            }
+            println!("已切换到{}", env_switch::mode_display(&report.mode));
+            println!(
+                "  原输入法框架: {}{}",
+                report.framework,
+                if report.session { "" } else { "（当前无图形会话，仅更新配置）" }
+            );
+            for a in &report.actions {
+                println!("  · {a}");
+            }
+            for w in &report.warnings {
+                println!("  ! {w}");
+            }
+            println!("  模式文件: {}", env_switch::env_mode_path().display());
+            println!("  用户快照: {}（仅当前用户生效；不调用 pkexec）", env_switch::env_snapshot_path().display());
+            if report.mode == env_switch::MODE_RSTYPE {
+                println!("提示: 已预热并通过名称队列原子交接，已打开的图形应用通常无需重启即可继续输入；如个别应用异常，重开该应用即可。");
+            } else {
+                println!("提示: 切回系统输入法后请重开已打开的图形应用或注销重新登录，跨框架环境切换才会彻底生效。");
+            }
+            Ok(())
+        }
+        "redetect" => {
+            let (snap, report) = env_switch::redetect_snapshot()?;
+            println!("已重新探测并重建用户快照: {}", env_switch::env_snapshot_path().display());
+            println!(
+                "  原输入法框架: {}（系统基准: {}，{}）",
+                snap.framework,
+                snap.baseline_path,
+                if snap.baseline_found { "可用" } else { "缺失或无效" }
+            );
+            println!("  已按当前模式（{}）重新应用配置", env_switch::mode_display(&report.mode));
+            for a in &report.actions {
+                println!("  · {a}");
+            }
+            for w in &report.warnings {
+                println!("  ! {w}");
+            }
+            Ok(())
+        }
+        "stop-services" => {
+            let actions = env_switch::stop_rs_type_services();
+            if !has("--quiet") {
+                for a in actions {
+                    println!("{a}");
+                }
+            }
+            Ok(())
+        }
+        "ensure-services" => {
+            let actions = env_switch::ensure_rs_type_services();
+            if !has("--quiet") {
+                for a in actions {
+                    println!("{a}");
+                }
+            }
+            Ok(())
+        }
+        _ => Err(
+            "用法: rstype-config env [status [--json] | mode | baseline [--out 路径] [--force] | ensure-snapshot | use-system | use-rstype | toggle | redetect | stop-services | ensure-services]"
+                .into(),
+        ),
+    }
+}
+
 fn cmd_shortcuts() -> Result<(), String> {
     let cfg = rstype_config::load_effective_config();
     let shift = match cfg.shift_toggle {
@@ -579,16 +811,17 @@ fn cmd_shortcuts() -> Result<(), String> {
             ("单按 Shift", "切换中英文"),
             ("Ctrl+Space", "fcitx5 输入法切换（中英文 / 输入法间切换）"),
             ("Shift+Space", "切换全角 / 半角字符模式（未组合时）"),
-            ("Shift+字母", "中文状态直出大写字母；组合中先上屏当前候选再插入大写（不切中英文）"),
+            ("Shift+字母", "全拼中文状态进入候选条并保留大小写（如 RsType）；英文模式直出大写；双拼/五笔保持直出大写"),
+            ("u / Shift+U", "u 模式：全拼单打 u；双拼/五笔按 Shift+U 进入（笔画 / 部件拆字）"),
         ]),
         ("组合键与功能键", &[
             ("Ctrl+Delete", "忘词：删除当前候选的学习记录"),
             ("上屏后 Tab", "显示联想后续词（需开启联想，再用数字 / 方向键选择）"),
             ("[ / ]", "以词定字：当前候选首字 / 尾字上屏"),
-            ("↓ / ↑", "未展开按 ↓ 展开 6 列候选网格；第一行按 ↑ 收起；网格内方向键移动、数字键选当前行、Esc 直接关闭"),
+            ("↓ / ↑", "未展开按 ↓ 或点击候选条右侧向下箭头展开 6 列网格；第一行按 ↑ 收起；网格内方向键移动、数字键选当前行、Esc 直接关闭"),
         ]),
         ("v 工具栏与面板", &[
-            ("v", "打开 v 工具栏：1 计算 / 2 剪贴板 / 3 常用语 / 4 表情 / 5 符号"),
+            ("v / Shift+V", "打开 v 工具栏（双拼/五笔按 Shift+V）：1 计算 / 2 剪贴板 / 3 常用语 / 4 表情 / 5 符号"),
             ("关键词", "面板内直接输入拼音 / 英文 / 编码搜索；v 主菜单输入关键词同时搜表情和符号"),
             ("Ctrl+P", "剪贴板面板：置顶 / 取消置顶（★）"),
             ("Delete", "剪贴板面板：删除当前条目"),
@@ -690,6 +923,8 @@ fn main() -> ExitCode {
         "reload" => cmd_reload(),
         "theme" => cmd_theme(args.get(1).map(|s| s.as_str())),
         "ime" => cmd_ime(&args[1..]),
+        "stats" => cmd_stats(&args[1..]),
+        "env" => cmd_env(&args[1..]),
         "shortcuts" | "keys" => cmd_shortcuts(),
         "check-update" => {
             let url = args.iter().position(|a| a == "--url").and_then(|i| args.get(i + 1));
@@ -710,7 +945,7 @@ fn main() -> ExitCode {
             Ok(())
         }
         _ => {
-            eprintln!("用法:\n  rstype-config doctor\n  rstype-config setup [--no-restart]\n  rstype-config reload\n  rstype-config theme [auto|light|dark]\n  rstype-config ime reload [addon] | ime theme <auto|light|dark> | ime status\n  rstype-config shortcuts\n  rstype-config check-update [--auto] [--notify] [--json] [--url URL]\n  rstype-config update [--install] [--url URL]\n  rstype-config logs\n  rstype-config open");
+            eprintln!("用法:\n  rstype-config doctor\n  rstype-config setup [--no-restart]\n  rstype-config reload\n  rstype-config theme [auto|light|dark]\n  rstype-config ime reload [addon] | ime theme <auto|light|dark> | ime status\n  rstype-config stats [summary] [--json] | stats clear\n  rstype-config env status [--json] | mode | baseline [--out 路径] [--force] | ensure-snapshot | use-system | use-rstype | toggle | redetect | stop-services | ensure-services\n  rstype-config shortcuts\n  rstype-config check-update [--auto] [--notify] [--json] [--url URL]\n  rstype-config update [--install] [--url URL]\n  rstype-config logs\n  rstype-config open");
             return ExitCode::FAILURE;
         }
     };

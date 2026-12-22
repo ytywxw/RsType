@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 生成 RsType 更新清单（扁平 JSON，供 rstype-config check-update 检查）。
 # 发布到 GitHub Releases 时随 Release 上传为 update-<arch>.json（如 update-amd64.json），
-# 客户端内置更新源即 releases/latest/download/update-<arch>.json。
+# 客户端内置更新地址即 releases/latest/download/update-<arch>.json。
 # 用法: scripts/make-update-manifest.sh <version> <package-path> <download-url> [notes] [arch]
 # arch 省略时自动用 dpkg --print-architecture 识别（amd64/arm64）
 # 输出: 当前目录下 update-<arch>.json（若给出 OUT 环境变量则写到该文件）
