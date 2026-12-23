@@ -54,7 +54,7 @@ for line in open(conf_path, encoding="utf-8"):
 st = open(settings_path, encoding="utf-8").read()
 block = re.search(r"DEFAULT_RSTYPE = \{(.*?)\n\}", st, re.S).group(1)
 want = dict(re.findall(r'"([A-Za-z0-9]+)":\s*"([^"]*)"', block))
-assert len(want) == 44, len(want)
+assert len(want) == 45, len(want)
 assert set(got.keys()) == set(want.keys()), (sorted(set(got) - set(want)), sorted(set(want) - set(got)))
 diff = {k: (want[k], got[k]) for k in want if want[k] != got[k]}
 assert not diff, diff
@@ -65,6 +65,7 @@ expect = {
     "AutoSpaceCJKAlpha": "False", "AutoSpaceCJKDigit": "False", "SemicolonSelect": "False",
     "WubiAutoCommit": "True", "WubiShowRemaining": "True",
     "StatsEnabled": "False", "StatsRetentionDays": "90", "UpdateUrl": "",
+    "DeveloperMode": "False",
 }
 for k, v in expect.items():
     assert got[k] == v, (k, got[k], v)
@@ -106,7 +107,7 @@ CONFEOF
     fi
 fi
 if [ "$schema_fail" = 0 ]; then
-    echo "OK: 配置 schema/默认值（44 键与设置窗口一致）、setup 旧配置保留、doctor 配置摘要"
+    echo "OK: 配置 schema/默认值（45 键与设置窗口一致）、setup 旧配置保留、doctor 配置摘要"
     pass=$((pass + 1))
 else
     echo "FAIL: 配置 schema/默认值/doctor 收口"
@@ -199,16 +200,17 @@ require_grep "$ROOT/scripts/install-dev.sh" 'rstype-session-start' "开发安装
 require_grep "$ROOT/scripts/install-dev.sh" 'env baseline' "开发安装系统基准"
 for item in usr/share/rstype/lexicon.bin usr/share/rstype/trad.bin usr/share/rstype/glyph.bin \
     usr/share/rstype/schemes/wubi86.scheme usr/share/rstype/schemes/wubi98.scheme \
-    'usr/share/rstype/schemes/*' usr/bin/fcitx5; do
+    'usr/share/rstype/schemes/*' usr/bin/fcitx5 'usr/lib/*/fcitx5/libjson-c.so.4'; do
     require_grep "$ROOT/packaging/deb/copyright" "$item" "copyright"
 done
-for item in rime-ice OpenCC rime-wubi wubi98 rime-double-pinyin togscc chinese-character-strokes Conway hanzi_chaizi Fcitx5; do
+for item in rime-ice OpenCC rime-wubi wubi98 rime-double-pinyin togscc chinese-character-strokes Conway hanzi_chaizi Fcitx5 json-c; do
     require_grep "$ROOT/THIRD_PARTY_NOTICES.md" "$item" "THIRD_PARTY_NOTICES"
 done
 # VR-03：许可全文必须真实存在、非空，且 copyright 引用的包内文件名逐一存在
 for f in OpenCC-Apache-2.0.txt rime-wubi-LGPL-3.0.txt wubi98-LGPL-3.0.txt rime-ice-GPL-3.0.txt \
     fcitx5-LGPL-2.1-or-later.txt togscc-MIT.txt chinese-character-strokes-ISC.txt \
-    Conway-stroke-data-CC-BY-4.0.txt Conway-ranking-CC0-1.0.txt hanzi_chaizi-Apache-2.0.txt; do
+    Conway-stroke-data-CC-BY-4.0.txt Conway-ranking-CC0-1.0.txt hanzi_chaizi-Apache-2.0.txt \
+    libjson-c-Expat.txt; do
     if [ ! -s "$ROOT/packaging/deb/licenses/$f" ]; then
         echo "FAIL: 缺少许可全文 packaging/deb/licenses/$f"; pack_fail=1
     fi
@@ -217,7 +219,8 @@ done
 if [ -d "$HOME/.local/share/doc/rstype/licenses" ]; then
     for f in OpenCC-Apache-2.0.txt rime-wubi-LGPL-3.0.txt wubi98-LGPL-3.0.txt rime-ice-GPL-3.0.txt \
         fcitx5-LGPL-2.1-or-later.txt togscc-MIT.txt chinese-character-strokes-ISC.txt \
-        Conway-stroke-data-CC-BY-4.0.txt Conway-ranking-CC0-1.0.txt hanzi_chaizi-Apache-2.0.txt; do
+        Conway-stroke-data-CC-BY-4.0.txt Conway-ranking-CC0-1.0.txt hanzi_chaizi-Apache-2.0.txt \
+        libjson-c-Expat.txt; do
         if [ ! -s "$HOME/.local/share/doc/rstype/licenses/$f" ]; then
             echo "FAIL: 用户级安装缺少许可全文 $HOME/.local/share/doc/rstype/licenses/$f"; pack_fail=1
         fi

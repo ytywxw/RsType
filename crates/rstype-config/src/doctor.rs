@@ -115,6 +115,18 @@ pub fn collect() -> (String, usize) {
             std::env::consts::ARCH
         ),
     );
+    let distro = crate::system_info::detect_distro();
+    if distro.id.is_empty() {
+        r.line("[·] 系统发行版: 未知（未读取到 /etc/os-release；更新检查将使用通用清单）");
+    } else {
+        let fam = match distro.package_family() {
+            "deb" => "deb 系",
+            "rpm" => "rpm 系",
+            "arch" => "Arch 系",
+            _ => "未归类",
+        };
+        r.ok("系统发行版", format!("{} · {} · {}", distro.display(), fam, std::env::consts::ARCH));
+    }
 
     // 1) 配置文件与数据路径
     let conf_path = paths::config_path();
@@ -141,7 +153,7 @@ pub fn collect() -> (String, usize) {
         r.ok(
             "配置文件",
             format!(
-                "{}（方案={}，标点={}，繁体={}，u 模式={}，五笔自动上屏/余码={}/{}，打字统计={}）",
+                "{}（方案={}，标点={}，繁体={}，u 模式={}，五笔自动上屏/余码={}/{}，打字统计={}，开发者模式={}）",
                 effective.display(),
                 scheme_label,
                 match cfg.punctuation_style {
@@ -153,6 +165,7 @@ pub fn collect() -> (String, usize) {
                 if cfg.wubi_auto_commit { "开" } else { "关" },
                 if cfg.wubi_show_remaining { "开" } else { "关" },
                 if cfg.stats_enabled { "开" } else { "关" },
+                if cfg.developer_mode { "开" } else { "关" },
             ),
         );
         let text = std::fs::read_to_string(&effective).unwrap_or_default();
@@ -494,10 +507,14 @@ pub fn collect() -> (String, usize) {
     }
 
     // 5) 桌面会话
+    let desktop = crate::system_info::detect_desktop();
     let session = std::env::var("XDG_SESSION_TYPE").unwrap_or_else(|_| "unknown".into());
     let wayland = std::env::var("WAYLAND_DISPLAY").unwrap_or_default();
     let display = std::env::var("DISPLAY").unwrap_or_default();
-    let mut session_desc = format!("类型={session}");
+    let mut session_desc = format!(
+        "桌面={}，类型={session}",
+        if desktop.desktop.is_empty() { "未知" } else { desktop.desktop.as_str() }
+    );
     if !display.is_empty() {
         session_desc.push_str(&format!("，DISPLAY={display}"));
     }
@@ -528,14 +545,19 @@ pub fn collect() -> (String, usize) {
 
     // 6) 更新检查
     let upd_cfg = Config::load(&conf_path);
-    let builtin_url = crate::update::default_update_url(crate::update::current_arch());
+    let builtin_urls = crate::update::default_update_urls(
+        crate::update::current_arch(),
+        &distro.update_key(),
+    );
     let configured = upd_cfg.update_url.trim();
     let source = if !configured.is_empty() {
         format!("配置覆盖：{configured}")
-    } else if builtin_url.is_empty() {
+    } else if builtin_urls.is_empty() {
         "暂无可用更新检查地址（开发版本）".to_string()
+    } else if builtin_urls.len() > 1 {
+        format!("内置地址：{}（取不到专用清单时回退通用清单）", builtin_urls.join(" → "))
     } else {
-        format!("内置地址：{builtin_url}")
+        format!("内置地址：{}", builtin_urls[0])
     };
     r.line(format!(
         "[·] 自动更新: CheckUpdate={}，更新检查地址={}（默认开启，后台每天最多检查一次，失败约 1 小时后重试；发现新版本只提示，由用户在设置中确认后下载并安装；安全方案见 docs/自动更新方案.md）",

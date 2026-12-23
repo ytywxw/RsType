@@ -18,6 +18,7 @@ pub mod autospace;
 pub mod calc;
 pub mod clipboard;
 pub mod datetime;
+pub mod devlog;
 pub mod emoji;
 pub mod engine;
 pub mod glyph;

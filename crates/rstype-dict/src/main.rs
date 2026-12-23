@@ -138,7 +138,7 @@ fn main() -> ExitCode {
             }
         },
         _ => {
-            eprintln!("用法:\n  rstype-dict build --rime-dir <rime-ice 目录> --out <lexicon.bin> [--corpus <语料.txt>] [--tencent-dict <已注音 tencent.dict.yaml>] [--no-en] [--no-tencent]\n  rstype-dict check <lexicon.bin>\n  rstype-dict build-trad --dict-dir <OpenCC data/dictionary 目录> --out <trad.bin>\n  rstype-dict check-trad <trad.bin>\n  rstype-dict build-glyph --data-dir <fetch-glyph-data.sh 输出目录> --out <glyph.bin>\n  rstype-dict check-glyph <glyph.bin>\n  rstype-dict build-scheme --dir <方案源目录> --out <schemes 输出目录>\n  rstype-dict check-scheme <方案目录 或 .scheme 文件>...\n  rstype-dict build-wubi --dict <五笔码表.dict.yaml> --out <方案.scheme> [--id wubi86|wubi98 --name 五笔86|五笔98]");
+            eprintln!("用法:\n  rstype-dict build --rime-dir <rime-ice 目录> --out <lexicon.bin> [--corpus <语料.txt>] [--tencent-dict <已注音 tencent.dict.yaml>] [--overrides <词频修正.tsv>] [--no-en] [--no-tencent]\n  rstype-dict check <lexicon.bin>\n  rstype-dict build-trad --dict-dir <OpenCC data/dictionary 目录> --out <trad.bin>\n  rstype-dict check-trad <trad.bin>\n  rstype-dict build-glyph --data-dir <fetch-glyph-data.sh 输出目录> --out <glyph.bin>\n  rstype-dict check-glyph <glyph.bin>\n  rstype-dict build-scheme --dir <方案源目录> --out <schemes 输出目录>\n  rstype-dict check-scheme <方案目录 或 .scheme 文件>...\n  rstype-dict build-wubi --dict <五笔码表.dict.yaml> --out <方案.scheme> [--id wubi86|wubi98 --name 五笔86|五笔98]");
             ExitCode::FAILURE
         }
     }
@@ -151,6 +151,7 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     let mut with_tencent = true;
     let mut tencent_dict: Option<PathBuf> = None;
     let mut corpus: Option<PathBuf> = None;
+    let mut overrides: Option<PathBuf> = None;
     let mut min_bigram: u32 = 2;
     let mut prior: f64 = DEFAULT_PRIOR_WEIGHT;
     let mut i = 0;
@@ -192,12 +193,16 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
                 tencent_dict = args.get(i + 1).map(PathBuf::from);
                 i += 2;
             }
+            "--overrides" => {
+                overrides = args.get(i + 1).map(PathBuf::from);
+                i += 2;
+            }
             other => return Err(format!("未知参数: {other}")),
         }
     }
     let rime_dir = rime_dir.ok_or("缺少 --rime-dir")?;
     let out = out.ok_or("缺少 --out")?;
-    build(&rime_dir, &out, with_en, with_tencent, tencent_dict.as_deref(), corpus.as_deref(), min_bigram, prior)
+    build(&rime_dir, &out, with_en, with_tencent, tencent_dict.as_deref(), corpus.as_deref(), overrides.as_deref(), min_bigram, prior)
 }
 
 fn build(
@@ -207,12 +212,18 @@ fn build(
     with_tencent: bool,
     tencent_dict: Option<&Path>,
     corpus: Option<&Path>,
+    overrides_path: Option<&Path>,
     min_bigram: u32,
     prior: f64,
 ) -> Result<(), String> {
     let t0 = Instant::now();
     let mut builder = Builder::new();
     let mut stats = Stats::default();
+    // 词频修正表：语料领域偏差导致同音常用词排序与词典先验相反时的少量人工校准（默认空）。
+    let overrides: HashMap<String, f64> = match overrides_path {
+        Some(p) => load_overrides(p)?,
+        None => HashMap::new(),
+    };
 
     for rel in DEFAULT_CN_DICTS {
         if *rel == "cn_dicts/tencent.dict.yaml" && (!with_tencent || tencent_dict.is_some()) {
@@ -233,6 +244,10 @@ fn build(
     }
     // 每个文本按读音合并后的原始词典权重之和（先验与第一遍分词用）
     let dict_totals = builder.text_weight_totals();
+    let missing: Vec<&String> = overrides.keys().filter(|w| !dict_totals.contains_key(*w)).collect();
+    if !missing.is_empty() {
+        eprintln!("词频修正表：{} 个词条不在词典中，已忽略: {:?}", missing.len(), missing);
+    }
     if let Some(corpus_path) = corpus {
         let t_c = Instant::now();
         let text = fs::read_to_string(corpus_path)
@@ -241,11 +256,16 @@ fn build(
         //（词典权重普遍饱和，不能直接当频率用）。
         let dict_total: f64 = dict_totals.values().map(|&w| w as f64).sum::<f64>().max(1.0);
         let pass1 = run_corpus_pass(&text, &dict_totals, dict_total, false);
-        let w1 = calibrate(&pass1, &dict_totals, prior);
+        let mut w1 = calibrate(&pass1, &dict_totals, prior);
+        apply_overrides(&mut w1, &overrides);
         // 第二遍：用校准后的 unigram 重新分词，此时「该|上班|了」这类口语切分才稳定，
         // 同时统计词对与句末事件。
         let pass2 = run_corpus_pass(&text, &w1, UNIGRAM_TOTAL, true);
-        let w2 = calibrate(&pass2, &dict_totals, prior);
+        let mut w2 = calibrate(&pass2, &dict_totals, prior);
+        apply_overrides(&mut w2, &overrides);
+        if !overrides.is_empty() {
+            println!("  词频修正表：{} 条", overrides.len());
+        }
         stats.corpus_chars = pass2.chars;
         stats.bigram_tokens = pass2.tokens as usize;
         stats.bigram_eos = pass2.eos_events as usize;
@@ -265,6 +285,14 @@ fn build(
             t_c.elapsed().as_secs_f64()
         );
     }
+    if corpus.is_none() && !overrides.is_empty() {
+        // 无语料时以词典权重为基准应用修正表（保持与带语料构建相同的语义）。
+        let mut w0 = dict_totals.clone();
+        apply_overrides(&mut w0, &overrides);
+        builder.reweight_split(&w0);
+        println!("  词频修正表：{} 条（无校准语料）", overrides.len());
+    }
+
     if with_en {
         for rel in DEFAULT_EN_DICTS {
             let path = rime_dir.join(rel);
@@ -594,6 +622,47 @@ fn run_corpus_pass(text: &str, weights: &HashMap<String, u64>, weight_total: f64
     ps
 }
 
+/// 加载词频修正表：每行 `词<TAB>倍率`（倍率 > 0），`#` 开头与空行忽略。
+/// 用途：校准语料存在领域偏差、导致同音常用词权重排序与词典先验相反时的少量人工校正；
+/// 倍率乘在校准后的 unigram 权重上（同时影响二元语法归一与最终词条权重）。
+fn load_overrides(path: &Path) -> Result<HashMap<String, f64>, String> {
+    let text = fs::read_to_string(path)
+        .map_err(|e| format!("读取词频修正表 {} 失败: {e}", path.display()))?;
+    let mut map: HashMap<String, f64> = HashMap::new();
+    for (idx, raw) in text.lines().enumerate() {
+        // 容忍文件开头的 UTF-8 BOM（部分编辑器会写入）
+        let line = raw.trim_end_matches('\r').trim_start_matches('\u{feff}').trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split('\t');
+        let word = parts.next().unwrap_or("").trim();
+        let factor_s = parts.next().unwrap_or("").trim();
+        if word.is_empty() || factor_s.is_empty() || parts.next().is_some() {
+            return Err(format!("{}:{}: 格式应为 词<TAB>倍率", path.display(), idx + 1));
+        }
+        let factor: f64 = factor_s
+            .parse()
+            .map_err(|_| format!("{}:{}: 倍率不是数字: {factor_s}", path.display(), idx + 1))?;
+        if !factor.is_finite() || factor <= 0.0 {
+            return Err(format!("{}:{}: 倍率必须为正数: {factor_s}", path.display(), idx + 1));
+        }
+        if map.insert(word.to_string(), factor).is_some() {
+            eprintln!("词频修正表 {}:{}: 重复词条「{word}」，以后者为准", path.display(), idx + 1);
+        }
+    }
+    Ok(map)
+}
+
+/// 把词频修正表按倍率作用到权重表上；不在表中的词忽略（由构建流程统一提示）。
+fn apply_overrides(weights: &mut HashMap<String, u64>, overrides: &HashMap<String, f64>) {
+    for (word, &factor) in overrides {
+        if let Some(w) = weights.get_mut(word) {
+            *w = (*w as f64 * factor).round().clamp(1.0, u32::MAX as f64) as u64;
+        }
+    }
+}
+
 /// 把词典权重与语料词频融合成校准后的 unigram 权重（引擎语义：P(w) ≈ weight / 1e8）。
 ///
 /// P(w) = (1 - prior) * count / tokens + prior * dict_weight / Σdict_weight
@@ -601,8 +670,7 @@ fn run_corpus_pass(text: &str, weights: &HashMap<String, u64>, weight_total: f64
 /// 词典里 rime-ice 的权重是相对分且大量词条饱和在 50 万，直接 ln(w+1)-ln(1e8) 会把
 /// 「明天 / 清楚 / 处理」都当成一样常用；融合后常用词的相对频率来自真实语料，
 /// 没在语料里出现的词靠先验兜底，不至于被抹成 0。
-fn calibrate(ps: &PassStats, dict_totals: &HashMap<String, u64>, prior: f64) -> HashMap<String, u64> {
-    let w_total: f64 = dict_totals.values().map(|&w| w as f64).sum::<f64>().max(1.0);
+fn calibrate(ps: &PassStats, dict_totals: &HashMap<String, u64>, prior: f64) -> HashMap<String, u64> {    let w_total: f64 = dict_totals.values().map(|&w| w as f64).sum::<f64>().max(1.0);
     let tokens = ps.tokens.max(1) as f64;
     let to_weight = |p: f64| -> u64 { (p * UNIGRAM_TOTAL).round().max(1.0).min(u32::MAX as f64) as u64 };
     let mut out: HashMap<String, u64> = HashMap::with_capacity(dict_totals.len() + ps.id_text.len());
@@ -1451,6 +1519,36 @@ mod tests {
         out.clear();
         segment_han(&run2, &w, total, &mut out);
         assert_eq!(out, vec!["处".to_string()]);
+    }
+
+    #[test]
+    fn overrides_scale_weights_and_skip_unknown() {
+        let mut w: HashMap<String, u64> = HashMap::new();
+        w.insert("登录".to_string(), 100);
+        w.insert("登陆".to_string(), 120);
+        let mut o: HashMap<String, f64> = HashMap::new();
+        o.insert("登录".to_string(), 2.0);
+        o.insert("不存在的词".to_string(), 9.0);
+        apply_overrides(&mut w, &o);
+        assert_eq!(w["登录"], 200);
+        assert_eq!(w["登陆"], 120);
+        assert!(!w.contains_key("不存在的词"));
+    }
+
+    #[test]
+    fn load_overrides_parses_and_rejects_bad_lines() {
+        let p = std::env::temp_dir()
+            .join(format!("rstype-overrides-parse-test-{}.tsv", std::process::id()));
+        fs::write(&p, "# 注释\n\n登录\t2.0\n会议\t 1.5 \n").unwrap();
+        let m = load_overrides(&p).expect("合法修正表应解析成功");
+        assert_eq!(m.len(), 2);
+        assert_eq!(m.get("登录"), Some(&2.0));
+        assert_eq!(m.get("会议"), Some(&1.5));
+        for bad in ["只有词\n", "登录\t-1\n", "登录\tabc\n", "登录\t2\t多余\n"] {
+            fs::write(&p, bad).unwrap();
+            assert!(load_overrides(&p).is_err(), "应拒绝非法行: {bad:?}");
+        }
+        let _ = fs::remove_file(&p);
     }
 
     #[test]

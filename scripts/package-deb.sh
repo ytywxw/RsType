@@ -30,7 +30,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 export PATH="$HOME/.cargo/bin:$PATH"
 
 VERSION="${VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)}"
-[ -n "$VERSION" ] || VERSION="0.2.0"
+[ -n "$VERSION" ] || VERSION="0.3.0"
 ARCH="${ARCH:-$(dpkg --print-architecture)}"
 MULTIARCH="${MULTIARCH:-$(dpkg-architecture -a"$ARCH" -qDEB_HOST_MULTIARCH 2>/dev/null || true)}"
 if [ -z "$MULTIARCH" ]; then
@@ -53,6 +53,7 @@ die() { printf '错误: %s\n' "$*" >&2; exit 1; }
 
 command -v dpkg-deb >/dev/null || die "缺少 dpkg-deb（请安装 dpkg-dev）"
 command -v patchelf >/dev/null || die "缺少 patchelf（用于清理构建期 RPATH，请安装 patchelf）"
+command -v readelf >/dev/null || die "缺少 readelf（用于计算 ELF 直接依赖，请安装 binutils）"
 command -v python3 >/dev/null || die "缺少 python3"
 
 # ---------------------------------------------------------------------------
@@ -193,6 +194,23 @@ for f in "$TMP_INSTALL/usr/lib/$MULTIARCH"/libFcitx5*.so*; do
     cp -R "$f" "$STAGE/usr/lib/$MULTIARCH/"
 done
 cp -R "$TMP_INSTALL/usr/lib/$MULTIARCH/fcitx5/." "$STAGE/usr/lib/$MULTIARCH/fcitx5/"
+
+# 若 fcitx5 二进制直接依赖 libjson-c.so.4（在只提供 libjson-c4 的旧发行版如 Kylin V10 上构建），
+# 而 Ubuntu 22.04+/Debian 12+ 只提供 libjson-c.so.5，则把 libjson-c.so.4 随包放入 fcitx5 私有目录，
+# 由第 5 步为相关 ELF 设置 $ORIGIN RUNPATH 加载；在直接链接 libjson-c.so.5 的新发行版上构建时不内置。
+if readelf -d "$STAGE/usr/bin/fcitx5" 2>/dev/null | grep -q 'libjson-c\.so\.4'; then
+    JSONC_SO="${JSONC_SO:-}"
+    if [ -z "$JSONC_SO" ] || [ ! -f "$JSONC_SO" ]; then
+        for cand in "/lib/$MULTIARCH/libjson-c.so.4" "/usr/lib/$MULTIARCH/libjson-c.so.4" \
+                    "$SYSROOT/lib/$MULTIARCH/libjson-c.so.4" "$SYSROOT/usr/lib/$MULTIARCH/libjson-c.so.4"; do
+            if [ -f "$cand" ]; then JSONC_SO="$cand"; break; fi
+        done
+    fi
+    [ -n "$JSONC_SO" ] && [ -f "$JSONC_SO" ] || die "fcitx5 需要 libjson-c.so.4 但未找到该库（可用 JSONC_SO 指定路径）"
+    log "随包内置 libjson-c.so.4（来源: $JSONC_SO），兼容只提供 libjson-c.so.5 的发行版"
+    cp -L "$JSONC_SO" "$STAGE/usr/lib/$MULTIARCH/fcitx5/libjson-c.so.4"
+    chmod 644 "$STAGE/usr/lib/$MULTIARCH/fcitx5/libjson-c.so.4"
+fi
 cp -R "$TMP_INSTALL/usr/share/fcitx5/." "$STAGE/usr/share/fcitx5/"
 for extra in dbus-1 metainfo locale icons; do
     if [ -d "$TMP_INSTALL/usr/share/$extra" ]; then
@@ -346,6 +364,16 @@ find "$STAGE/usr" -type f \( -perm -u+x -o -name '*.so*' \) -print0 | while IFS=
         patchelf --remove-rpath "$f"
     fi
 done
+# 对直接依赖随包 libjson-c.so.4 的 ELF 设置 $ORIGIN 相对 RUNPATH（定位 fcitx5 私有目录下的随包库）
+if [ -f "$STAGE/usr/lib/$MULTIARCH/fcitx5/libjson-c.so.4" ]; then
+    find "$STAGE/usr" -type f \( -perm -u+x -o -name '*.so*' \) -print0 | while IFS= read -r -d '' f; do
+        magic="$(head -c 4 "$f" 2>/dev/null | od -An -tx1 | tr -d ' \n')"
+        [ "$magic" = "7f454c46" ] || continue
+        if readelf -d "$f" 2>/dev/null | grep -q 'libjson-c\.so\.4'; then
+            patchelf --set-rpath "\$ORIGIN:\$ORIGIN/../lib/$MULTIARCH/fcitx5:\$ORIGIN/fcitx5" "$f"
+        fi
+    done
+fi
 # 检查是否仍有构建目录路径残留（只检查 ELF 的 RUNPATH/RPATH）
 leftover=0
 find "$STAGE/usr" -type f \( -perm -u+x -o -name '*.so*' \) -print0 | while IFS= read -r -d '' f; do
@@ -353,7 +381,16 @@ find "$STAGE/usr" -type f \( -perm -u+x -o -name '*.so*' \) -print0 | while IFS=
     [ "$magic" = "7f454c46" ] || continue
     rpath="$(patchelf --print-rpath "$f" 2>/dev/null || true)"
     if [ -n "$rpath" ]; then
-        echo "警告: $f 仍带 RPATH: $rpath" >&2
+        case "$rpath" in
+            *'$ORIGIN'*)
+                case "$rpath" in
+                    *'/home/'*|*'/.cache/'*|*'/build/'*)
+                        echo "警告: $f 带构建期 RPATH 残留: $rpath" >&2 ;;
+                esac
+                ;;
+            *)
+                echo "警告: $f 仍带 RPATH: $rpath" >&2 ;;
+        esac
     fi
 done
 
@@ -401,27 +438,43 @@ fi
 
 # 根据实际动态依赖计算 Depends（跳过包内自带的 fcitx5 库；一次性查询 dpkg 数据库）
 collect_deps() {
-    local libs cands=() dep_list
-    libs="$(find "$STAGE/usr" -type f | while IFS= read -r f; do
+    # 只统计包内 ELF 的直接 NEEDED 依赖：避免把构建机系统库的传递依赖（如仅在某发行版
+    # 存在的 libffi7）写进 Depends；包内自带的库（如随包 libjson-c.so.4）不写系统依赖；
+    # 跨发行版改名的包由 scripts/deb-deps.py 加备选（如 libgdk-pixbuf-2.0-0 | libgdk-pixbuf2.0-0）。
+    local bundle_dir="$STAGE/usr/lib/$MULTIARCH/fcitx5"
+    local elf_list need_file map_file f soname path resolved pkg
+    local -a pkgs=()
+    elf_list="$(mktemp)"; need_file="$(mktemp)"; map_file="$(mktemp)"
+    find "$STAGE/usr" -type f | while IFS= read -r f; do
         magic="$(head -c 4 "$f" 2>/dev/null | od -An -tx1 | tr -d ' \n')"
-        if [ "$magic" = "7f454c46" ]; then
-            LD_LIBRARY_PATH="$STAGE/usr/lib/$MULTIARCH" ldd "$f" 2>/dev/null || true
+        [ "$magic" = "7f454c46" ] && printf '%s\n' "$f"
+    done > "$elf_list"
+    while IFS= read -r f; do
+        LC_ALL=C readelf -d "$f" 2>/dev/null | awk -F'[][]' '/NEEDED/ {print $2}'
+    done < "$elf_list" | sort -u > "$need_file"
+    while IFS= read -r f; do
+        LD_LIBRARY_PATH="$STAGE/usr/lib/$MULTIARCH:$bundle_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+            ldd "$f" 2>/dev/null || true
+    done < "$elf_list" | awk '/=> \// {print $1, $3}' | sort -u > "$map_file"
+    while IFS= read -r soname; do
+        [ -n "$soname" ] || continue
+        case "$soname" in ld-linux*|ld64.so*) continue ;; esac  # 动态加载器由 libc6 提供
+        if [ -f "$bundle_dir/$soname" ] || [ -f "$STAGE/usr/lib/$MULTIARCH/$soname" ]; then
+            continue
         fi
-    done | awk '/=> \// {print $3} /^\t\// {print $1}' | sort -u)"
-    while IFS= read -r lib; do
-        [ -n "$lib" ] || continue
-        case "$lib" in
-            "$STAGE"/*) continue ;;
-            /lib/*|/lib64/*) cands+=("/usr$lib") ;;
-            *) cands+=("$lib") ;;
-        esac
-    done <<< "$libs"
-    dep_list=""
-    if [ "${#cands[@]}" -gt 0 ]; then
-        dep_list="$(dpkg-query -S "${cands[@]}" 2>/dev/null | cut -d: -f1 | sort -u || true)"
-    fi
-    { printf '%s\n' "$dep_list"; printf '%s\n' python3 python3-pyqt5; } \
-        | grep -v '^$' | sort -u | paste -sd, - | sed 's/,/, /g'
+        path="$(awk -v s="$soname" '$1 == s {print $2; exit}' "$map_file")"
+        if [ -z "$path" ]; then
+            echo "警告: 无法解析直接依赖 $soname（按系统库处理）" >&2
+            continue
+        fi
+        case "$path" in "$STAGE"/*) continue ;; esac
+        resolved="$(readlink -f "$path" 2>/dev/null || echo "$path")"
+        pkg="$(dpkg-query -S "$resolved" 2>/dev/null | head -1 | cut -d: -f1 || true)"
+        [ -n "$pkg" ] || pkg="$(dpkg-query -S "$path" 2>/dev/null | head -1 | cut -d: -f1 || true)"
+        [ -n "$pkg" ] && pkgs+=("$pkg")
+    done < "$need_file"
+    rm -f "$elf_list" "$need_file" "$map_file"
+    python3 "$ROOT/scripts/deb-deps.py" "${pkgs[@]}"
 }
 DEPS="$(collect_deps)"
 [ -n "$DEPS" ] || DEPS="libc6, python3, python3-pyqt5"

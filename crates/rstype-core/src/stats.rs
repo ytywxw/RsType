@@ -29,6 +29,15 @@ pub const KEY_RIGHT: u32 = 0x106;
 pub const KEY_UP: u32 = 0x107;
 pub const KEY_DOWN: u32 = 0x108;
 pub const KEY_SHIFT: u32 = 0x109;
+pub const KEY_CAPSLOCK: u32 = 0x10a;
+/// 旧版左右 Shift 独立标签（仅兼容旧统计文件；新数据左右 Shift 合并到 `shift`）。
+pub const KEY_SHIFT_L: u32 = 0x10b;
+pub const KEY_SHIFT_R: u32 = 0x10c;
+/// 修饰键不区分左右：左右 Ctrl / Alt / Win（Super/Meta）与 Menu 各自合并计数。
+pub const KEY_CTRL: u32 = 0x10d;
+pub const KEY_WIN: u32 = 0x10e;
+pub const KEY_ALT: u32 = 0x10f;
+pub const KEY_MENU: u32 = 0x110;
 
 /// 某个抽象键码对应的计数标签（封闭集合：a-z、0-9、可见 ASCII 符号、space 与固定功能键名、other）。
 pub fn key_label(code: u32) -> &'static str {
@@ -43,18 +52,27 @@ pub fn key_label(code: u32) -> &'static str {
         KEY_UP => "up",
         KEY_DOWN => "down",
         KEY_SHIFT => "shift",
+        KEY_CAPSLOCK => "capslock",
+        KEY_SHIFT_L => "shift",
+        KEY_SHIFT_R => "shift",
+        KEY_CTRL => "ctrl",
+        KEY_WIN => "win",
+        KEY_ALT => "alt",
+        KEY_MENU => "menu",
         0x20 => "space",
-        0x21 => "!",
-        0x22 => "\"",
-        0x23 => "#",
-        0x24 => "$",
-        0x25 => "%",
-        0x26 => "&",
+        // 可见 ASCII 按物理键位归并：大写字母归小写；Shift 组合符号归到底键
+        // （`!`→`1`、`?`→`/`、`"`→`'`、`:`→`;` 等），保证键盘热力图按物理键着色。
+        0x21 => "1",
+        0x22 => "'",
+        0x23 => "3",
+        0x24 => "4",
+        0x25 => "5",
+        0x26 => "7",
         0x27 => "'",
-        0x28 => "(",
-        0x29 => ")",
-        0x2a => "*",
-        0x2b => "+",
+        0x28 => "9",
+        0x29 => "0",
+        0x2a => "8",
+        0x2b => "=",
         0x2c => ",",
         0x2d => "-",
         0x2e => ".",
@@ -69,15 +87,14 @@ pub fn key_label(code: u32) -> &'static str {
         0x37 => "7",
         0x38 => "8",
         0x39 => "9",
-        0x3a => ":",
+        0x3a => ";",
         0x3b => ";",
-        0x3c => "<",
+        0x3c => ",",
         0x3d => "=",
-        0x3e => ">",
-        0x3f => "?",
-        0x40 => "@",
+        0x3e => ".",
+        0x3f => "/",
+        0x40 => "2",
         0x41..=0x5a => {
-            // 大写归一为小写标签（避免同一键因 Shift/CapsLock 分成两类）
             const LOWER: [&str; 26] = [
                 "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p",
                 "q", "r", "s", "t", "u", "v", "w", "x", "y", "z",
@@ -87,8 +104,8 @@ pub fn key_label(code: u32) -> &'static str {
         0x5b => "[",
         0x5c => "\\",
         0x5d => "]",
-        0x5e => "^",
-        0x5f => "_",
+        0x5e => "6",
+        0x5f => "-",
         0x60 => "`",
         0x61..=0x7a => {
             const LOWER: [&str; 26] = [
@@ -97,10 +114,10 @@ pub fn key_label(code: u32) -> &'static str {
             ];
             LOWER[(code - 0x61) as usize]
         }
-        0x7b => "{",
-        0x7c => "|",
-        0x7d => "}",
-        0x7e => "~",
+        0x7b => "[",
+        0x7c => "\\",
+        0x7d => "]",
+        0x7e => "`",
         _ => "other",
     }
 }
@@ -409,7 +426,26 @@ mod tests {
         assert_eq!(key_label(0x41), "a");
         assert_eq!(key_label(0x20), "space");
         assert_eq!(key_label(KEY_ENTER), "enter");
-        assert_eq!(key_label(0x7e), "~");
+        assert_eq!(key_label(KEY_SHIFT), "shift");
+        assert_eq!(key_label(KEY_CAPSLOCK), "capslock");
+        // 左右修饰键合并到同一标签（兼容旧 KEY_SHIFT_L/R 码）
+        assert_eq!(key_label(KEY_SHIFT_L), "shift");
+        assert_eq!(key_label(KEY_SHIFT_R), "shift");
+        assert_eq!(key_label(KEY_CTRL), "ctrl");
+        assert_eq!(key_label(KEY_WIN), "win");
+        assert_eq!(key_label(KEY_ALT), "alt");
+        assert_eq!(key_label(KEY_MENU), "menu");
+        // Shift 组合符号归到物理底键
+        assert_eq!(key_label(0x21), "1"); // !
+        assert_eq!(key_label(0x22), "'"); // "
+        assert_eq!(key_label(0x28), "9"); // (
+        assert_eq!(key_label(0x29), "0"); // )
+        assert_eq!(key_label(0x2b), "="); // +
+        assert_eq!(key_label(0x3a), ";"); // :
+        assert_eq!(key_label(0x3f), "/"); // ?
+        assert_eq!(key_label(0x5f), "-"); // _
+        assert_eq!(key_label(0x7b), "["); // {
+        assert_eq!(key_label(0x7e), "`"); // ~
         assert_eq!(key_label(0x1f600), "other");
     }
 
@@ -459,12 +495,17 @@ mod tests {
     #[test]
     fn json_roundtrip_escapes_labels() {
         let mut d = StatsDay::new("2026-01-02");
-        d.record_key(0x22); // "
         d.record_key(0x5c); // \
         let json = d.to_json();
+        assert!(json.contains("\"\\\\\":1"), "{json}");
         let back = StatsDay::from_json(&json).unwrap();
-        assert_eq!(back.keys.get("\""), Some(&1));
         assert_eq!(back.keys.get("\\"), Some(&1));
+        // 旧统计文件可能含引号标签（旧版 Shift+'），解析转义保持兼容
+        let old = StatsDay::from_json(
+            "{\"version\":1,\"date\":\"2026-01-02\",\"keys\":{\"\\\"\":2}}",
+        )
+        .unwrap();
+        assert_eq!(old.keys.get("\""), Some(&2));
     }
 
     #[test]

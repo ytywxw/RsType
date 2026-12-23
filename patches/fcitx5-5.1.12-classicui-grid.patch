@@ -215,15 +215,15 @@
          nCandidates_ = 0;
          candidateIndex_ = -1;
          hasPrev_ = false;
-@@ -397,6 +410,87 @@
+@@ -397,6 +410,86 @@
      return {width, height};
  }
  
 +InputWindow::HorizontalLayoutInfo
 +InputWindow::computeHorizontalLayout(int fontHeight, int extraW,
 +                                     bool withArrows) {
++    (void)fontHeight;
 +    HorizontalLayoutInfo info;
-+    const int maxTotal = 22 * fontHeight;
 +    int arrowW = 0;
 +    if (withArrows) {
 +        auto &theme = parent_->theme();
@@ -243,11 +243,10 @@
 +        natural += lw + cw + extraW;
 +    }
 +    // 候选条宽度随候选内容自适应：候选少时按自然宽度收缩，不再撑满整条而留出大片空白；
-+    // 多候选时上限与引擎单页宽度预算一致（约 22 个行高），长候选/单候选允许按内容加宽。
-+    int total = natural + arrowW;
-+    if (nCandidates_ > 1 && total > maxTotal) {
-+        total = maxTotal;
-+    }
++    // 按本页全部候选实际自然宽度计算，不再按 22 个行高硬截断（否则本页末尾候选会被
++    // 窗口右缘裁掉一块，且宽度在截断值与自然值之间跳变使右侧闪烁）；极端超宽由
++    // XCBInputWindow::update 的屏幕宽度兜底。
++    const int total = natural + arrowW;
 +    info.fixedTotal = std::max(total, 1);
 +    info.extraGap = 0;
 +    return info;
@@ -303,7 +302,7 @@
  std::pair<unsigned int, unsigned int> InputWindow::sizeHint() {
      auto &theme = parent_->theme();
      auto *fontDesc =
-@@ -437,7 +531,8 @@
+@@ -437,7 +530,8 @@
      }
      if (pango_layout_get_character_count(lowerLayout_.get())) {
          pango_layout_get_pixel_size(lowerLayout_.get(), &w, &h);
@@ -313,7 +312,7 @@
          updateIfLarger(width, w + extraW);
      }
  
-@@ -447,9 +542,12 @@
+@@ -447,9 +541,12 @@
      } else if (layoutHint_ == CandidateLayoutHint::Horizontal) {
          vertical = false;
      }
@@ -326,7 +325,7 @@
      for (size_t i = 0; i < nCandidates_; i++) {
          size_t candidateW = 0;
          size_t candidateH = 0;
-@@ -467,14 +565,25 @@
+@@ -467,14 +564,25 @@
          }
          candidateW += extraW;
  
@@ -354,7 +353,7 @@
      updateIfLarger(width, wholeW);
      candidatesHeight_ = wholeH;
      height += wholeH;
-@@ -482,7 +591,7 @@
+@@ -482,7 +590,7 @@
      width += *margin.marginLeft + *margin.marginRight;
      height += *margin.marginTop + *margin.marginBottom;
  
@@ -363,7 +362,7 @@
          const auto &prev = theme.loadAction(*theme.inputPanel->prev);
          const auto &next = theme.loadAction(*theme.inputPanel->next);
          if (prev.valid() && next.valid()) {
-@@ -546,8 +655,8 @@
+@@ -546,8 +654,8 @@
      if (pango_layout_get_character_count(lowerLayout_.get())) {
          renderLayout(cr, lowerLayout_.get(), *textMargin.marginLeft,
                       *textMargin.marginTop + currentHeight);
@@ -374,7 +373,7 @@
      }
  
      bool vertical = parent_->config().verticalCandidateList.value();
-@@ -561,6 +670,38 @@
+@@ -561,6 +669,38 @@
      candidateRegions_.reserve(nCandidates_);
      size_t wholeW = 0;
      size_t wholeH = 0;
@@ -413,7 +412,7 @@
  
      // size of text = textMargin + actual text size.
      // HighLight = HighLight margin + TEXT.
-@@ -569,7 +710,17 @@
+@@ -569,7 +709,17 @@
      for (size_t i = 0; i < nCandidates_; i++) {
          int x;
          int y;
@@ -432,7 +431,7 @@
              x = 0;
              y = currentHeight + wholeH;
          } else {
-@@ -590,13 +741,18 @@
+@@ -590,13 +740,18 @@
              candidateW = candidateLayouts_[i].width();
              candidateH = fontHeight * candidateLayouts_[i].size();
          }
@@ -453,7 +452,7 @@
          }
          const auto &highlightMargin = *theme.inputPanel->highlight->margin;
          const auto &clickMargin = *theme.inputPanel->highlight->clickMargin;
-@@ -622,17 +778,24 @@
+@@ -622,17 +777,24 @@
              highlight = true;
          }
          Rect candidateRegion;
@@ -489,7 +488,7 @@
          candidateRegions_.push_back(candidateRegion);
          if (labelLayouts_[i].characterCount()) {
              labelLayouts_[i].render(cr, x, y, fontHeight, highlight);
-@@ -646,7 +809,7 @@
+@@ -646,7 +808,7 @@
  
      prevRegion_ = Rect();
      nextRegion_ = Rect();
@@ -498,14 +497,18 @@
          const auto &prev = theme.loadAction(*theme.inputPanel->prev);
          const auto &next = theme.loadAction(*theme.inputPanel->next);
          if (prev.valid() && next.valid()) {
-@@ -722,6 +885,47 @@
+@@ -722,6 +884,55 @@
              cairo_restore(cr);
          }
      }
 +    if (!grid && !vertical && nCandidates_ > 1) {
 +        const auto &next = theme.loadAction(*theme.inputPanel->next);
 +        if (next.valid()) {
-+            // 单向下箭头提示「按 ↓ 可展开全部候选」；点击等同按 ↓
++            // 单向下箭头提示「按 ↓ 可展开全部候选」；点击等同按 ↓。
++            // 注意此处已在上方 cairo_restore(cr) 之后，坐标原点为窗口左上角（不再带
++            // contentMargin 平移），因此与竖向翻页箭头一样用窗口绝对坐标定位：
++            // 右边距取 contentMargin.right，纵向按 PageButtonAlignment 对齐内容区（含
++            // margin.top 偏移），避免箭头整体向左上偏移一个 contentMargin 而错位。
 +            int hintY = 0;
 +            switch (*theme.inputPanel->buttonAlignment) {
 +            case PageButtonAlignment::Top:
@@ -524,13 +527,17 @@
 +                break;
 +            case PageButtonAlignment::Center:
 +            default:
-+                hintY = *margin.marginTop + (height - *margin.marginTop -
-+                                             *margin.marginBottom - next.height()) / 2.0;
++                hintY = *margin.marginTop +
++                        (height - *margin.marginTop - *margin.marginBottom -
++                         next.height()) /
++                            2.0;
 +                break;
 +            }
 +            Rect iconRect;
-+            iconRect.setPosition(width - *margin.marginRight - next.width(), hintY);
++            iconRect.setPosition(width - *margin.marginRight - next.width(),
++                                 hintY);
 +            iconRect.setSize(next.width(), next.height());
++            // nextRegion_ 与绘制矩形一致（窗口坐标），鼠标点击/悬浮命中箭头本体
 +            nextRegion_ = iconRect;
 +            shrink(nextRegion_, *theme.inputPanel->next->clickMargin);
 +            const double alpha = nextHovered_ ? 0.85 : 0.55;
@@ -546,7 +553,7 @@
  }
  
  void InputWindow::click(int x, int y) {
-@@ -733,6 +937,19 @@
+@@ -733,6 +944,19 @@
      if (!candidateList) {
          return;
      }
@@ -566,7 +573,7 @@
      if (auto *pageable = candidateList->toPageable()) {
          if (pageable->hasPrev() && prevRegion_.contains(x, y)) {
              pageable->prev();
-@@ -817,14 +1034,7 @@
+@@ -817,14 +1041,7 @@
      prevHovered = prevRegion_.contains(x, y);
      if (!prevHovered) {
          nextHovered = nextRegion_.contains(x, y);
@@ -584,7 +591,7 @@
      needRepaint = needRepaint || prevHovered_ != prevHovered;
 --- a/src/ui/classic/xcbinputwindow.h
 +++ b/src/ui/classic/xcbinputwindow.h
-@@ -35,10 +35,21 @@
+@@ -35,10 +36,21 @@
      int calculatePositionX(const Rect &cursorRect,
                             const Rect *closestScreen) const;
      int calculatePositionY(const Rect &cursorRect,
@@ -609,7 +616,7 @@
  } // namespace fcitx::classicui
 --- a/src/ui/classic/xcbinputwindow.cpp
 +++ b/src/ui/classic/xcbinputwindow.cpp
-@@ -100,7 +100,7 @@
+@@ -100,7 +101,7 @@
  }
  
  int XCBInputWindow::calculatePositionY(const Rect &cursorRect,
@@ -618,7 +625,7 @@
      // TODO: RTL support.
      int y = cursorRect.top();
  
-@@ -117,7 +117,7 @@
+@@ -117,7 +118,7 @@
          if (y < closestScreen->top()) {
              newY = closestScreen->top();
          } else {
@@ -627,7 +634,7 @@
          }
  
          // Try flip y.
-@@ -125,7 +125,7 @@
+@@ -125,7 +126,7 @@
              if (newY > closestScreen->bottom()) {
                  newY = closestScreen->bottom() - actualHeight - 40;
              } else { /* better position the window */
@@ -636,7 +643,7 @@
              }
  
              // If after flip, top is out of the screen, we still prefer the top
-@@ -149,11 +149,115 @@
+@@ -149,11 +150,115 @@
          return;
      }
  
@@ -754,7 +761,7 @@
      wc.stack_mode = XCB_STACK_MODE_ABOVE;
      xcb_aux_configure_window(ui_->connection(), wid_,
                               XCB_CONFIG_WINDOW_STACK_MODE |
-@@ -177,11 +281,25 @@
+@@ -177,11 +282,25 @@
          updateDPI(inputContext);
      }
      auto [width, height] = InputWindow::update(inputContext);

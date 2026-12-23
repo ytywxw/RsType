@@ -97,6 +97,11 @@ run_case() {
     local keys="$1"; shift
     local out
     out="$("$CLIENT" "$keys" "$@" 2>/dev/null)"
+    # 首次连接/输入上下文刚注册时可能尚未就绪（输出为空）：短暂等待后重试一次，避免冷启动误报
+    if [ -z "$out" ]; then
+        sleep 0.4
+        out="$("$CLIENT" "$keys" "$@" 2>/dev/null)"
+    fi
     if echo "$out" | grep -q "^PASS:"; then
         echo "  ✓ $name: $(echo "$out" | grep '^PASS:' | sed 's/^PASS: //')"
         pass=$((pass+1))

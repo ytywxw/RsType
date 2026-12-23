@@ -259,11 +259,9 @@ impl DisplayHandle {
         ensure_init();
         let x = xlib()?;
         unsafe {
-            let mut d = (x.open_display)(std::ptr::null());
-            if d.is_null() {
-                let fallback = CString::new(":0").ok()?;
-                d = (x.open_display)(fallback.as_ptr());
-            }
+            // 只使用 DISPLAY/环境指定的显示；不硬编码回退 :0——Wayland 会话无 XWayland
+            // 时若本机恰有其它 X 服务在 :0，回退会把合成键发到错误的显示服务器。
+            let d = (x.open_display)(std::ptr::null());
             if d.is_null() {
                 None
             } else {

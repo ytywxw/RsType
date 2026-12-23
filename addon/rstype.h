@@ -127,6 +127,14 @@ void rstype_set_clipboard_unavailable(RsEngine *e, uint32_t unavailable);
 #define RSTYPE_STAT_KEY_UP 0x107u
 #define RSTYPE_STAT_KEY_DOWN 0x108u
 #define RSTYPE_STAT_KEY_SHIFT 0x109u
+#define RSTYPE_STAT_KEY_CAPSLOCK 0x10au
+#define RSTYPE_STAT_KEY_SHIFT_L 0x10bu
+#define RSTYPE_STAT_KEY_SHIFT_R 0x10cu
+#define RSTYPE_STAT_KEY_CTRL 0x10du
+#define RSTYPE_STAT_KEY_WIN 0x10eu
+#define RSTYPE_STAT_KEY_ALT 0x10fu
+#define RSTYPE_STAT_KEY_MENU 0x110u
+void rstype_set_context_info(RsEngine *e, const char *program, uint32_t password);
 void rstype_stats_note_key(RsEngine *e, uint32_t code);
 void rstype_stats_note_commit(RsEngine *e, const char *text);
 void rstype_stats_flush(void);

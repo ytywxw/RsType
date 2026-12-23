@@ -87,6 +87,14 @@ x86_64（amd64）/ arm64 包不要求构建机与发版机是同一台：`script
 详见 `docs/跨架构打包与远程构建.md`。`dist/` 备齐后按本节发版，`scripts/release.sh <version> [notes] amd64 arm64`
 会把两个架构的资产都上传到同一个 Release。
 
+## Release Notes 必备标注
+
+每次发版（`scripts/release.sh <version> "备注" ...` 或手工创建 Release）必须如实写明当前验证边界，不得扩大支持范围：
+
+- **Kylin V11 / Wayland**：尚未实机验证，暂不宣称支持（`v0.3.x` 在有 V11 实机并通过验证后再宣布）。
+- **Ubuntu 22.04/24.04、Debian 12/13**：仅完成依赖元数据核对与目标发行版内构建说明，**未实机/容器验证安装、升级与卸载**；rpm/Arch 打包暂缓，不宣称开箱可用。
+- **自动更新清单**：当前发布流水线只上传通用 `update-<arch>.json`；发行版专用 `update-<distro>-<arch>.json` 为可选扩展、当前未启用。
+
 ## 公开内容范围
 
 - **提交**：源码（`crates/`、`addon/`、`settings/`）、主题与正式图标（`themes/`、`assets/logo/` 正式文件）、打包/发布/开发脚本（`scripts/`）、fcitx5 补丁（`patches/`）、测试脚本、评测集与 e2e 工具（`tools/`）、工程文档（`docs/` 下除内部文档外的内容）、`README.md`、`LICENSE`、`Cargo.toml`。

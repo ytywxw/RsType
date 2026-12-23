@@ -29,6 +29,9 @@ if [ ! -f "$ROOT/data/lexicon.bin" ]; then
     if [ -s "$ROOT/.cache/corpus/corpus_all.txt" ]; then
         CORPUS_ARGS=(--corpus "$ROOT/.cache/corpus/corpus_all.txt")
     fi
+    if [ -s "$ROOT/data/lexicon-overrides.tsv" ]; then
+        CORPUS_ARGS+=(--overrides "$ROOT/data/lexicon-overrides.tsv")
+    fi
     if [ -f "$ROOT/.cache/rime-ice/cn_dicts/tencent.dict.yaml" ]; then
         if [ ! -s "$ROOT/.cache/tencent.dict.yaml" ]; then
             python3 "$ROOT/scripts/annotate-tencent.py" || true
