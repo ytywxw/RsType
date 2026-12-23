@@ -254,8 +254,9 @@ settings = (root / "settings/rstype-settings.py").read_text(encoding="utf-8")
 block = re.search(r"DEFAULT_RSTYPE = \{(.*?)\n\}", settings, re.S).group(1)
 keys = re.findall(r'"([A-Za-z0-9]+)":', block)
 readme = (root / "README.md").read_text(encoding="utf-8")
-missing_keys = [k for k in keys if f"`{k}`" not in readme]
-assert not missing_keys, f"README 配置项缺少: {missing_keys}"
+config_doc = (root / "docs/配置说明.md").read_text(encoding="utf-8")
+missing_keys = [k for k in keys if f"`{k}`" not in config_doc]
+assert not missing_keys, f"docs/配置说明.md 配置项缺少: {missing_keys}"
 for phrase in ["配置项", "输入法环境", "env use-system", "env use-rstype", "打字统计",
                "繁体输出", "u 模式", "五笔", "双拼", "THIRD_PARTY_NOTICES", "数据来源", "第三方组件与数据来源"]:
     if phrase not in readme:
@@ -267,7 +268,8 @@ public_docs = [
     "README.md", "THIRD_PARTY_NOTICES.md", "packaging/deb/copyright",
     "docs/平台适配契约-platform-ime.md", "docs/快捷键.md", "docs/自动更新方案.md",
     "docs/GitHub协作与发布流程.md", "docs/跨架构打包与远程构建.md",
-    "docs/插件能力接口与宿主契约-v0.md",
+    "docs/插件能力接口与宿主契约-v0.md", "docs/配置说明.md",
+    "docs/兼容性矩阵.md", "docs/多发行版构建与安装.md",
 ]
 forbidden = ["\u5fae\u4fe1", "wechat", "weixin", "wetype", "wowtype", "\u8baf\u98de", "/home/"]
 for rel in public_docs:
