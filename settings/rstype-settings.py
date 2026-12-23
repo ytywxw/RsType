@@ -1445,7 +1445,7 @@ class Stepper(QtWidgets.QWidget):
 
 class CandidatePreview(QtWidgets.QWidget):
     """候选条外观预览：按 classicui 实际渲染参数（1x 主题边距/圆角/字号）绘制，
-    使预览看到的卡片、选中胶囊、序号弱化、候选间距与右侧翻页箭头和真实候选窗一致。"""
+    使预览看到的卡片、选中胶囊、序号弱化、候选间距与右侧向下展开箭头和真实候选窗一致。"""
 
     # 与 themes/gen_theme_assets.py 的 1x 主题几何保持一致：
     # 卡片圆角 10、高亮圆角 6、文本左右边距 6、卡片内水平留白 4、箭头 14×14。
@@ -1475,7 +1475,7 @@ class CandidatePreview(QtWidgets.QWidget):
                                         w + 2 * spread, h + 2 * spread),
                           radius + spread, radius + spread)
 
-    def _draw_arrow(self, p, cx, cy, left, alpha, rgb):
+    def _draw_arrow(self, p, cx, cy, alpha, rgb):
         color = QtGui.QColor(rgb)
         color.setAlphaF(max(0.0, min(1.0, alpha)))
         pen = QtGui.QPen(color, 1.6)
@@ -1483,10 +1483,8 @@ class CandidatePreview(QtWidgets.QWidget):
         pen.setJoinStyle(QtCore.Qt.RoundJoin)
         p.setPen(pen)
         p.setBrush(QtCore.Qt.NoBrush)
-        # 与 make_arrow() 的 28×28 折线坐标按 0.5 缩放到 14×14
-        pts = [(5.25, 3.75), (9.25, 7.0), (5.25, 10.25)]
-        if left:
-            pts = [(self._ARROW - px, py) for px, py in pts]
+        # 与经典界面下拉箭头一致：14×14 向下折线（提示可按 ↓ 展开候选网格）
+        pts = [(3.75, 5.25), (7.0, 9.25), (10.25, 5.25)]
         path = QtGui.QPainterPath()
         path.moveTo(cx - self._ARROW / 2 + pts[0][0],
                     cy - self._ARROW / 2 + pts[0][1])
@@ -1534,7 +1532,7 @@ class CandidatePreview(QtWidgets.QWidget):
 
         # 横向布局：与 classicui 相同——总宽固定，扣掉箭头后把剩余空间均分给各候选
         pad = self._PAD_X
-        arrow_reserve = self._ARROW * 2
+        arrow_reserve = self._ARROW + pad
         avail = card_w - pad * 2 - arrow_reserve
         extra_w = self._TEXT_MARGIN_X * 2
         widths = []
@@ -1570,13 +1568,11 @@ class CandidatePreview(QtWidgets.QWidget):
             p.drawText(cand_rect, QtCore.Qt.AlignVCenter | QtCore.Qt.AlignLeft, text)
             slot_x += lw + cw + extra_w + gap
 
-        # 右侧翻页箭头（首页：上一页弱化、下一页正常，与真实候选窗一致）
+        # 右侧向下展开箭头（与真实候选窗一致：单个向下箭头，点击/按 ↓ 展开网格）
         arrow_rgb = color("candidate_arrow", self.dark)
         cy = y + card_h / 2.0
         next_cx = x + card_w - pad - self._ARROW / 2.0
-        prev_cx = next_cx - self._ARROW
-        self._draw_arrow(p, prev_cx, cy, True, 0.35, arrow_rgb)
-        self._draw_arrow(p, next_cx, cy, False, 0.85, arrow_rgb)
+        self._draw_arrow(p, next_cx, cy, 0.85, arrow_rgb)
         p.end()
 
 
