@@ -118,14 +118,29 @@ if [ "$need_deps" = 1 ]; then
         libxdmcp-dev libxext-dev libxkbcommon-dev libxkbcommon-x11-dev libxkbfile-dev
         libxrender-dev zlib1g-dev
     )
+    # 跨发行版包名差异（Ubuntu 24.04 / Debian 13 起）：按备选名重试下载
+    alt_name() {
+        case "$1" in
+            libfreetype6-dev) echo "libfreetype-dev" ;;
+            libgdk-pixbuf2.0-dev) echo "libgdk-pixbuf-2.0-dev" ;;
+        esac
+    }
     missing=()
     for pkg in "${DEB_PACKAGES[@]}"; do
-        existing="$(ls -1 "$DEBS/${pkg}_"*.deb 2>/dev/null | head -1 || true)"
-        if [ -z "$existing" ]; then
-            if ! (cd "$DEBS" && apt-get download "$pkg" >/dev/null 2>>"$CACHE/build-fcitx5-deps.log"); then
-                missing+=("$pkg")
+        found=0
+        alt="$(alt_name "$pkg")"
+        for cand in "$pkg" $alt; do
+            existing="$(ls -1 "$DEBS/${cand}_"*.deb 2>/dev/null | head -1 || true)"
+            if [ -n "$existing" ]; then
+                found=1
+                break
             fi
-        fi
+            if (cd "$DEBS" && apt-get download "$cand" >/dev/null 2>>"$CACHE/build-fcitx5-deps.log"); then
+                found=1
+                break
+            fi
+        done
+        [ "$found" = 1 ] || missing+=("$pkg")
     done
     if [ "${#missing[@]}" -gt 0 ]; then
         printf '错误: 以下 dev 包下载失败（日志 %s）：\n  %s\n' \

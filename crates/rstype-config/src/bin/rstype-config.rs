@@ -253,7 +253,7 @@ fn update_state_path() -> PathBuf {
     paths::cache_dir().join("update-state.json")
 }
 
-fn resolve_update_url(cfg: &Config, url_arg: Option<&str>) -> String {
+fn resolve_update_urls(cfg: &Config, url_arg: Option<&str>, distro_key: &str) -> Vec<String> {
     let override_url = url_arg
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -262,9 +262,59 @@ fn resolve_update_url(cfg: &Config, url_arg: Option<&str>) -> String {
             let s = cfg.update_url.trim();
             (!s.is_empty()).then(|| s.to_string())
         });
-    override_url.unwrap_or_else(|| {
-        rstype_config::update::default_update_url(rstype_config::update::current_arch())
-    })
+    let arch = rstype_config::update::current_arch();
+    match override_url {
+        // 以 `/` 结尾的覆盖地址视为清单目录基址（镜像/本地 file:// 调试），同样按发行版优先、通用回退
+        Some(u) if u.ends_with('/') => {
+            rstype_config::update::manifest_urls_from_base(&u, arch, distro_key)
+        }
+        Some(u) => vec![u],
+        None => rstype_config::update::default_update_urls(arch, distro_key),
+    }
+}
+
+/// 按候选清单地址顺序拉取并校验：发行版专用清单优先，取不到/格式无效/不匹配时回退通用清单；
+/// 全部失败时返回包含已尝试地址与原因的提示。
+fn fetch_update_manifest(
+    urls: &[String],
+    arch: &str,
+    distro: &rstype_config::system_info::DistroInfo,
+) -> Result<(rstype_config::update::UpdateManifest, String, String), String> {
+    use rstype_config::update::{manifest_matches_target, parse_manifest};
+    let mut errors: Vec<String> = Vec::new();
+    for (i, url) in urls.iter().enumerate() {
+        match fetch_manifest_text(url) {
+            Ok(body) => match parse_manifest(&body) {
+                Some(m) => {
+                    if manifest_matches_target(&m, arch, distro) {
+                        let note = if i > 0 {
+                            format!("已回退到通用更新清单：{url}")
+                        } else {
+                            String::new()
+                        };
+                        return Ok((m, url.clone(), note));
+                    }
+                    let d = if m.distro.is_empty() { "通用" } else { m.distro.as_str() };
+                    let a = if m.arch.is_empty() { "通用" } else { m.arch.as_str() };
+                    let cur_d = if distro.id.is_empty() { "unknown" } else { distro.id.as_str() };
+                    errors.push(format!(
+                        "{url}: 清单 v{} 仅适用于 arch={a} / distro={d}，当前为 {arch} / {cur_d}",
+                        m.version
+                    ));
+                }
+                None => errors.push(format!("{url}: 更新清单格式无效（需要包含 version 字段的 JSON）")),
+            },
+            Err(e) => errors.push(format!("{url}: {e}")),
+        }
+    }
+    if errors.is_empty() {
+        return Err("更新清单不可用（无可用地址）".to_string());
+    }
+    if urls.len() == 1 {
+        Err(errors.pop().unwrap_or_default())
+    } else {
+        Err(format!("更新清单不可用（已尝试 {} 个地址）：{}", urls.len(), errors.join("；")))
+    }
 }
 
 fn fetch_manifest_text(url: &str) -> Result<String, String> {
@@ -368,8 +418,7 @@ fn notify_update_available(current: &str, version: &str) -> bool {
 /// `--notify` 发现新版本时发桌面通知（同一版本只提醒一次），`--json` 输出机器可读结果。
 fn cmd_check_update(url_arg: Option<&str>, auto: bool, notify: bool, json: bool) -> Result<(), String> {
     use rstype_config::update::{
-        auto_check_disabled_by_env, auto_check_due, current_arch, evaluate,
-        manifest_matches_arch, now_unix, parse_manifest, UpdateState,
+        auto_check_disabled_by_env, auto_check_due, current_arch, evaluate, now_unix, UpdateState,
     };
 
     let cfg = rstype_config::load_effective_config();
@@ -377,7 +426,8 @@ fn cmd_check_update(url_arg: Option<&str>, auto: bool, notify: bool, json: bool)
     let now = now_unix();
     let state_path = update_state_path();
     let mut state = UpdateState::load(&state_path);
-    let url = resolve_update_url(&cfg, url_arg);
+    let distro = rstype_config::system_info::detect_distro();
+    let urls = resolve_update_urls(&cfg, url_arg, &distro.update_key());
 
     if auto && !auto_check_due(cfg.check_update, &state, now) {
         if json {
@@ -390,7 +440,7 @@ fn cmd_check_update(url_arg: Option<&str>, auto: bool, notify: bool, json: bool)
         }
         return Ok(());
     }
-    if url.is_empty() {
+    if urls.is_empty() {
         if json {
             println!("{}", update_json("no_source", current, None, ""));
         } else if !auto {
@@ -400,22 +450,25 @@ fn cmd_check_update(url_arg: Option<&str>, auto: bool, notify: bool, json: bool)
         return Ok(());
     }
     if !auto && !json {
-        println!("检查更新：{url}");
+        println!("检查更新：{}", urls[0]);
     }
 
-    let result = fetch_manifest_text(&url).and_then(|body| {
-        parse_manifest(&body)
-            .ok_or_else(|| "更新清单格式无效（需要包含 version 字段的 JSON）".to_string())
-    });
-    let manifest = match result {
-        Ok(m) => m,
+    let arch = current_arch();
+    let manifest = match fetch_update_manifest(&urls, arch, &distro) {
+        Ok((m, matched_url, fallback_note)) => {
+            if !fallback_note.is_empty() && !json && !auto {
+                println!("{fallback_note}");
+            }
+            state.source = matched_url;
+            m
+        }
         Err(e) => {
             state.last_attempt = now;
             state.last_day = now / 86400;
             state.last_success = 0;
             state.clear_available();
             state.error = e.clone();
-            state.source = url.clone();
+            state.source = urls[0].clone();
             let _ = state.save(&state_path);
             if json {
                 println!("{}", update_json("error", current, None, &e));
@@ -432,8 +485,7 @@ fn cmd_check_update(url_arg: Option<&str>, auto: bool, notify: bool, json: bool)
     state.last_day = now / 86400;
     state.last_success = now;
     state.error.clear();
-    state.source = url.clone();
-    let newer = evaluate(current, &manifest) && manifest_matches_arch(&manifest, current_arch());
+    let newer = evaluate(current, &manifest);
     if newer {
         if state.version != manifest.version {
             state.downloaded.clear();
@@ -479,11 +531,6 @@ fn cmd_check_update(url_arg: Option<&str>, auto: bool, notify: bool, json: bool)
             println!("SHA256：{}", manifest.sha256);
         }
         println!("可运行 rstype-config update --install 下载、校验并安装，或在 设置 → 高级 → 自动更新 中一键更新。");
-    } else if !manifest_matches_arch(&manifest, current_arch()) {
-        println!(
-            "\n已是最新版本（v{current}）；清单中的 v{} 仅适用于 {}，当前架构 {} 不适用。",
-            manifest.version, manifest.arch, current_arch()
-        );
     } else {
         println!("\n已是最新版本（v{current}）。");
     }
@@ -493,8 +540,7 @@ fn cmd_check_update(url_arg: Option<&str>, auto: bool, notify: bool, json: bool)
 /// 下载并校验更新包；`--install` 时通过系统包管理器（pkexec 授权）安装 .deb 并重启 fcitx5。
 fn cmd_update(url_arg: Option<&str>, install: bool) -> Result<(), String> {
     use rstype_config::update::{
-        current_arch, evaluate, is_valid_sha256, manifest_matches_arch, now_unix, package_filename,
-        parse_manifest, UpdateState,
+        current_arch, evaluate, is_valid_sha256, now_unix, package_filename, UpdateState,
     };
 
     let cfg = rstype_config::load_effective_config();
@@ -502,19 +548,15 @@ fn cmd_update(url_arg: Option<&str>, install: bool) -> Result<(), String> {
     let now = now_unix();
     let state_path = update_state_path();
     let mut state = UpdateState::load(&state_path);
-    let url = resolve_update_url(&cfg, url_arg);
-    if url.is_empty() {
+    let distro = rstype_config::system_info::detect_distro();
+    let urls = resolve_update_urls(&cfg, url_arg, &distro.update_key());
+    if urls.is_empty() {
         return Err("暂无可用更新检查地址（开发版本）；调试可临时使用 --url <update.json 地址> 或环境变量 RSTYPE_UPDATE_URL。".into());
     }
-    println!("检查更新：{url}");
-    let body = fetch_manifest_text(&url)?;
-    let manifest = parse_manifest(&body)
-        .ok_or_else(|| "更新清单格式无效（需要包含 version 字段的 JSON）".to_string())?;
-    if !manifest_matches_arch(&manifest, current_arch()) {
-        return Err(format!(
-            "更新清单 v{} 仅适用于 {}，当前架构为 {}",
-            manifest.version, manifest.arch, current_arch()
-        ));
+    println!("检查更新：{}", urls[0]);
+    let (manifest, matched_url, fallback_note) = fetch_update_manifest(&urls, current_arch(), &distro)?;
+    if !fallback_note.is_empty() {
+        println!("{fallback_note}");
     }
     state.last_attempt = now;
     state.last_day = now / 86400;
@@ -557,7 +599,7 @@ fn cmd_update(url_arg: Option<&str>, install: bool) -> Result<(), String> {
             state.last_success = 0;
             state.clear_available();
             state.error = msg.clone();
-            state.source = url.clone();
+            state.source = matched_url.clone();
             let _ = state.save(&state_path);
             return Err(msg);
         }
@@ -572,7 +614,7 @@ fn cmd_update(url_arg: Option<&str>, install: bool) -> Result<(), String> {
     state.notes = manifest.notes.clone();
     state.published_at = manifest.published_at.clone();
     state.downloaded = dest.to_string_lossy().to_string();
-    state.source = url.clone();
+    state.source = matched_url;
     let _ = state.save(&state_path);
     println!("已下载并校验更新包：{}", dest.display());
 

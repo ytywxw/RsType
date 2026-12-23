@@ -56,29 +56,14 @@ namespace fcitx {
 
 namespace {
 
-// 把 fcitx5 KeySym 归一成与平台无关的 ASCII 码（标点决策在 rstype-core::punct）。
-// 返回 0 表示不是标点/括号键（引号单独由 rstype_punct_quote 处理）。
+// 把 fcitx5 KeySym 归一成与平台无关的 ASCII 码（标点决策在 rstype-core::punct）；
+// 这些标点/括号键的 KeySym 值与 ASCII 码一致，返回 0 表示非此类键（引号由 rstype_punct_quote 处理）。
 uint32_t punctCode(KeySym sym) {
     switch (sym) {
-    case FcitxKey_comma: return ',';
-    case FcitxKey_period: return '.';
-    case FcitxKey_question: return '?';
-    case FcitxKey_exclam: return '!';
-    case FcitxKey_colon: return ':';
-    case FcitxKey_semicolon: return ';';
-    case FcitxKey_parenleft: return '(';
-    case FcitxKey_parenright: return ')';
-    case FcitxKey_bracketleft: return '[';
-    case FcitxKey_bracketright: return ']';
-    case FcitxKey_braceleft: return '{';
-    case FcitxKey_braceright: return '}';
-    case FcitxKey_less: return '<';
-    case FcitxKey_greater: return '>';
-    case FcitxKey_asciitilde: return '~';
-    case FcitxKey_grave: return '`';
-    case FcitxKey_underscore: return '_';
-    case FcitxKey_dollar: return '$';
-    case FcitxKey_backslash: return '\\';
+    case ',': case '.': case '?': case '!': case ':': case ';': case '(': case ')':
+    case '[': case ']': case '{': case '}': case '<': case '>': case '~': case '`':
+    case '_': case '$': case '\\':
+        return static_cast<uint32_t>(sym);
     default: return 0;
     }
 }
@@ -92,16 +77,12 @@ uint32_t statsKeyCode(KeySym sym) {
         return static_cast<uint32_t>(sym);
     }
     switch (sym) {
-    case FcitxKey_Return:
-    case FcitxKey_KP_Enter:
-        return RSTYPE_STAT_KEY_ENTER;
+    case FcitxKey_Return: case FcitxKey_KP_Enter: return RSTYPE_STAT_KEY_ENTER;
     case FcitxKey_BackSpace:
         return RSTYPE_STAT_KEY_BACKSPACE;
     case FcitxKey_Delete:
         return RSTYPE_STAT_KEY_DELETE;
-    case FcitxKey_Tab:
-    case FcitxKey_ISO_Left_Tab:
-        return RSTYPE_STAT_KEY_TAB;
+    case FcitxKey_Tab: case FcitxKey_ISO_Left_Tab: return RSTYPE_STAT_KEY_TAB;
     case FcitxKey_Escape:
         return RSTYPE_STAT_KEY_ESC;
     case FcitxKey_Left:
@@ -112,9 +93,13 @@ uint32_t statsKeyCode(KeySym sym) {
         return RSTYPE_STAT_KEY_UP;
     case FcitxKey_Down:
         return RSTYPE_STAT_KEY_DOWN;
-    case FcitxKey_Shift_L:
-    case FcitxKey_Shift_R:
-        return RSTYPE_STAT_KEY_SHIFT;
+    // 修饰键不区分左右（左右 Shift 合并到 shift，左右 Ctrl/Alt/Win 各自合并）
+    case FcitxKey_Shift_L: case FcitxKey_Shift_R: return RSTYPE_STAT_KEY_SHIFT;
+    case FcitxKey_Caps_Lock: return RSTYPE_STAT_KEY_CAPSLOCK;
+    case FcitxKey_Control_L: case FcitxKey_Control_R: return RSTYPE_STAT_KEY_CTRL;
+    case FcitxKey_Alt_L: case FcitxKey_Alt_R: return RSTYPE_STAT_KEY_ALT;
+    case FcitxKey_Super_L: case FcitxKey_Super_R: case FcitxKey_Meta_L: case FcitxKey_Meta_R: return RSTYPE_STAT_KEY_WIN;
+    case FcitxKey_Menu: return RSTYPE_STAT_KEY_MENU;
     default:
         return 0xffffffffu;
     }
@@ -579,6 +564,7 @@ public:
     ICUUID uuid{};
     bool shiftPressed = false;
     bool shiftUsed = false;
+    long long shiftPressMs = 0;
     // ukui-menu 开始菜单：第一次键入前是否需要自动点击聚焦搜索框（失焦/重新打开后复位）
     bool ukuiMenuFocused = false;
     // 自动补全的右半字符栈（括号/引号的右半）；再次按对应右半键时跳过已有右字符，
@@ -765,7 +751,8 @@ public:
         if (bridge_) inputdBridgeReportMode(bridge_, english_);
         auto *dummy = instance_->inputContextManager().dummyInputContext();
         auto *target = (ic && ic != dummy) ? ic : instance_->lastFocusedInputContext();
-        if (target && target != dummy) instance_->showCustomInputMethodInformation(target, english_ ? "英文" : "中文");
+        if (target && target != dummy && target->hasFocus())
+            instance_->showCustomInputMethodInformation(target, english_ ? "英文" : "中文");
     }
 
     void keyEvent(const InputMethodEntry &entry, KeyEvent &keyEvent) override {
@@ -796,21 +783,22 @@ public:
         const bool release = keyEvent.isRelease();
 
         // RF-07：按键统计只做计数转发（默认关闭；Rust 侧判定并聚合，不记录内容/序列）
+        rstype_set_context_info(st->engine, ic->program().c_str(),
+                                ic->capabilityFlags().test(CapabilityFlag::Password) ? 1u : 0u);
         if (!release) {
             rstype_stats_note_key(st->engine, statsKeyCode(sym));
         }
 
         // ---- 单按 Shift 切中/英（0.35s 双击由上层热键处理，这里只区分「单独按下」）----
         if (sym == FcitxKey_Shift_L || sym == FcitxKey_Shift_R) {
-            const uint32_t shiftMode = rstype_shift_toggle(st->engine);
-            const bool isLeft = (sym == FcitxKey_Shift_L);
-            const bool toggleEnabled = (shiftMode == 0) || (shiftMode == 1 && isLeft) ||
-                                       (shiftMode == 2 && !isLeft);
-            if (!toggleEnabled) {
+            // 不区分左右 Shift：ShiftToggle 非 Off(3) 时左右 Shift 短按均可切换
+            if (rstype_shift_toggle(st->engine) == 3) {
                 return;
             }
             if (release) {
-                if (st->shiftPressed && !st->shiftUsed) {
+                // 仅短按（≤400ms）切中/英；按住 Shift 后松手不切换（长按可能是组合/选择文本）
+                if (st->shiftPressed && !st->shiftUsed &&
+                    steadyNowMs() - st->shiftPressMs <= 400) {
                     // 组合中单按 Shift：先把已经输入的字母原样上屏，
                     // 再切换中英文；不能直接 reset 把输入内容静默丢掉。
                     if (rstype_is_composing(st->engine)) {
@@ -823,8 +811,7 @@ public:
                 st->shiftPressed = false;
                 st->shiftUsed = false;
             } else {
-                st->shiftPressed = true;
-                st->shiftUsed = false;
+                st->shiftPressed = true; st->shiftUsed = false; st->shiftPressMs = steadyNowMs();
             }
             return;
         }

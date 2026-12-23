@@ -3,6 +3,20 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格，
 版本号遵循语义化版本。
 
+## [0.3.0] - 2026-12-23
+
+### 新增
+
+- **多发行版打包兼容（N-02）**：deb `Depends` 改为仅统计包内 ELF 的直接 `NEEDED`（不再带入构建机传递依赖），由新增 `scripts/deb-deps.py` 生成跨发行版备选（`libgdk-pixbuf-2.0-0 | libgdk-pixbuf2.0-0`、`libglib2.0-0t64 | libglib2.0-0`、`libuv1t64 | libuv1`）；在只提供 `libjson-c4` 的系统上构建 fcitx5 时，随包内置 `libjson-c.so.4`（`usr/lib/<multiarch>/fcitx5/`）并以 `$ORIGIN` 相对 RUNPATH 加载，解决 Ubuntu 22.04+/Debian 12+ 只有 `libjson-c.so.5` 导致 fcitx5 无法运行的问题；新增 `libjson-c-Expat.txt` 许可并入 copyright/THIRD_PARTY_NOTICES；新增 `docs/多发行版构建与安装.md` 与离线门禁 `scripts/v03-multi-distro-pkg-test.sh`；`scripts/build-fcitx5-dev.sh` 的构建开发库下载兼容新发行版改名（`libfreetype-dev`、`libgdk-pixbuf-2.0-dev`）。已按 Ubuntu 22.04/24.04、Debian 12/13 官方包索引核对依赖全部可满足（实机/容器安装矩阵待验证）。
+- **兼容性矩阵（N-03，X11 部分）**：新增 `scripts/v03-compat-test.sh` 与 `docs/兼容性矩阵.md`——隔离环境自动化验证 GTK3、Qt5、Tk(XIM)、Electron 编辑器共 13 项（预编辑候选窗、全拼上屏、中文标点、Esc 取消、Shift 大写混输、单按/双击 Shift 切换、Qt 回车原样上屏）；终端/浏览器/办公套件/IDE 与升级回滚列真机人工验证清单；Kylin V11 / Wayland 行标注待验证。
+- **Wayland / Kylin V11 代码侧准备（N-01 B 轨）**：会话启动器回退系统 fcitx5 时自动把用户级插件目录并入 `FCITX_ADDON_DIRS`（并保留系统插件目录，内置 fcitx5 分支不变）；X11 平台辅助与剪贴板服务移除无 `DISPLAY` 时硬编码回退 `:0`，纯 Wayland 无 XWayland 时方向键注入退回 `forwardKey`、UKUI 点击跳过、剪贴板 READ/写回明确报 X11 错误而历史列表仍可用；新增只读自检脚本 `scripts/v11-verify.sh` 与 `scripts/v03-wayland-prep-test.sh`。V11/Wayland 实机验证仍为阻塞项，当前不宣称支持。
+- **R-EVAL 排序专项第一轮（R-LM-01 / R-LM-02）**：评测集 `tools/eval/cases.tsv` 由 196 扩充至 **520 条**（新增 240 常用词 + 84 常用短语，隔离口径基线 517/520，门禁 `EVAL_MIN=517`）；`rstype-cli` 新增 `eval <cases.tsv>` 批量评测与 `dump <cases.tsv> [N]` 候选导出（`scripts/eval-cases.sh` 改用批量入口）；新增 `tools/eval/ngram_baseline.py` 字符级 n-gram 离线重排基线（3–8M 字本地语料，结论：无增益、不集成，Q18 建议暂缓轻量神经 LM）；错误归因与复现见内部报告。
+- **R-EVAL 词频修正表（第二轮修复）**：`rstype-dict build` 新增可选 `--overrides <词频修正表.tsv>`，在校准后的 unigram 权重上按倍率修正语料领域偏差；仓库新增 `data/lexicon-overrides.tsv`（随仓库提交，逐条注明原因：`登录 ×2.0`、`会议 ×2.0`），构建脚本/安装脚本自动传入；重建词库后评测 **519/520**（`登录qq` 首选 `登录QQ`、`会议改到明天下午两点` 首选「会议」；`登录qq` 期望改为 `登录QQ|登录qq`），门禁 `EVAL_MIN` 上调为 519。
+- **候选条下拉箭头错位**：展开提示箭头原先沿用「内容区平移后」的坐标假设计算位置，但绘制块位于 `cairo_restore()` 之后（坐标原点已是窗口左上角），导致箭头整体向左上偏移一个 `ContentMargin`（跑到右上角并被圆角裁切）；现按窗口绝对坐标定位（右边距取 `ContentMargin.Right`，纵向按 `PageButtonAlignment` 居中于内容区，含 `ContentMargin.Top` 偏移），`nextRegion_` 与实际图标矩形一致，点击/悬浮命中正常；同步更新 fcitx5 classicui 网格补丁。
+- **性能与资源门禁（N-04）**：新增 `scripts/v03-perf-memory-test.sh` 并纳入门禁——隔离测量词库加载/首次联想/整串长句 P50/单键 P50/P99 延迟回归、`rstype-cli` 引擎峰值 RSS（≤200 MB）、常驻服务 `fcitx5`/`rstype-clipboardd`/`rstype-inputd` VmRSS（80/16/16 MB）；发布门禁 `phase-r-gate.sh --bench` 的严格阈值保持不变。
+- **发行版/桌面探测与更新清单兼容（N-02 / N-05）**：`rstype-config doctor` 显示系统发行版（`/etc/os-release` 的 `PRETTY_NAME`/`ID`/`VERSION_ID` 与 deb/rpm/Arch 包格式家族，含 `RSTYPE_OS_RELEASE` 覆盖仅用于测试）及桌面/会话类型；更新清单新增可选 `distro` 字段，客户端按 `update-<distro>-<arch>.json` → `update-<arch>.json` 顺序尝试并回退（含「已回退到通用更新清单」提示；全部失败时错误含已尝试地址数与原因）；`--url` 以 `/` 结尾可作镜像/本地目录基址；`scripts/make-update-manifest.sh` 支持可选 `distro` 参数；`rstype-config update` 与 `check-update` 共用上述选择逻辑。
+- **开发者模式（N-06，`DeveloperMode` 默认关）**：设置「高级 → 开发者模式」开启需二次确认；开启后仅将**上屏事件**以明文 JSONL 写入本机 `~/.local/share/rstype/devlog.jsonl`（0600，字段封闭：版本、时间、应用名、方案 id、原始按键、转换全拼、上屏文本、上文 ≤20 字、当时候选前 10 及分数、选中序号）；不记录未上屏按键与剪贴板内容，密码框不记录（适配层透传 `CapabilityFlag::Password`），记录失败不影响打字；达到 2 MB 自动轮转到 `.1`；设置页显示条数/占用，支持导出（0600）与一键清空；`rstype-config logs` / 诊断导出不含 devlog，不上传、不参与同步与插件；关闭时不建文件、零开销。适配层新增透传导出 `rstype_set_context_info`（ABI 仍为 8）。
+
 ## [0.2.0] - 2026-12-22
 
 ### 新增
@@ -42,6 +56,13 @@
 - **剪贴板面板候选框优化**：剪贴板面板按约 8 个汉字宽预览长文本（超出以 … 截断，图片显示「图片 W×H」），常规候选条与展开网格每行约 3 条，不再一条长文本占满整行或在右侧留下大片空白；选中仍上屏完整剪贴板内容。
 - **统计页默认范围**：按键热力图「统计范围」默认选中「今日」。
 - **托盘图标显示成实心蓝色方块**：改为多尺寸透明 PNG（16/22/24/32/48/64/128/256），不再依赖部分面板 SVG 渲染器不支持的遮罩，深/浅任务栏均正常显示圆形镂空徽标。
+- **Shift 切换与提示细节**：短按 Shift（≤400ms）才切换中英文，按住 Shift 后松手不再切换；无输入焦点时按 Shift 不再弹出「中文/英文」提示（仅 `hasFocus()` 的输入框才提示）。
+- **大写英文前缀混合候选**：全拼中文状态下输入「大写英文前缀 + 小写拼音」时，除原样字面词外生成混合候选（如 `Upan` → 候选含 `U盘`、`Cyuyan` → `C语言`、`Bzhan` → `B站`），便于输入 U 盘、C 语言等中英混合词。
+- **候选条右端被裁与右侧闪烁**：取消经典界面横排候选条按 22 个行高硬截断宽度，改用本页全部候选的实际自然宽度（极端超宽仅由屏幕宽兜底），右端候选不再被窗口裁掉；右侧向下展开箭头改按内容区尺寸定位并修正点击/悬浮命中区域，不再被右缘裁掉一截或错位；宽度稳定后右侧不再来回跳动闪烁。
+- **热力图「其他」格**：未单列的按键（CapsLock、Ctrl/Alt、功能键、小键盘等）一直计入 `keys["other"]`，但热力图未绘制该格；现新增「其他」键格并在摘要说明其包含范围。
+- **热力图按键单独统计与修饰键合并**：CapsLock 单独为 `capslock`；左右 Shift 合并为 `shift`，左右 Ctrl / Alt / Win（Super/Meta）分别合并为 `ctrl` / `alt` / `win`，Menu 为 `menu`（新增 `RSTYPE_STAT_KEY_CAPSLOCK/CTRL/WIN/ALT/MENU`；旧 `SHIFT_L/SHIFT_R` 仅兼容）；热力图补全底行 Ctrl / Win / Alt / Space / Alt / Win / Ctrl / Menu，左右修饰键两格共用合计计数；旧统计文件中的 `shift_l`/`shift_r` 展示时合并到 `shift`；反引号等可见 ASCII 键继续独立统计。
+- **中英文切换不再区分左右 Shift**：设置「快捷键 → 状态切换」与首次向导的中英文切换改为「开启 / 关闭」两项（写入 `ShiftToggle=Both|Off`）；旧配置 `Left`/`Right` 兼容视为开启，左右 Shift 短按均可切换，仅 `Off` 关闭。
+- **热力图右侧符号键按物理键归并**：核心 `key_label` 将 Shift 组合符号归并到物理底键（`!`→`1`、`@`→`2`、`?`→`/`、`"`→`'`、`:`→`;`、`+`→`=`、`_`→`-`、`{`→`[`、`}`→`]` 等），按 Shift+符号时底键格也会着色；设置页 `stats_key_counts` 对旧统计文件中的 Shift 符号标签同样归并（如旧的 `"`、`:`、`(` 分别计入 `'`、`;`、`9`），历史计数不丢。
 - **托盘图标显示空白**：面板运行中会缓存图标目录（旧 SVG 已从目录移除后仍按缓存路径查找失败）；现同时安装不带 `mask` 的 `evenodd` 单路径 SVG 到 `scalable/apps` 作为兼容回退（Qt 等渲染器均可正确镂空），多尺寸 PNG 保持为主；安装脚本不再删除该路径，避免升级后托盘空白，若面板仍持旧缓存可按 Shift/重载输入法或注销重新登录刷新。
 - **托盘图标在「深浅」窗口外观下颜色不对与主题切换延迟**：UKUI「窗口外观」分深浅（`ukui-default`）/深色（`ukui-dark`）/浅色（`ukui-light`）/自动四档；深浅与深色任务栏均为深色背景（应浅底图标），浅色任务栏为浅色背景（应深底图标），原按 `dark-mode`/样式名含 dark 判断把深浅误判为浅色任务栏而用了深蓝底，且深浅→深色需切换图标出现延迟；现仅 `ukui-light` 返回深底 `rstype-tray-dark`，其余返回浅底 `rstype-tray-light`（自动等其余值默认浅底），深浅↔深色不再切换图标、延迟消失。
 - **剪贴板页面显示不全与列表操作**：常用语/剪贴板页去掉嵌套滚动区、改由外层页面统一滚动，单行省略列表行并加悬浮图标按钮，列表完整可达；已置顶改为图钉常显强调色，不再占一行文案。

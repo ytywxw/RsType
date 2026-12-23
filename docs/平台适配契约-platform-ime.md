@@ -16,10 +16,10 @@
 
 | 层 | 载体 | 说明 |
 |---|---|---|
-| 引擎层（C ABI） | `crates/rstype-ffi`（`addon/rstype.h`） | `rstype_*` 函数：按键/动作、状态、文本/候选/提示、剪贴板同步、统计、平台辅助 |
+| 引擎层（C ABI） | `crates/rstype-ffi`（`addon/rstype.h`） | `rstype_*` 函数：按键/动作、状态、文本/候选/提示、剪贴板同步、统计、开发者模式上下文（`rstype_set_context_info`）、平台辅助 |
 | 输入服务层 | `rstype-inputd`（D-Bus `org.rstype.Input` + Unix socket） | 模式查询/下发（`SetMode`/`Mode`/`Version`），经 IPC 驱动 addon 适配层 |
-| 剪贴板服务层 | `rstype-clipboardd`（Unix socket） | X11 文本/PNG/INCR 读写、图片落盘、历史持久化、写回与粘贴 |
-| 平台适配层 | `crates/rstype-platform-x11` | XTest 方向键注入、UKUI 开始菜单窗口查找与搜索框点击 |
+| 剪贴板服务层 | `rstype-clipboardd`（Unix socket） | X11 文本/PNG/INCR 读写、图片落盘、历史持久化、写回与粘贴；无 X11/XWayland 时读/写报 X11 错误、历史列表接口仍可用（Wayland 剪贴板协议留待 v0.8） |
+| 平台适配层 | `crates/rstype-platform-x11` | XTest 方向键注入、UKUI 开始菜单窗口查找与搜索框点击；仅使用 `DISPLAY` 指定的显示，无 `DISPLAY` 不回退 `:0`（纯 Wayland 无 XWayland 时返回不可用并降级） |
 
 所有 FFI 约定：返回 `const char*` 的字符串由引擎内部缓存，生命周期到下一次调用；返回动作码
 `0=未处理 / 1=已更新 / 2=上屏（随后用 rstype_commit_text 取文本）`；空指针返回安全默认值；
@@ -29,13 +29,15 @@ panic 在边界捕获；`ABI_VERSION = 8`（不兼容变更递增，`rstype_abi_
 
 适配层收到 fcitx5 `KeyEvent` 后按固定顺序判断并转发（业务判定在 Rust）：
 
-1. **释放事件**（`isRelease()`）直接返回（单按 Shift 例外：松开时若未复用则切中/英）。
+1. **释放事件**（`isRelease()`）直接返回（短按 Shift 例外：按下 ≤400ms、未被其它键复用且松手时切中/英；长按后松手不切换）。
 2. **统计计数**（RF-07）：每个非释放按键调用一次
-   `rstype_stats_note_key(engine, code)`，`code` 为可见 ASCII 原样或固定功能键码
-   （`RSTYPE_STAT_KEY_ENTER/BACKSPACE/DELETE/TAB/ESC/LEFT/RIGHT/UP/DOWN/SHIFT`）；
+   `rstype_stats_note_key(engine, code)`，`code` 为可见 ASCII 物理键（核心按物理键位归并：
+   大写字母归小写、Shift 组合符号归底键，如 `!`→`1`、`?`→`/`、`"`→`'`、`:`→`;`）或固定功能键码
+   （`RSTYPE_STAT_KEY_ENTER/BACKSPACE/DELETE/TAB/ESC/LEFT/RIGHT/UP/DOWN/SHIFT/CAPSLOCK/CTRL/WIN/ALT/MENU`；左右修饰键合并，旧版 `SHIFT_L`/`SHIFT_R` 仅用于兼容旧统计记录）；
    映射由适配层 `statsKeyCode(KeySym)` 完成，核心不认识 fcitx5/KeySym。
 3. **修饰键**：`ctrl/alt/super/shift` 由 fcitx5 `KeyStates` 提供；单按 Shift 切中/英由
-   `rstype_shift_toggle(engine)`（0 左右 / 1 仅左 / 2 仅右 / 3 关闭）决定是否生效。
+   `rstype_shift_toggle(engine)` 决定是否生效（仅 `Off`/3 关闭；旧值 1/2 兼容视为开启，适配层不再区分左右 Shift，左右 Shift 均可切换），仅按下时长
+   ≤400ms 的短按生效（长按后松手不切换）。
 4. **标点/配对/引号**（RF-02）：适配层把 `KeySym` 归一成 ASCII 码（`punctCode`），调用
    - `rstype_punct_handle(engine, code, flags, &out)`，`flags` bit0=英文模式、bit1=半角标点；
    - `rstype_punct_quote(engine, double_quote, flags, &out)`；
@@ -52,7 +54,8 @@ panic 在边界捕获；`ABI_VERSION = 8`（不兼容变更递增，`rstype_abi_
    - **大写字母（Shift / CapsLock）**：英文模式下直出大小写字母；**全拼中文状态**下适配层把大写字符经
      `rstype_process_char(engine, 'A'..'Z')` 送入核心（不再直接上屏），核心在 `input` 中保留大小写并生成
      含原样字面词的中文/英文候选（如 `RsType` 首项为 `RsType`），预编辑原样显示、不按音节插分隔符，
-     空格/数字选词、回车原样上屏并保留大小写；双拼/五笔下 `V`/`U` 仍走 `rstype_upper_v_mode` 分支，
+     空格/数字选词、回车原样上屏并保留大小写；开头连续大写英文前缀 + 其余小写拼音还会在字面候选后
+     生成混合候选（如 `Upan` 含 `U盘`、`Cyuyan` 含 `C语言`）；双拼/五笔下 `V`/`U` 仍走 `rstype_upper_v_mode` 分支，
      其余大写保持原直出行为。
    - **R-18 自动空格**（v0.2 WP-02，`AutoSpaceCJKAlpha` / `AutoSpaceCJKDigit`，默认关）：
      引擎提交（`rstype_commit_text`）已按开关插入边界空格；适配层直出 ASCII 字母/全角字符前调用
@@ -186,6 +189,10 @@ panic 在边界捕获；`ABI_VERSION = 8`（不兼容变更递增，`rstype_abi_
      与用户级安装脚本在尚无用户配置时写 pending，图形会话（`DISPLAY`/`WAYLAND_DISPLAY` 非空）中延迟
      2 秒调用 `rstype-settings --wizard-only` 弹出独立向导；完成后写 done 并删除 pending；设置窗口
      `--wizard` 与 `RSTYPE_SKIP_WIZARD=1` 语义保留（`rstype-config setup` 生成 `rstype.conf` 不再影响判定）。
+     - **系统 fcitx5 与用户级插件路径**：会话启动器回退到系统 fcitx5（非内置 `$SELF_DIR/fcitx5`）且
+       `FCITX_ADDON_DIRS` 未设置时，把 `~/.local/lib/<multiarch>/fcitx5`（含 `librstype.so`）并入
+       `FCITX_ADDON_DIRS` 并保留系统插件目录（fcitx5 设置该变量会替换默认搜索路径）；内置 fcitx5 分支
+       不设置该变量。`/usr` 只读（ostree/KARE）环境仅使用用户级目录，不依赖写入 `/usr`。
 6. **动作执行**：动作码 `2` 时用 `rstype_commit_text(engine)` 取文本并 `commitString`，同时调用
    `rstype_stats_note_commit(engine, text)` 仅累计字符数；若 `rstype_last_commit_image(engine)`
    非空则不走文本上屏，改通知剪贴板服务写回图片并异步粘贴（见 §5）。
@@ -200,7 +207,7 @@ panic 在边界捕获；`ABI_VERSION = 8`（不兼容变更递增，`rstype_abi_
 |---|---|---|
 | 中/英模式 | 适配层持有（全局跨应用），对外经 `rstype-inputd` 同步 | `org.rstype.Input.Mode()/SetMode(s)`；IPC 见 §8；切换后 `english_`、状态栏动作 `中/英` 更新，并通过 `MODE\tcn|en` 上报；同时经 `Instance::showCustomInputMethodInformation(ic, "中文"/"英文")` 在输入框附近弹出当前模式提示（托盘图标固定为品牌图标，不随模式切换） |
 | 标点全/半角 | 配置默认 `PunctuationStyle` + 适配层状态栏覆盖 | `rstype_punctuation_style(engine)` 返回配置值（0 全角 / 1 半角）；`rstype_set_punctuation_style(engine, style)` 为状态栏覆盖写入 |
-| Shift 切换策略 | 配置 `ShiftToggle` | `rstype_shift_toggle(engine)`（0 左右 / 1 左 / 2 右 / 3 关） |
+| Shift 切换策略 | 配置 `ShiftToggle` | `rstype_shift_toggle(engine)`：`Both`(0) 开启、`Off`(3) 关闭；旧值 `Left`(1)/`Right`(2) 兼容视为开启，适配层不区分左右 Shift |
 | 状态栏显示 | 配置 `ShowStatusBar` | `rstype_show_status_bar(engine)`；适配层注册 6 个 `SimpleAction`：`rstype-toggle-language`（中/英）、`rstype-toggle-punct`（全角/半角标点，可勾选）、`rstype-sep-input`（分隔线）、`rstype-toggle-trad`（繁体输出，可勾选，调 `rstype_trad_enabled` / `rstype_toggle_trad` 写回配置并同步本进程其他引擎重载）、`rstype-sep-tools`（分隔线）、`rstype-env-toggle`（仅异步调用 `rstype-config env toggle`）；按顺序随 `ShowStatusBar` 一起添加/移除；并常驻添加到 `dummyInputContext` 状态栏，托盘菜单在当前输入上下文无动作（无焦点/非 RsType/未激活）时回退显示完整动作（补丁 `tray-status-fallback`）。中英文切换时适配层只同步状态栏动作文本（托盘图标固定不随模式变化）。剪贴板/常用语不注册托盘动作，仍由 `v` 工具栏进入 |
 | 托盘图标 | 适配层（`InputMethodEngineV2` 子模式覆写 + 只读 GSettings） | `subModeIconImpl` 按 UKUI「窗口外观」（`org.ukui.style` `style-name`，只读、无缓存）选择品牌圆形镂空徽标，不随中英文切换：仅浅色（`ukui-light`，浅色任务栏）返回深底镂空 `rstype-tray-dark`；深浅（`ukui-default`，任务栏为深色）与深色（`ukui-dark`）返回浅底镂空 `rstype-tray-light`；`ukui-auto`（自动）等其余值默认浅底；非 UKUI 回退 `GTK_THEME`（含 dark 用浅底，其余深底）。随包安装于 hicolor `16x16`–`256x256` 的 `apps/`（透明 PNG，避免部分面板 SVG 渲染忽略遮罩显示成实心方块），并附 `scalable/apps` 的无 `mask` `evenodd` 单路径 SVG 作为兼容回退（面板已缓存旧 SVG 路径或缺少 PNG 时仍能正确镂空，不出现蓝方块/空白）；无 `subModeLabelImpl` 与状态文字；不新增 FFI 导出，ABI 仍为 8 |
 | 全角字符模式 | 适配层状态（Shift+Space 切换，默认半角） | 仅对直接输出 ASCII 的路径生效，不进入核心业务 |
@@ -215,7 +222,8 @@ panic 在边界捕获；`ABI_VERSION = 8`（不兼容变更递增，`rstype_abi_
 
 **切换提示与托盘图标**：单按 Shift、状态栏/托盘菜单 `rstype-toggle-language`、以及 `SetMode`
 应用模式时，适配层调用 `Instance::showCustomInputMethodInformation(target, "中文" / "英文")`
-在输入框上方临时显示当前模式（约 1 秒，复用 fcitx5 候选窗 AuxUp 提示）。托盘图标由
+在输入框上方临时显示当前模式（约 1 秒，复用 fcitx5 候选窗 AuxUp 提示；仅当目标输入上下文 `hasFocus()`
+为真才显示，无输入焦点时不弹）。托盘图标由
 `InputMethodEngineV2` 的 `subModeIconImpl` 按 UKUI 窗口外观返回品牌圆形镂空徽标
 （`rstype-tray-light` 浅底用于深浅/深色任务栏，`rstype-tray-dark` 深底用于浅色任务栏；`ukui-auto` 等其余值默认浅底），
 不随中英文切换，无 `subModeLabelImpl` 状态文字，不依赖候选项文本，也不新增导出。
@@ -236,8 +244,9 @@ panic 在边界捕获；`ABI_VERSION = 8`（不兼容变更递增，`rstype_abi_
   （约 8 个汉字宽，超出以 … 截断；图片候选按「图片 W×H」占 2 列），常规候选条每页约 3 条、
   展开网格每行 3 条；`rstype_grid_span` 与分页都按预览宽度计算，选中仍提交完整剪贴板文本。
   水平候选条右侧不再绘制左右翻页箭头，改为单个向下展开箭头（由主题 `next` 图标旋转 90°，提示按
-  `↓` 可展开，点击等同发送 `FcitxKey_Down`）；翻页使用 `PgUp`/`PgDn`/滚轮。含大写字母的混写输入首项为
-  保留原始大小写的字面候选。
+  `↓` 可展开，点击等同发送 `FcitxKey_Down`）；箭头按内容区尺寸定位并修正点击/悬浮命中区域，避免被右缘裁掉；
+  横排宽度按本页全部候选的实际自然宽度自适应（不再按 22 个行高硬截断），极端超宽仅由屏幕宽度兜底；翻页使用 `PgUp`/`PgDn`/滚轮。含大写字母的混写输入首项为
+  保留原始大小写的字面候选，大写英文前缀 + 小写拼音在其后给出混合候选（`Upan`→`U盘`）。
 - **auxDown 提示**：`rstype_hint_text(engine)`（v 计算器空表达式提示、剪贴板空面板/降级提示、u 模式无候选时的简短用法/继续输入引导）
   非空时走 `panel.setAuxDown`，不显示候选列表但仍显示当前预编辑；提示文本由引擎在 Rust 侧生成。
   u 模式单打 `u` 的提示为两行短句（`u 模式：笔画 h横 s竖 p撇 n点 z折` / `拆字输部件拼音 · 回车输出原字母`），
@@ -297,9 +306,36 @@ panic 在边界捕获；`ABI_VERSION = 8`（不兼容变更递增，`rstype_abi_
   `StatsEnabled=False` 并重载（addon 落盘并清空内存累计）再删除统计文件、恢复原开关并重载，避免
   内存数据写回。设置页「刷新」按钮先触发一次 `ReloadAddonConfig`（`rstype_engine_reload` 末尾调用
   `rstype_stats_flush()` 将运行中未落盘的统计写盘）再读取磁盘，避免只读到旧数据。设置页「按键热力图」只读汇总每日文件的 `keys` 计数（今日/近 7 天/近 30 天/全部），
-  在自绘键盘上按 log 归一化着色并悬停显示次数；不读取输入内容、候选或按键顺序，无新增数据字段。
+  在自绘键盘上按 log 归一化着色并悬停显示次数；核心 `key_label` 按物理键位归并
+  （大写字母归小写，Shift 组合符号归底键：`!`→`1`、`?`→`/`、`"`→`'`、`:`→`;`、`+`→`=`、`_`→`-` 等），
+  CapsLock 单独以 `capslock` 统计；左右 Shift 合并为 `shift`，左右 Ctrl/Win/Alt 分别合并为 `ctrl`/`win`/`alt`，
+  Menu 为 `menu`（热力图左右两格共用同一合计计数）；旧统计文件中的 `shift_l`/`shift_r` 与 Shift 符号标签在
+  设置页展示时分别归并到 `shift` 与对应底键；功能键、导航键、小键盘等未单列按键由核心归入 `keys["other"]`
+  并显示在热力图「其他」格；不读取输入内容、候选或按键顺序，无新增数据字段。
 - **隐私边界**：统计管理器是进程级单例（多输入上下文共享）；addon 只做计数转发与上屏字符数
   上报，不保存文本；密码框无法可靠识别需向用户明示（规划 R-45a）。
+
+## 6.1 开发者模式（devlog）契约（N-06）
+
+- **配置**：`DeveloperMode` 默认 `False`；关闭时不建文件、不采集候选/上下文（引擎热路径只做一次
+  bool 判断）。开启需经设置页二次确认（直接写配置同样生效，不弹窗；与既有配置键一致）。
+- **记录范围**：只记录**上屏事件**（候选选择、码表自动上屏、回车原样上屏、以词定字），每条一条 JSONL；
+  不做常规日志、不记录未上屏按键、剪贴板内容、按键序列或时间间隔。字段封闭：
+  `version`、`time`（本地时间 `YYYY-MM-DD HH:MM:SS`）、`app`、`scheme`、`raw_keys`、`pinyin`、
+  `commit_text`、`context`（上文末 ≤20 字）、`candidates`（前 10 项 `{text, score}`）、`selected`
+  （全局候选序号，回车原样上屏为 `null`）。
+- **文件与权限**：`~/.local/share/rstype/devlog.jsonl`（`RSTYPE_DEVLOG` 可覆盖），0600，追加写入、
+  每次写完关闭；超过 2 MB 自动轮转到 `devlog.jsonl.1`（只保留一份旧文件）。
+- **密码框与降级**：适配层在 `keyEvent` 中调用新增导出
+  `rstype_set_context_info(engine, program, password)` 透传应用名与 fcitx5 `CapabilityFlag::Password`；
+  关闭开发者模式时该导出立即返回（不复制字符串）；密码框不采集、不写记录；终端 sudo / 自绘密码框
+  无法识别，设置页明示。写入失败（权限/磁盘）静默忽略，不影响打字。
+- **设置页**：高级页「开发者模式」卡片显示开/关状态、条数与占用，提供导出（合并 `.1` 与当前文件、
+  权限 0600）与一键清空（删除当前与 `.1`）。`rstype-config logs` / 诊断导出不含 devlog 路径与内容；
+  不上传、不参与同步与插件。
+- **v0.3 N-06 实现**（ABI 仍为 8，只增导出）：核心 `rstype_core::devlog`（记录结构/序列化/轮转/清空）
+  与 `Engine::set_devlog_enabled` / `set_devlog_context` / `take_devlog_record`；FFI `RsEngine` 在
+  `Action::Commit` 后落盘；addon 只增加一行上下文透传调用（行数 1583/1600、`rstype.h` 155/160；2026-12-23 将 `punctCode` 的标点 KeySym→ASCII 白名单合并为单 switch，回收 15 行预算供后续版本桥接）。
 
 ## 7. 配置、Reload、Restart、Profile 与主题契约（RF-03）
 
@@ -376,9 +412,11 @@ panic 在边界捕获；`ABI_VERSION = 8`（不兼容变更递增，`rstype_abi_
 |---|---|
 | 剪贴板服务不可用 | 面板提示「剪贴板历史不可用」；打字/配对不受影响；30 秒节流兜底拉起 |
 | 输入服务不可用 | 无 D-Bus 模式下发；本地 Shift/状态栏切换照常；后台重连 |
-| X11/XTest 不可用 | 方向键注入退回 `forwardKey`；UKUI 点击跳过 |
+| X11/XTest 不可用 | 方向键注入退回 `forwardKey`；UKUI 点击跳过；剪贴板 READ/写回明确报 X11 错误（历史列表仍可用） |
 | 配置缺失/非法 | 回退默认值并保留未知键；旧配置只读迁移 |
 | 统计关闭（默认） | 所有统计 FFI 立即返回，不写任何文件 |
+| 开发者模式关闭（默认） | 不建文件、不采集快照；`rstype_set_context_info` 立即返回 |
+| 开发者模式写 devlog 失败 | 静默忽略写入错误，不影响打字 |
 
 ## 11. 版本与扩展
 

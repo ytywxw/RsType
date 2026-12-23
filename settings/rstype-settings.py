@@ -27,7 +27,7 @@ from pathlib import Path
 
 from PyQt5 import QtCore, QtGui, QtWidgets
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 # ---------------------------------------------------------------------------
 # 路径
@@ -270,6 +270,14 @@ def stats_summary():
 HEATMAP_SCOPES = ("today", "7", "30", "all")
 
 
+# 旧统计文件中的 Shift 组合符号标签 → 物理底键（新版核心已按物理键归并，这里兼容历史数据）
+SHIFT_SYMBOL_TO_KEY = {
+    "~": "`", "!": "1", "@": "2", "#": "3", "$": "4", "%": "5", "^": "6", "&": "7",
+    "*": "8", "(": "9", ")": "0", "_": "-", "+": "=", "{": "[", "}": "]", "|": "\\",
+    ":": ";", '"': "'", "<": ",", ">": ".", "?": "/",
+}
+
+
 def stats_key_counts(days=None, scope="7"):
     """汇总各键次数（仅键标签计数，不含输入内容或按键顺序）。
     scope: today 今日 / 7 近 7 天 / 30 近 30 天 / all 全部记录。"""
@@ -295,7 +303,12 @@ def stats_key_counts(days=None, scope="7"):
         if start is not None and d < start:
             continue
         for k, v in (day.get("keys") or {}).items():
+            k = SHIFT_SYMBOL_TO_KEY.get(k, k)
             out[k] = out.get(k, 0) + int(v)
+    # 兼容旧统计文件：左右 Shift（旧合并 shift / 旧 shift_l、shift_r）统一合并到 shift
+    for _k in ("shift_l", "shift_r"):
+        if _k in out:
+            out["shift"] = out.get("shift", 0) + out.pop(_k)
     return out
 
 
@@ -379,6 +392,29 @@ def load_valid_update_state():
     if version and not is_newer_version(version):
         return {}
     return state
+
+
+def devlog_path():
+    """N-06 开发者模式日志（仅记录上屏事件，明文 JSONL，0600）。"""
+    return data_dir() / "devlog.jsonl"
+
+
+def devlog_rotated_path():
+    return devlog_path().with_name(devlog_path().name + ".1")
+
+
+def devlog_stats():
+    """返回 (条数, 占用字节数)，含轮转备份 .1。"""
+    entries = 0
+    total_bytes = 0
+    for p in (devlog_path(), devlog_rotated_path()):
+        try:
+            raw = p.read_bytes()
+        except OSError:
+            continue
+        total_bytes += len(raw)
+        entries += sum(1 for line in raw.splitlines() if line.strip())
+    return entries, total_bytes
 
 
 def rstype_conf_path():
@@ -630,6 +666,7 @@ DEFAULT_RSTYPE = {
     "SyllableSeparator": "Apostrophe",
     "CursorMoveMode": "False",
     "TraditionalOutput": "False",
+    "DeveloperMode": "False",
     "UmodeEnabled": "True",
     "WubiAutoCommit": "True",
     "WubiShowRemaining": "True",
@@ -1189,18 +1226,22 @@ HEATMAP_ROWS = [
     [("Tab", "tab", 1.6), ("Q", "q", 1.0), ("W", "w", 1.0), ("E", "e", 1.0), ("R", "r", 1.0),
      ("T", "t", 1.0), ("Y", "y", 1.0), ("U", "u", 1.0), ("I", "i", 1.0), ("O", "o", 1.0),
      ("P", "p", 1.0), ("[", "[", 1.0), ("]", "]", 1.0), ("\\", "\\", 1.3)],
-    [("Caps", None, 1.9), ("A", "a", 1.0), ("S", "s", 1.0), ("D", "d", 1.0), ("F", "f", 1.0),
+    [("Caps", "capslock", 1.9), ("A", "a", 1.0), ("S", "s", 1.0), ("D", "d", 1.0), ("F", "f", 1.0),
      ("G", "g", 1.0), ("H", "h", 1.0), ("J", "j", 1.0), ("K", "k", 1.0), ("L", "l", 1.0),
      (";", ";", 1.0), ("'", "'", 1.0), ("Enter", "enter", 2.0)],
-    [("Shift", None, 2.5), ("Z", "z", 1.0), ("X", "x", 1.0), ("C", "c", 1.0), ("V", "v", 1.0),
+    [("Shift", "shift", 2.5), ("Z", "z", 1.0), ("X", "x", 1.0), ("C", "c", 1.0), ("V", "v", 1.0),
      ("B", "b", 1.0), ("N", "n", 1.0), ("M", "m", 1.0), (",", ",", 1.0), (".", ".", 1.0),
      ("/", "/", 1.0), ("Shift", "shift", 2.5)],
+    [("Ctrl", "ctrl", 1.5), ("Win", "win", 1.5), ("Alt", "alt", 1.5), ("Space", "space", 5.2),
+     ("Alt", "alt", 1.5), ("Win", "win", 1.5), ("Ctrl", "ctrl", 1.5), ("Menu", "menu", 1.5)],
     [("Esc", "esc", 1.3), ("←", "left", 1.1), ("↓", "down", 1.1), ("↑", "up", 1.1),
-     ("→", "right", 1.1), ("Space", "space", 5.4), ("Del", "delete", 1.3)],
+     ("→", "right", 1.1), ("Del", "delete", 1.3), ("其他", "other", 3.0)],
 ]
 HEATMAP_KEY_NAMES = {
     "space": "空格", "enter": "回车", "backspace": "退格", "tab": "Tab",
-    "shift": "Shift", "esc": "Esc", "delete": "Delete", "left": "←", "right": "→",
+    "shift": "Shift（左右合计）", "capslock": "CapsLock", "ctrl": "Ctrl（左右合计）",
+    "win": "Win（左右合计）", "alt": "Alt（左右合计）", "menu": "Menu",
+    "esc": "Esc", "delete": "Delete", "left": "←", "right": "→",
     "up": "↑", "down": "↓", "other": "其他",
 }
 
@@ -1213,7 +1254,7 @@ class KeyHeatmapWidget(QtWidgets.QWidget):
         self._counts = {}
         self._rects = []
         self.setMouseTracking(True)
-        self.setMinimumHeight(190)
+        self.setMinimumHeight(210)
         self.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
 
     def set_counts(self, counts):
@@ -3415,12 +3456,12 @@ class SettingsWindow(QtWidgets.QWidget):
 
         # 1) 状态切换
         self.combo_shift = SelectBox()
-        for label, _data in [("左右 Shift", "Both"), ("仅左 Shift", "Left"), ("仅右 Shift", "Right"), ("关闭", "Off")]:
+        for label, _data in [("开启", "Both"), ("关闭", "Off")]:
             self.combo_shift.addItem(label, _data)
         self.combo_shift.currentIndexChanged.connect(self._on_shift_toggle)
-        shift_desc = "单按 Shift 切换中英文；可选左右 Shift / 仅左 / 仅右 / 关闭（组合中单按 Shift 先上屏已输入字母）"
+        shift_desc = "短按 Shift（左右均可）切换中英文，可开启或关闭（组合中单按 Shift 先上屏已输入字母）"
         shift_row = self._shortcut_row("中英文切换", shift_desc, extra=self.combo_shift)
-        shift_hay = self._shortcut_hay("中英文切换", shift_desc, keywords="shift 中英 中英文 切换 左右 仅左 仅右 关闭", tag="可修改")
+        shift_hay = self._shortcut_hay("中英文切换", shift_desc, keywords="shift 中英 中英文 切换 开关 关闭", tag="可修改")
         add_group("状态切换", [
             (shift_row, shift_hay),
             toggle_entry("TraditionalOutput", "繁体输出", "输入简体拼音，候选与上屏统一显示为繁体", tag="状态栏", keywords="繁体 简体 输出"),
@@ -3496,7 +3537,8 @@ class SettingsWindow(QtWidgets.QWidget):
 
     def _sync_shortcuts_controls(self):
         if hasattr(self, "combo_shift"):
-            shift_map = {"Both": 0, "Left": 1, "Right": 2, "Off": 3}
+            # 不区分左右 Shift：旧配置 Left/Right 均视为开启
+            shift_map = {"Both": 0, "Left": 0, "Right": 0, "Off": 1}
             self.combo_shift.blockSignals(True)
             self.combo_shift.setCurrentIndex(shift_map.get(self.cfg.get("ShiftToggle", "Both"), 0))
             self.combo_shift.blockSignals(False)
@@ -3844,6 +3886,34 @@ class SettingsWindow(QtWidgets.QWidget):
         row_upd.addWidget(self.lbl_update_status, 1)
         cl.addLayout(row_upd)
 
+        # 开发者模式（N-06，默认关；上屏事件仅本机 0600 JSONL）
+        cl = self._new_card(lay, "开发者模式")
+        self.chk_developer_mode = QtWidgets.QCheckBox("启用开发者模式（默认关闭，仅本机记录上屏事件）")
+        self.chk_developer_mode.setCursor(QtCore.Qt.PointingHandCursor)
+        self.chk_developer_mode.setChecked(str(self.cfg.get("DeveloperMode", "False")).strip() == "True")
+        self.chk_developer_mode.stateChanged.connect(self._on_toggle_developer_mode)
+        cl.addWidget(self.chk_developer_mode)
+        lbl_dev_desc = QtWidgets.QLabel(
+            "开启后仅把上屏事件明文写入本机 devlog.jsonl（权限 0600），用于排序调试与生成评测用例；"
+            "不记录未上屏按键与剪贴板内容，密码框不记录（终端 sudo / 自绘密码框无法识别），"
+            "不上传、不参与诊断日志导出。关闭时不建文件、零开销。")
+        lbl_dev_desc.setObjectName("rowDesc")
+        lbl_dev_desc.setWordWrap(True)
+        cl.addWidget(lbl_dev_desc)
+        self._add_separator(cl)
+        row_dev = QtWidgets.QHBoxLayout()
+        row_dev.setSpacing(10)
+        self.lbl_devlog_status = QtWidgets.QLabel("")
+        self.lbl_devlog_status.setObjectName("hint")
+        self.lbl_devlog_status.setWordWrap(True)
+        self.btn_export_devlog = make_button("导出开发者记录…", "ghost", self._on_export_devlog)
+        self.btn_clear_devlog = make_button("清空开发者记录", "danger", self._on_clear_devlog)
+        row_dev.addWidget(self.lbl_devlog_status, 1)
+        row_dev.addWidget(self.btn_export_devlog)
+        row_dev.addWidget(self.btn_clear_devlog)
+        cl.addLayout(row_dev)
+        self._refresh_devlog()
+
         # 维护工具
         cl = self._new_card(lay, "维护工具")
         tools = [
@@ -4004,6 +4074,10 @@ class SettingsWindow(QtWidgets.QWidget):
                 cb.blockSignals(True)
                 cb.setChecked(self.cfg.get(key, DEFAULT_RSTYPE.get(key, "False")) != "False")
                 cb.blockSignals(False)
+        if hasattr(self, "chk_developer_mode"):
+            self.chk_developer_mode.blockSignals(True)
+            self.chk_developer_mode.setChecked(str(self.cfg.get("DeveloperMode", "False")).strip() == "True")
+            self.chk_developer_mode.blockSignals(False)
         # 数据缺失时置灰对应开关（核心/FFI 已自动回退：u 模式关闭、繁体回退简体）
         if "UmodeEnabled" in self.feature_checks:
             cb = self.feature_checks["UmodeEnabled"]
@@ -4404,7 +4478,7 @@ class SettingsWindow(QtWidgets.QWidget):
         self._apply_scheme_choice(key)
 
     def _on_shift_toggle(self, idx):
-        val = {0: "Both", 1: "Left", 2: "Right", 3: "Off"}.get(idx, "Both")
+        val = "Off" if idx == 1 else "Both"
         self.cfg["ShiftToggle"] = val
         write_ini_keys(rstype_conf_path(), {"ShiftToggle": val})
         reload_addon("rstype")
@@ -4705,7 +4779,8 @@ class SettingsWindow(QtWidgets.QWidget):
 
                 top_txt = " · ".join(f"{_key_name(k)} {v} 次" for k, v in top)
                 scope_name = ("今日", "近 7 天", "近 30 天", "全部记录")[scope_idx]
-                self.lbl_heatmap_summary.setText(f"{scope_name}共 {total} 次按键；最常用：{top_txt}")
+                self.lbl_heatmap_summary.setText(
+                    f"{scope_name}共 {total} 次按键；最常用：{top_txt}（「其他」含功能键、导航键、小键盘等未单列按键）")
 
     def _on_clear_clipboard(self):
         resp = clipboardd_request("CLEAR")
@@ -4825,6 +4900,11 @@ class SettingsWindow(QtWidgets.QWidget):
 
     def _refresh_advanced(self):
         self.cfg = load_settings()
+        if hasattr(self, "chk_developer_mode"):
+            self.chk_developer_mode.blockSignals(True)
+            self.chk_developer_mode.setChecked(str(self.cfg.get("DeveloperMode", "False")).strip() == "True")
+            self.chk_developer_mode.blockSignals(False)
+        self._refresh_devlog()
         if hasattr(self, "chk_check_update"):
             self.chk_check_update.blockSignals(True)
             self.chk_check_update.setChecked(self.cfg.get("CheckUpdate", "True") != "False")
@@ -5107,6 +5187,98 @@ class SettingsWindow(QtWidgets.QWidget):
         content = (out or err or "自检无输出")[:6000]
         ResultDialog(self, "环境自检", content).exec_()
 
+    def _refresh_devlog(self):
+        if not hasattr(self, "lbl_devlog_status"):
+            return
+        enabled = str(self.cfg.get("DeveloperMode", "False")).strip() == "True"
+        entries, total_bytes = devlog_stats()
+        if not enabled:
+            text = "开发者模式已关闭：不创建文件、不记录任何内容"
+            if entries:
+                text += f"（本机仍有历史记录 {entries} 条 / {total_bytes} 字节，可清空）"
+        elif entries:
+            mb = total_bytes / (1024 * 1024)
+            text = f"已记录 {entries} 条 / {mb:.2f} MB · {devlog_path()}（权限 0600，超 2 MB 自动轮转 .1）"
+        else:
+            text = f"已开启，尚无记录 · {devlog_path()}"
+        self.lbl_devlog_status.setText(text)
+        self.lbl_devlog_status.setToolTip(str(devlog_path()))
+        has_data = entries > 0
+        if hasattr(self, "btn_export_devlog"):
+            self.btn_export_devlog.setEnabled(has_data)
+        if hasattr(self, "btn_clear_devlog"):
+            self.btn_clear_devlog.setEnabled(has_data)
+
+    def _on_toggle_developer_mode(self, state):
+        want = state == QtCore.Qt.Checked
+        if want:
+            ok = ConfirmDialog.ask(
+                self, "启用开发者模式",
+                "启用后会把上屏文本、原始按键/全拼、当时候选与选中项以明文保存到本机 "
+                f"{devlog_path()}（权限 0600），仅用于排序调试与生成评测用例。\n\n"
+                "不记录未上屏按键与剪贴板内容；密码框不记录（终端 sudo / 自绘密码框无法识别）；"
+                "不上传，也不随诊断日志导出。确定继续？",
+                confirm_label="启用")
+            if not ok:
+                self.chk_developer_mode.blockSignals(True)
+                self.chk_developer_mode.setChecked(False)
+                self.chk_developer_mode.blockSignals(False)
+                return
+        val = "True" if want else "False"
+        self.cfg["DeveloperMode"] = val
+        write_ini_keys(rstype_conf_path(), {"DeveloperMode": val})
+        reload_addon("rstype")
+        self._refresh_devlog()
+        self._toast("已启用开发者模式" if want else "已关闭开发者模式")
+
+    def _on_export_devlog(self):
+        entries, _b = devlog_stats()
+        if entries == 0:
+            self._toast("没有开发者记录可导出")
+            return
+        default = str(Path.home() / f"rstype-devlog-{time.strftime('%Y%m%d-%H%M')}.jsonl")
+        path, _ = FilePickerDialog.get_save_file_name(self, "导出开发者记录", default)
+        if not path:
+            return
+        try:
+            parts = []
+            for p in (devlog_rotated_path(), devlog_path()):
+                try:
+                    parts.append(p.read_text(encoding="utf-8"))
+                except OSError:
+                    continue
+            text = "".join(parts)
+            atomic_write_text(path, text)
+            os.chmod(path, 0o600)
+        except OSError as e:
+            self._toast(f"导出失败：{e}")
+            return
+        self._toast(f"已导出 {entries} 条开发者记录")
+        self.lbl_devlog_status.setToolTip(str(devlog_path()))
+
+    def _on_clear_devlog(self):
+        entries, _b = devlog_stats()
+        if entries == 0:
+            self._toast("没有开发者记录需要清空")
+            return
+        ok = ConfirmDialog.ask(
+            self, "清空开发者记录",
+            f"将删除本机 devlog.jsonl 及轮转备份（共 {entries} 条，不可恢复），不影响打字与配置。确定继续？",
+            confirm_label="清空")
+        if not ok:
+            return
+        try:
+            for p in (devlog_path(), devlog_rotated_path()):
+                try:
+                    p.unlink()
+                except FileNotFoundError:
+                    pass
+        except OSError as e:
+            self._toast(f"清空失败：{e}")
+            return
+        self._refresh_devlog()
+        self._toast("开发者记录已清空")
+
     def _on_export_logs(self):
         ok, out, err = self._run_config_cmd(["logs"], timeout=20)
         msg = out or err or "导出失败"
@@ -5285,7 +5457,7 @@ class FirstRunWizard(FramedDialog):
         self._wiz_row(cl, "候选窗主题", self.wiz_theme)
         self.wiz_punct = Segmented(["全角标点", "半角标点"])
         self._wiz_row(cl, "中文标点", self.wiz_punct)
-        self.wiz_shift = Segmented(["左右 Shift", "仅左 Shift", "仅右 Shift", "关闭"])
+        self.wiz_shift = Segmented(["开启", "关闭"])
         self._wiz_row(cl, "单按 Shift 切中英", self.wiz_shift)
         l2.addWidget(card)
         l2.addStretch(1)
@@ -5404,7 +5576,7 @@ class FirstRunWizard(FramedDialog):
         mode = self.cfg.get("ThemeMode", "System")
         self.wiz_theme.set_current({"System": 0, "Light": 1, "Dark": 2}.get(mode, 0))
         self.wiz_punct.set_current(1 if self.cfg.get("PunctuationStyle", "Fullwidth") == "Halfwidth" else 0)
-        self.wiz_shift.set_current({"Both": 0, "Left": 1, "Right": 2, "Off": 3}.get(self.cfg.get("ShiftToggle", "Both"), 0))
+        self.wiz_shift.set_current({"Both": 0, "Left": 0, "Right": 0, "Off": 1}.get(self.cfg.get("ShiftToggle", "Both"), 0))
 
     def _update_buttons(self):
         idx = self.stack.currentIndex()
@@ -5415,7 +5587,7 @@ class FirstRunWizard(FramedDialog):
         if idx == 2:
             theme = {0: "跟随系统", 1: "浅色", 2: "暗色"}.get(self.wiz_theme.current(), "跟随系统")
             punct = "半角" if self.wiz_punct.current() == 1 else "全角"
-            shift = ["左右 Shift", "仅左 Shift", "仅右 Shift", "关闭"][max(0, min(3, self.wiz_shift.current()))]
+            shift = ["开启", "关闭"][max(0, min(1, self.wiz_shift.current()))]
             env_st = env_mode_state()
             env_line = "系统输入法模式（保持当前设置）" if env_st["mode"] == "system" else "RsType 接管（首次自动保存原输入法环境快照）"
             self.wiz_summary.setText(
@@ -5440,7 +5612,7 @@ class FirstRunWizard(FramedDialog):
         if apply_changes:
             mode = {0: "System", 1: "Light", 2: "Dark"}.get(self.wiz_theme.current(), "System")
             punct = "Halfwidth" if self.wiz_punct.current() == 1 else "Fullwidth"
-            shift = {0: "Both", 1: "Left", 2: "Right", 3: "Off"}.get(self.wiz_shift.current(), "Both")
+            shift = "Off" if self.wiz_shift.current() == 1 else "Both"
             try:
                 write_ini_keys(rstype_conf_path(), {
                     "ThemeMode": mode,

@@ -334,6 +334,15 @@ assert mod.stats_key_counts(scope="today") == {"a": 28, "space": 2}, mod.stats_k
 assert mod.stats_key_counts(scope="7") == {"a": 36, "enter": 2, "space": 2}, mod.stats_key_counts(scope="7")
 assert mod.stats_key_counts(scope="30") == {"a": 36, "enter": 2, "space": 2}
 assert mod.stats_key_counts(scope="all") == {"a": 36, "enter": 2, "space": 2}
+# 左右修饰键不区分：旧统计文件中的 shift / shift_l / shift_r 展示时统一合并到 shift
+_today = __import__("datetime").date.today().isoformat()
+assert mod.stats_key_counts([{"date": _today, "keys": {"shift": 3, "shift_l": 1, "shift_r": 2, "a": 2}}], scope="today") == {"shift": 6, "a": 2}
+# 旧统计文件中的 Shift 组合符号（"'!()+:?_{}~）展示时归并到物理底键
+assert mod.stats_key_counts([{"date": _today, "keys": {'"': 2, ":": 3, "?": 1, "(": 1, "+": 1, "a": 1}}], scope="today") == {"'": 2, ";": 3, "/": 1, "9": 1, "=": 1, "a": 1}
+assert [k[1] for row in mod.HEATMAP_ROWS for k in row if k[0] == "Shift"] == ["shift", "shift"]
+assert any(k[0] == "Caps" and k[1] == "capslock" for row in mod.HEATMAP_ROWS for k in row)
+for _lbl, _key in (("Ctrl", "ctrl"), ("Win", "win"), ("Alt", "alt"), ("Menu", "menu")):
+    assert sum(1 for row in mod.HEATMAP_ROWS for k in row if k[0] == _lbl and k[1] == _key) >= 1, _lbl
 # 默认值与导航入口
 assert mod.DEFAULT_RSTYPE["StatsEnabled"] == "False"
 assert mod.DEFAULT_RSTYPE["StatsRetentionDays"] == "90"
@@ -366,6 +375,9 @@ assert hasattr(w, "heatmap") and hasattr(w, "lbl_heatmap_summary")
 assert w.seg_heatmap_scope.current() == 0, w.seg_heatmap_scope.current()
 assert w.heatmap.counts() == {"a": 28, "space": 2}, w.heatmap.counts()
 assert "今日共 30 次按键" in w.lbl_heatmap_summary.text(), w.lbl_heatmap_summary.text()
+# 未单列按键（功能键/导航键/小键盘等）归入「其他」，热力图应有该格并可显示计数
+assert any(k[1] == "other" for row in mod.HEATMAP_ROWS for k in row), "热力图缺少「其他」格"
+assert "其他" in w.lbl_heatmap_summary.text(), w.lbl_heatmap_summary.text()
 w.heatmap.resize(600, 190)
 img = w.heatmap.grab()
 assert not img.isNull() and img.width() > 100 and img.height() >= 150
@@ -448,9 +460,9 @@ assert len(w._shortcut_rows) >= 20 and len(w._shortcut_cards) == 6
 for key in ("UmodeEnabled", "Toolbar", "Calculator", "TraditionalOutput", "SemicolonSelect",
             "CursorMoveMode", "Associate", "ShowStatusBar", "ClipboardHistory"):
     assert key in w.feature_checks, key
-assert hasattr(w, "combo_shift") and w.combo_shift.count() == 4
+assert hasattr(w, "combo_shift") and w.combo_shift.count() == 2
 w._on_shift_toggle(1)
-assert mod.load_settings().get("ShiftToggle") == "Left"
+assert mod.load_settings().get("ShiftToggle") == "Off"
 w._on_shift_toggle(0)
 assert mod.load_settings().get("ShiftToggle") == "Both"
 w.edit_shortcut_search.setText("u 模式")

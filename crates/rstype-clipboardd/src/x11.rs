@@ -287,11 +287,9 @@ impl DisplayHandle {
         ensure_init();
         let x = xlib()?;
         unsafe {
-            let mut d = (x.open_display)(std::ptr::null());
-            if d.is_null() {
-                let fallback = CString::new(":0").ok()?;
-                d = (x.open_display)(fallback.as_ptr());
-            }
+            // 只使用 DISPLAY/环境指定的显示；不硬编码回退 :0——Wayland 会话无 XWayland
+            // 时不应连接到本机可能存在的其它 :0 X 服务。
+            let d = (x.open_display)(std::ptr::null());
             if d.is_null() {
                 None
             } else {

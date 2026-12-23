@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # RsType 通用门禁（Phase R RF-01 固化，v0.2 WP-01 扩展）：
 # 1) cargo test 全工作区 --release；
-# 2) 评测集 tools/eval/cases.tsv 首选命中不退（隔离口径基线 193/196）；
+# 2) 评测集 tools/eval/cases.tsv 首选命中不退（2026-12-22 扩充至 520 条，2026-12-23 词频修正后基线 519/520）；
 # 3) e2e D-Bus 端到端（当前基线 40/40）；
 # 4) rstype-config doctor 正常；
 # 5) addon 瘦身审计（scripts/addon-audit.sh）；
-# 6) v0.2 扩展测试（自动发现 scripts/v02-*-test.sh，按 WP 增补，只增不减）。
+# 6) 版本扩展测试（自动发现 scripts/v02-*-test.sh 与 v03-*-test.sh，只增不减）。
 # 可选 --bench 打印并判定性能基线（--strict-bench 超阈值直接失败），结果汇总写入 .cache/gate/summary.txt。
 # 历史基线说明见 docs/PhaseR-回归基线与门禁.md（v0.2 起性能阈值与下限同步维护在本脚本）。
 # 用法: scripts/phase-r-gate.sh [--bench] [--strict-bench] [--no-e2e]
@@ -28,7 +28,7 @@ for arg in "$@"; do
 done
 
 # ---- 基线常量（只允许上调；每包增补后同步调整）----
-EVAL_MIN="${RSTYPE_EVAL_MIN:-193}"               # 评测首选命中下限（/196；2026-12-20 隔离用户模型/配置后干净基线 193，此前 166 为受本机 user.tsv 影响的旧值）
+EVAL_MIN="${RSTYPE_EVAL_MIN:-519}"               # 评测首选命中下限（2026-12-23 R-EVAL 词频修正后基线 519/520；此前 520 条基线 517）
 E2E_MIN="${RSTYPE_E2E_MIN:-97}"                  # e2e 通过数下限（约 40 起点，增补用例必须同步上调）
 LONG_P50_MAX_MS="${RSTYPE_LONG_P50_MAX:-150}"    # 整串长句 P50 上限
 KEY_P50_MAX_MS="${RSTYPE_KEY_P50_MAX:-7.2}"      # 单键 P50 上限
@@ -121,18 +121,23 @@ else
     summary "addon_audit=ok"
 fi
 
-echo "== [6/6] v0.2 扩展测试（scripts/v02-*-test.sh）=="
+echo "== [6/6] 版本扩展测试（scripts/v02-*-test.sh、scripts/v03-*-test.sh）=="
 shopt -s nullglob
-V02_TESTS=("$ROOT"/scripts/v02-*-test.sh)
+EXTRA_TESTS=("$ROOT"/scripts/v02-*-test.sh "$ROOT"/scripts/v03-*-test.sh)
 shopt -u nullglob
 v02_count=0
+v03_count=0
 v02_failed=0
-if [ ${#V02_TESTS[@]} -eq 0 ]; then
-    echo "SKIP: 暂无 v0.2 扩展测试脚本（新增 scripts/v02-*-test.sh 后自动纳入）"
+if [ ${#EXTRA_TESTS[@]} -eq 0 ]; then
+    echo "SKIP: 暂无版本扩展测试脚本（新增 scripts/v02-*-test.sh / v03-*-test.sh 后自动纳入）"
 else
     v02_skipped=""
-    for t in "${V02_TESTS[@]}"; do
+    for t in "${EXTRA_TESTS[@]}"; do
         name="$(basename "$t" .sh)"
+        case "$name" in
+            v02-*) v02_count=$((v02_count + 1)) ;;
+            v03-*) v03_count=$((v03_count + 1)) ;;
+        esac
         log="$OUT/${name}.txt"
         if timeout 300 bash "$t" > "$log" 2>&1; then
             echo "OK: $name（$(tail -1 "$log" | cut -c1-80)）"
@@ -148,12 +153,12 @@ else
             v02_failed=$((v02_failed + 1))
             fail=1
         fi
-        v02_count=$((v02_count + 1))
     done
 fi
 summary "v02_extra_scripts=${v02_count}"
-[ "$v02_failed" != 0 ] && summary "v02_extra_failed=${v02_failed}"
-[ -n "${v02_skipped:-}" ] && summary "v02_skipped=${v02_skipped}"
+summary "v03_extra_scripts=${v03_count}"
+[ "$v02_failed" != 0 ] && summary "extra_failed=${v02_failed}"
+[ -n "${v02_skipped:-}" ] && summary "skipped=${v02_skipped}"
 
 if [ "$RUN_BENCH" = 1 ]; then
     echo "== [bench] rstype-cli bench 10 =="

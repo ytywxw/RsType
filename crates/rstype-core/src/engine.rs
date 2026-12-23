@@ -7,6 +7,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::autospace::AutoSpaceState;
+use crate::devlog::{self, DevlogCandidate, DevlogRecord};
 use crate::glyph::{GlyphData, GlyphEntry};
 use crate::scheme::{CodeTable, SchemeData, ShuangpinScheme};
 use crate::lexicon::{Entry, Lexicon, BOS_SENTINEL};
@@ -486,6 +487,21 @@ pub struct Engine {
     scheme: Option<SchemeData>,
     /// R-32：方案下由大写 `V` 触发的 v 工具栏/计算器前缀（小写 `v` 为编码键）。
     v_prefix_active: bool,
+    /// N-06 开发者模式：开启时记录上屏快照；默认关闭（热路径仅一次 bool 判断）。
+    devlog_enabled: bool,
+    /// 开发者模式上下文：当前输入框所属应用名与密码框标志（由适配层透传）。
+    devlog_app: String,
+    devlog_password: bool,
+    /// 最近一次上屏的开发者日志记录（由 FFI 取出写入文件；关闭或密码框时为 None）。
+    last_devlog: Option<DevlogRecord>,
+}
+
+/// N-06 上屏瞬间的快照（在状态清空前采集，避免后续清空组合导致数据丢失）。
+struct DevlogSnapshot {
+    raw_keys: String,
+    pinyin: String,
+    context: String,
+    candidates: Vec<DevlogCandidate>,
 }
 
 fn now_unix() -> u64 {
@@ -674,6 +690,10 @@ impl Engine {
             comp_readings: None,
             scheme: None,
             v_prefix_active: false,
+            devlog_enabled: false,
+            devlog_app: String::new(),
+            devlog_password: false,
+            last_devlog: None,
         }
     }
 
@@ -685,6 +705,66 @@ impl Engine {
     pub fn with_phrases(mut self, phrases: Phrases) -> Self {
         self.phrases = phrases;
         self
+    }
+
+    /// N-06 开发者模式开关（关闭时不采集、不写文件，零开销）。
+    pub fn set_devlog_enabled(&mut self, on: bool) {
+        self.devlog_enabled = on;
+        if !on {
+            self.last_devlog = None;
+        }
+    }
+
+    /// N-06 适配层透传当前输入框上下文：应用名与密码框标志（密码框不记录）。
+    pub fn set_devlog_context(&mut self, app: &str, password: bool) {
+        if self.devlog_app != app {
+            self.devlog_app.clear();
+            self.devlog_app.push_str(app);
+        }
+        self.devlog_password = password;
+        if password {
+            self.last_devlog = None;
+        }
+    }
+
+    /// 取出最近一次上屏的开发者日志记录（无记录或已关闭时返回 None）。
+    pub fn take_devlog_record(&mut self) -> Option<DevlogRecord> {
+        self.last_devlog.take()
+    }
+
+    fn devlog_snapshot(&self) -> Option<DevlogSnapshot> {
+        if !self.devlog_enabled || self.devlog_password {
+            return None;
+        }
+        Some(DevlogSnapshot {
+            raw_keys: self.input.clone(),
+            pinyin: self.norm_simple(),
+            context: devlog::truncate_context(&self.prev_word),
+            candidates: self
+                .candidates
+                .iter()
+                .take(devlog::MAX_CANDIDATES)
+                .map(|c| DevlogCandidate {
+                    text: self.output_text(&c.text),
+                    score: c.score,
+                })
+                .collect(),
+        })
+    }
+
+    fn record_devlog(&mut self, snap: Option<DevlogSnapshot>, commit_text: &str, selected: Option<usize>) {
+        self.last_devlog = snap.map(|s| DevlogRecord {
+            time: devlog::now_string(),
+            version: crate::VERSION.to_string(),
+            app: self.devlog_app.clone(),
+            scheme: self.scheme_id().to_string(),
+            raw_keys: s.raw_keys,
+            pinyin: s.pinyin,
+            commit_text: commit_text.to_string(),
+            context: s.context,
+            candidates: s.candidates,
+            selected,
+        });
     }
 
     /// 热替换词库（设置窗口/重载配置时重新读取 lexicon.bin 用）。
@@ -1497,6 +1577,7 @@ impl Engine {
         // 编码最长 4 键：已满 4 键再按字母按「第五码顶字」提交首候选并开始新编码；
         // 4 键为空码时不上屏，直接以新字母开始下一编码。
         if self.input.len() >= 4 {
+            let devlog_snap = self.devlog_snapshot();
             let top = self.candidates.first().map(|c| c.text.clone());
             self.clear_state();
             if lower == 'z' {
@@ -1507,7 +1588,9 @@ impl Engine {
             self.recompute();
             if let Some(text) = top {
                 let out = self.output_text(&text);
-                return Action::Commit(self.format_commit(out));
+                let committed = self.format_commit(out);
+                self.record_devlog(devlog_snap, &committed, Some(0));
+                return Action::Commit(committed);
             }
             return Action::Update;
         }
@@ -1515,10 +1598,13 @@ impl Engine {
         self.recompute();
         // 四码唯一自动上屏（`WubiAutoCommit` 可关）
         if self.options.wubi_auto_commit && self.input.len() == 4 && self.candidates.len() == 1 {
+            let devlog_snap = self.devlog_snapshot();
             let text = self.candidates[0].text.clone();
             self.clear_state();
             let out = self.output_text(&text);
-            return Action::Commit(self.format_commit(out));
+            let committed = self.format_commit(out);
+            self.record_devlog(devlog_snap, &committed, Some(0));
+            return Action::Commit(committed);
         }
         Action::Update
     }
@@ -1708,7 +1794,7 @@ impl Engine {
                 return Action::NotHandled;
             }
             if let Some(c) = self.candidates.get(self.cursor).cloned() {
-                return self.finish_candidate(c);
+                return self.finish_candidate(c, self.cursor);
             }
             self.clear_state();
             return Action::Update;
@@ -1717,7 +1803,7 @@ impl Engine {
             return Action::NotHandled;
         }
         if let Some(c) = self.candidates.get(self.cursor).cloned() {
-            self.finish_candidate(c)
+            self.finish_candidate(c, self.cursor)
         } else {
             self.commit_raw()
         }
@@ -1758,7 +1844,7 @@ impl Engine {
             return Action::NotHandled;
         }
         if let Some(c) = self.candidates.get(global).cloned() {
-            self.finish_candidate(c)
+            self.finish_candidate(c, global)
         } else {
             Action::NotHandled
         }
@@ -1766,7 +1852,8 @@ impl Engine {
 
     /// 提交一个候选：整句/完整词清空组合；只覆盖输入前缀的词/单字（如 juzhongdakai 选「居中」）
     /// 上屏后把剩余拼音（dakai）留在组合里继续选词（长句分段上屏基础行为）。
-    fn finish_candidate(&mut self, c: Candidate) -> Action {
+    fn finish_candidate(&mut self, c: Candidate, selected: usize) -> Action {
+        let devlog_snap = self.devlog_snapshot();
         let norm = self.norm_simple();
         // u 模式 / v 模式 / 码表型方案（五笔等）的查询串不是拼音学习输入：
         // 不写入拼音用户词库/负反馈/自动成词（码表方案不调频、与拼音词库隔离）
@@ -1832,7 +1919,9 @@ impl Engine {
         self.next_suggestions.clear();
         self.assoc_pending = self.options.associate && !self.prev_word.is_empty() && !codetable_mode;
         let out = self.output_text(&text);
-        Action::Commit(self.format_commit(out))
+        let committed = self.format_commit(out);
+        self.record_devlog(devlog_snap, &committed, Some(selected));
+        Action::Commit(committed)
     }
 
     /// 回车：原样上屏当前输入字母（u 模式下原样输出含前缀 u 的输入，可按回车/空格输出字母 u）。
@@ -1843,6 +1932,7 @@ impl Engine {
         if self.input.is_empty() {
             return Action::NotHandled;
         }
+        let devlog_snap = self.devlog_snapshot();
         let text = if self.umode_active {
             self.input.clone()
         } else if self.scheme.is_some() && !self.v_prefix() {
@@ -1878,7 +1968,9 @@ impl Engine {
         self.last_single_commit = None;
         self.clear_state();
         let out = self.output_text(&text);
-        Action::Commit(self.format_commit(out))
+        let committed = self.format_commit(out);
+        self.record_devlog(devlog_snap, &committed, None);
+        Action::Commit(committed)
     }
 
     /// Esc：清空组合。
@@ -1912,13 +2004,17 @@ impl Engine {
         };
         let ch = if last { c.text.chars().last() } else { c.text.chars().next() };
         let Some(ch) = ch else { return Action::NotHandled };
+        let devlog_snap = self.devlog_snapshot();
+        let selected = self.cursor;
         let raw = ch.to_string();
         self.prev_word = raw.clone();
         self.clear_state();
         self.candidates.clear();
         self.breaks.clear();
         let out = self.output_text(&raw);
-        Action::Commit(self.format_commit(out))
+        let committed = self.format_commit(out);
+        self.record_devlog(devlog_snap, &committed, Some(selected));
+        Action::Commit(committed)
     }
 
     /// 忘词：删除当前选中候选的学习加成并刷新候选。
@@ -2962,6 +3058,41 @@ impl Engine {
                 score: 1000.0,
                 consumed: norm.len(),
             });
+        }
+        // 1.011) 大写英文前缀 + 小写拼音的混合候选（如 Upan → U盘、Cyuyan → C语言）：
+        // 前导连续大写字母保留原样作为英文前缀，其余小写拼音按整句解码取首选中文。
+        let hybrid = if has_upper && self.input.bytes().all(|b| b.is_ascii_alphabetic()) {
+            let upper_len = self.input.bytes().take_while(|b| b.is_ascii_uppercase()).count();
+            let rest = &norm[upper_len..];
+            if upper_len > 0 && rest.len() >= 2 && full_pinyin_syllables(rest).is_some() {
+                let dec = self.decode(rest, &[]);
+                dec.sentences.first().and_then(|first| {
+                    let cn = first.text.trim();
+                    let n = cn.chars().count();
+                    if (1..=4).contains(&n)
+                        && cn.chars().all(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+                    {
+                        Some(format!("{}{}", &self.input[..upper_len], cn))
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(text) = hybrid {
+            if seen.insert(text.clone()) {
+                self.candidates.push(Candidate {
+                    text,
+                    kind: CandidateKind::Word,
+                    comment: None,
+                    score: 900.0,
+                    consumed: norm.len(),
+                });
+            }
         }
         // 1.0) 日期 / 时间 / 星期快捷词
         if self.options.date_time && boundaries.is_empty() {
@@ -4580,6 +4711,58 @@ mod tests {
     }
 
     #[test]
+    fn devlog_records_commit_snapshot_only_when_enabled_and_not_password() {
+        // 默认关闭：不产生记录（零开销路径）
+        let mut e = test_engine();
+        type_str(&mut e, "nihao");
+        assert!(matches!(e.select(0), Action::Commit(_)));
+        assert!(e.take_devlog_record().is_none());
+
+        // 开启后记录封闭字段：版本/时间/应用/方案/原始按键/全拼/上屏文本/上文/候选与分数/选中序号
+        e.set_devlog_enabled(true);
+        e.set_devlog_context("test-app", false);
+        e.set_context_word("一二三四五六七八九十一二三四五六七八九十甲乙");
+        type_str(&mut e, "nihao");
+        assert!(matches!(e.select(0), Action::Commit(_)));
+        let rec = e.take_devlog_record().expect("应记录上屏事件");
+        assert_eq!(rec.version, crate::VERSION);
+        assert!(rec.time.len() >= 19, "time: {}", rec.time);
+        assert_eq!(rec.app, "test-app");
+        assert_eq!(rec.scheme, "full");
+        assert_eq!(rec.raw_keys, "nihao");
+        assert_eq!(rec.pinyin, "nihao");
+        assert!(!rec.commit_text.is_empty());
+        assert_eq!(rec.context.chars().count(), 20);
+        assert!(rec.context.ends_with("甲乙"));
+        assert!(!rec.candidates.is_empty() && rec.candidates.len() <= devlog::MAX_CANDIDATES);
+        assert_eq!(rec.selected, Some(0));
+        assert_eq!(rec.commit_text, "你好");
+        assert!(rec.to_json().starts_with("{\"version\":"));
+        // 取出后不重复消费
+        assert!(e.take_devlog_record().is_none());
+
+        // 密码框：跳过记录
+        e.set_devlog_context("test-app", true);
+        type_str(&mut e, "nihao");
+        assert!(matches!(e.select(0), Action::Commit(_)));
+        assert!(e.take_devlog_record().is_none());
+
+        // 回车原样上屏也记录（selected = null，无候选）
+        e.set_devlog_context("test-app", false);
+        type_str(&mut e, "abc");
+        assert!(matches!(e.commit_raw(), Action::Commit(_)));
+        let rec = e.take_devlog_record().expect("回车原样上屏应记录");
+        assert!(rec.selected.is_none());
+        assert_eq!(rec.commit_text, "abc");
+
+        // 关闭后不再记录
+        e.set_devlog_enabled(false);
+        type_str(&mut e, "nihao");
+        assert!(matches!(e.select(0), Action::Commit(_)));
+        assert!(e.take_devlog_record().is_none());
+    }
+
+    #[test]
     fn sentence_decoding() {
         let mut e = test_engine();
         type_str(&mut e, "xiangquzijieshangban");
@@ -5470,6 +5653,27 @@ mod tests {
         type_str(&mut e3, "nihao");
         assert_eq!(e3.preedit(), "ni'hao");
         assert_eq!(top(&e3)[0], "你好");
+    }
+
+    #[test]
+    fn uppercase_english_prefix_with_pinyin_forms_hybrid_candidate() {
+        let lex = Arc::new(Lexicon::build(vec![
+            ("盘".to_string(), s("pan"), 500_000),
+            ("语言".to_string(), s("yu yan"), 500_000),
+        ]));
+        let mut e = Engine::new(lex.clone(), Options::default());
+        for c in "Upan".chars() {
+            e.process_char(c);
+        }
+        let t = top(&e);
+        assert_eq!(e.preedit(), "Upan");
+        assert_eq!(t[0], "Upan");
+        assert!(t.contains(&"U盘".to_string()), "candidates: {t:?}");
+        let mut e2 = Engine::new(lex, Options::default());
+        for c in "Cyuyan".chars() {
+            e2.process_char(c);
+        }
+        assert!(top(&e2).contains(&"C语言".to_string()), "candidates: {:?}", top(&e2));
     }
 
     #[test]

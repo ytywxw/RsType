@@ -4,6 +4,8 @@
 //! rstype-cli [--lexicon PATH] [--config PATH] type <拼音>
 //! rstype-cli [--lexicon PATH] demo
 //! rstype-cli [--lexicon PATH] bench [迭代次数]
+//! rstype-cli [--lexicon PATH] eval <cases.tsv>       # 批量评测（首选命中）
+//! rstype-cli [--lexicon PATH] dump <cases.tsv> [N]   # 导出每例前 N 候选与分数（TSV，离线 LM 评估用）
 //! rstype-cli [--lexicon PATH] top-words  # 预生成 lexicon.bin.topwords 联想缓存
 //! rstype-cli [--lexicon PATH] check-chars [8105.dict.yaml]
 //! rstype-cli doctor
@@ -47,6 +49,14 @@ fn main() -> ExitCode {
         "type" => cmd_type(&lexicon_arg, &config_arg, rest.get(1).map(|s| s.as_str()).unwrap_or("")),
         "demo" => cmd_demo(&lexicon_arg, &config_arg),
         "bench" => cmd_bench(&lexicon_arg, &config_arg, rest.get(1).and_then(|s| s.parse().ok()).unwrap_or(30)),
+        "eval" => cmd_eval(&lexicon_arg, &config_arg, rest.get(1).map(|s| s.as_str()).unwrap_or(""), false, 0),
+        "dump" => cmd_eval(
+            &lexicon_arg,
+            &config_arg,
+            rest.get(1).map(|s| s.as_str()).unwrap_or(""),
+            true,
+            rest.get(2).and_then(|s| s.parse().ok()).unwrap_or(10),
+        ),
         "top-words" => cmd_top_words(&lexicon_arg),
         "doctor" => cmd_doctor(&lexicon_arg, &config_arg),
         "check-chars" => cmd_check_chars(
@@ -188,6 +198,71 @@ fn cmd_type(lexicon_arg: &Option<PathBuf>, config_arg: &Option<PathBuf>, input: 
         }
     }
     let _ = kind_name;
+    Ok(())
+}
+
+/// 批量评测：按 `期望<TAB>拼音` 逐条输入，输出首选命中（`X` 行与汇总），供 `scripts/eval-cases.sh` 快速跑全量。
+/// `dump=true` 时改为输出 TSV：`ok<TAB>期望<TAB>拼音<TAB>` 后每个候选 4 列（文本/分数/类型 S|W|C|P/consumed），最多 top_n 个，供 R-LM-02 离线重排评估。
+fn cmd_eval(
+    lexicon_arg: &Option<PathBuf>,
+    config_arg: &Option<PathBuf>,
+    cases_path: &str,
+    dump: bool,
+    top_n: usize,
+) -> Result<(), String> {
+    let mut e = load_engine(lexicon_arg, config_arg)?;
+    let text = std::fs::read_to_string(cases_path)
+        .map_err(|err| format!("读取评测集 {cases_path} 失败: {err}"))?;
+    let mut ok = 0usize;
+    let mut total = 0usize;
+    for raw in text.lines() {
+        let line = raw.trim_end_matches('\r');
+        if line.trim().is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((zh, py)) = line.split_once('\t') else {
+            continue;
+        };
+        total += 1;
+        let _ = e.cancel();
+        let mut committed = false;
+        for c in py.trim().chars() {
+            if matches!(e.process_char(c), Action::Commit(_)) {
+                committed = true;
+            }
+        }
+        let cands: Vec<String> = if committed {
+            Vec::new()
+        } else {
+            e.candidates().iter().map(|c| e.output_text(&c.text).replace('\n', "⏎")).collect()
+        };
+        let top = cands.first().cloned().unwrap_or_default();
+        let hit = zh.split('|').any(|a| a == top);
+        if hit {
+            ok += 1;
+        }
+        if dump {
+            let mut fields = vec![
+                if hit { "1".to_string() } else { "0".to_string() },
+                zh.to_string(),
+                py.trim().to_string(),
+            ];
+            for c in e.candidates().iter().take(top_n) {
+                fields.push(e.output_text(&c.text).replace('\n', "⏎").replace('\t', " "));
+                fields.push(format!("{:.6}", c.score));
+                fields.push(kind_tag(c.kind).to_string());
+                fields.push(c.consumed.to_string());
+            }
+            println!("{}", fields.join("\t"));
+        } else if !hit {
+            let preview: Vec<&str> = cands.iter().take(3).map(|s| s.as_str()).collect();
+            println!("X {} [{}] -> {}", zh, py.trim(), preview.join(" / "));
+        }
+    }
+    let _ = e.cancel();
+    if !dump {
+        println!("== {ok}/{total} 首选命中 ==");
+    }
     Ok(())
 }
 

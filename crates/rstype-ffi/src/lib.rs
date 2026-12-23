@@ -58,6 +58,10 @@ pub struct RsEngine {
     fullwidth_cache: CString,
     /// 剪贴板服务同步暂存区（rstype_clipboard_sync_begin/entry/commit）。
     clipboard_staging: Vec<ClipEntry>,
+    /// N-06 开发者模式：开启时把上屏事件写入 devlog.jsonl（默认关、密码框不记）。
+    devlog_enabled: bool,
+    devlog_path: PathBuf,
+    devlog_password: bool,
 }
 
 fn shift_toggle_mode(cfg: &Config) -> u32 {
@@ -347,6 +351,12 @@ impl RsEngine {
             Action::Commit(text) => {
                 self.commit_cache = cstring(&text);
                 self.context_cache = cstring(self.engine.context_word());
+                if let Some(rec) = self.engine.take_devlog_record() {
+                    if self.devlog_enabled && !self.devlog_password {
+                        // 记录失败不影响打字（忽略写入错误）
+                        let _ = rstype_core::devlog::append_line(&self.devlog_path, &rec.to_json());
+                    }
+                }
                 let _ = self.engine.user_mut().save(&self.user_path);
                 if self.engine.take_recent_dirty() {
                     let _ = save_recent_emojis(self);
@@ -378,6 +388,13 @@ impl RsEngine {
             .map(|d| d.join("stats"))
             .unwrap_or_else(paths::stats_dir);
         stats_mgr::configure(cfg.stats_enabled, cfg.stats_retention_days, Some(stats_dir));
+        self.devlog_enabled = cfg.developer_mode;
+        self.devlog_path = self
+            .data_dir
+            .as_ref()
+            .map(|d| d.join("devlog.jsonl"))
+            .unwrap_or_else(paths::devlog_path);
+        self.engine.set_devlog_enabled(cfg.developer_mode);
         self.shift_toggle = shift_toggle_mode(&cfg);
         self.punctuation_style = punctuation_style_mode(&cfg);
         self.show_status_bar = cfg.show_status_bar;
@@ -464,10 +481,16 @@ pub unsafe extern "C" fn rstype_engine_new(
             .map(|d| d.join("stats"))
             .unwrap_or_else(paths::stats_dir);
         stats_mgr::configure(cfg.stats_enabled, cfg.stats_retention_days, Some(stats_dir));
+        let devlog_enabled = cfg.developer_mode;
+        let devlog_path = data_dir
+            .as_ref()
+            .map(|d| d.join("devlog.jsonl"))
+            .unwrap_or_else(paths::devlog_path);
         let mut engine = Engine::new(lexicon.clone(), cfg.to_options())
             .with_user(UserModel::load(&user_path))
             .with_phrases(Phrases::load(&phrases_path));
         engine.set_scheme(scheme);
+        engine.set_devlog_enabled(devlog_enabled);
         if cfg.clipboard_history {
             engine.set_clipboard_entries(load_clipboard_history(&clipboard_path, clipboard_retention_days));
         }
@@ -502,10 +525,39 @@ pub unsafe extern "C" fn rstype_engine_new(
             punct: PunctState::new(),
             fullwidth_cache: CString::new("").unwrap(),
             clipboard_staging: Vec::new(),
+            devlog_enabled,
+            devlog_path,
+            devlog_password: false,
         };
         rs.refresh();
         Box::into_raw(Box::new(rs))
     })
+}
+
+/// N-06：适配层透传当前输入框上下文（program 为应用名；password 非 0 表示密码框）。
+/// 仅在开发者模式开启时更新引擎上下文，关闭时立即返回，不进入打字热路径开销。
+///
+/// # Safety
+/// 同 `rstype_engine_free`。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_set_context_info(
+    e: *mut RsEngine,
+    program: *const c_char,
+    password: u32,
+) {
+    if e.is_null() || program.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let rs = unsafe { &mut *e };
+        if !rs.devlog_enabled {
+            return;
+        }
+        let app = unsafe { CStr::from_ptr(program) }.to_string_lossy();
+        let pwd = password != 0;
+        rs.devlog_password = pwd;
+        rs.engine.set_devlog_context(&app, pwd);
+    }));
 }
 
 /// RF-07 / R-45a：记一次按键（keyEvent 只计数与转发；code 为 ASCII 或 RSTYPE_STAT_KEY_*）。

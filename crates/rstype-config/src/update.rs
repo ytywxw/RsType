@@ -2,7 +2,7 @@
 //!
 //! 更新接口返回一个扁平 JSON 清单（`update.json`），字段：
 //! `version`（如 "0.2.0"）、`url`（安装包/发布页地址）、`sha256`（安装包 SHA256）、
-//! `notes`（可选）、`published_at`（可选）、`arch`（可选，默认 amd64）、`channel`（可选）。
+//! `notes`（可选）、`published_at`（可选）、`arch`（可选，默认 amd64）、`distro`（可选，如 kylin/ubuntu/debian）、`channel`（可选）。
 //!
 //! 自动更新策略参考主流中文输入法的通用做法：
 //! - 默认开启，每天最多后台检查一次；失败约 1 小时后重试；
@@ -37,13 +37,56 @@ pub fn github_update_url(repo: &str, arch: &str) -> String {
     format!("https://github.com/{repo}/releases/latest/download/update-{arch}.json")
 }
 
-/// 内置默认更新清单地址（无需用户配置）。尚未配置仓库时返回空串。
-pub fn default_update_url(arch: &str) -> String {
-    let repo = option_env!("RSTYPE_UPDATE_REPO")
+fn configured_update_repo() -> &'static str {
+    option_env!("RSTYPE_UPDATE_REPO")
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_UPDATE_REPO);
-    github_update_url(repo, arch)
+        .unwrap_or(DEFAULT_UPDATE_REPO)
+}
+
+/// 内置默认更新清单地址（通用，按架构；无需用户配置）。尚未配置仓库时返回空串。
+pub fn default_update_url(arch: &str) -> String {
+    github_update_url(configured_update_repo(), arch)
+}
+
+/// 按“清单目录基址 + 发行版 + 架构”生成候选清单地址（按优先级）：
+/// `{base}update-<distro>-<arch>.json` → `{base}update-<arch>.json`。
+/// 发行版为空/all/any 时只返回通用地址；基址不以 `/` 结尾时补一个 `/`。
+/// 发布侧可额外上传发行版专用清单（如 `update-kylin-amd64.json`），客户端取不到时回退通用清单。
+pub fn manifest_urls_from_base(base: &str, arch: &str, distro: &str) -> Vec<String> {
+    let base = base.trim();
+    if base.is_empty() {
+        return Vec::new();
+    }
+    let base = if base.ends_with('/') { base.to_string() } else { format!("{base}/") };
+    let mut out = Vec::new();
+    let d = distro.trim().to_ascii_lowercase();
+    if !d.is_empty() && d != "all" && d != "any" {
+        let clean: String = d
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .collect();
+        if !clean.is_empty() && clean.len() <= 24 {
+            out.push(format!("{base}update-{clean}-{arch}.json"));
+        }
+    }
+    out.push(format!("{base}update-{arch}.json"));
+    out
+}
+
+/// 按发行版 + 架构生成 GitHub Releases 更新清单候选地址（专用清单优先、通用兜底）。
+pub fn github_update_urls(repo: &str, arch: &str, distro: &str) -> Vec<String> {
+    let repo = repo.trim().trim_matches('/');
+    if repo.is_empty() {
+        return Vec::new();
+    }
+    let base = format!("https://github.com/{repo}/releases/latest/download");
+    manifest_urls_from_base(&base, arch, distro)
+}
+
+/// 内置默认更新清单候选地址列表：发行版专用优先，通用兜底。
+pub fn default_update_urls(arch: &str, distro: &str) -> Vec<String> {
+    github_update_urls(configured_update_repo(), arch, distro)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -54,6 +97,8 @@ pub struct UpdateManifest {
     pub notes: String,
     pub published_at: String,
     pub arch: String,
+    /// 目标发行版（如 kylin / ubuntu / debian；空 / all / any 表示通用）。
+    pub distro: String,
     pub channel: String,
 }
 
@@ -178,6 +223,7 @@ pub fn parse_manifest(text: &str) -> Option<UpdateManifest> {
         notes: json_string_field(text, "notes").unwrap_or_default(),
         published_at: json_string_field(text, "published_at").unwrap_or_default(),
         arch: json_string_field(text, "arch").unwrap_or_default().trim().to_ascii_lowercase(),
+        distro: json_string_field(text, "distro").unwrap_or_default().trim().to_ascii_lowercase(),
         channel: json_string_field(text, "channel").unwrap_or_default(),
     })
 }
@@ -220,6 +266,25 @@ pub fn current_arch() -> &'static str {
 pub fn manifest_matches_arch(manifest: &UpdateManifest, arch: &str) -> bool {
     let a = manifest.arch.trim().to_ascii_lowercase();
     a.is_empty() || a == "all" || a == "any" || a == arch
+}
+
+/// 清单是否适用于当前发行版（未写 `distro` 或 `all`/`any` 视为通用；
+/// 否则与当前 `ID` 或 `ID_LIKE` 匹配，如清单 distro=debian 可匹配 Kylin）。
+pub fn manifest_matches_distro(manifest: &UpdateManifest, distro: &crate::system_info::DistroInfo) -> bool {
+    let d = manifest.distro.trim().to_ascii_lowercase();
+    if d.is_empty() || d == "all" || d == "any" {
+        return true;
+    }
+    distro.matches_any(&[d.as_str()])
+}
+
+/// 清单是否同时适用于当前架构与发行版。
+pub fn manifest_matches_target(
+    manifest: &UpdateManifest,
+    arch: &str,
+    distro: &crate::system_info::DistroInfo,
+) -> bool {
+    manifest_matches_arch(manifest, arch) && manifest_matches_distro(manifest, distro)
 }
 
 /// 校验 sha256 字符串格式（64 位十六进制）。
@@ -369,6 +434,8 @@ mod tests {
         assert!(m.notes.contains("修复问题"));
         assert_eq!(m.arch, "amd64");
         assert_eq!(m.channel, "stable");
+        let d = parse_manifest(r#"{"version":"0.3.0","distro":"Kylin"}"#).unwrap();
+        assert_eq!(d.distro, "kylin");
         assert!(parse_manifest("{}").is_none());
         assert!(parse_manifest("not json").is_none());
     }
@@ -436,6 +503,31 @@ mod tests {
         );
         assert!(github_update_url("", "amd64").is_empty());
         assert!(github_update_url("  ", "amd64").is_empty());
+        // 按发行版选择：专用清单优先、通用兜底；空/all/any 只给通用
+        assert_eq!(
+            github_update_urls("owner/RsType", "amd64", "kylin"),
+            vec![
+                "https://github.com/owner/RsType/releases/latest/download/update-kylin-amd64.json".to_string(),
+                "https://github.com/owner/RsType/releases/latest/download/update-amd64.json".to_string(),
+            ]
+        );
+        assert_eq!(
+            github_update_urls("owner/RsType", "arm64", " all "),
+            vec!["https://github.com/owner/RsType/releases/latest/download/update-arm64.json".to_string()]
+        );
+        assert!(github_update_urls("", "amd64", "kylin").is_empty());
+        // 通用基址（镜像/本地 file:// 调试）：同样优先专用清单、通用兜底
+        assert_eq!(
+            manifest_urls_from_base("file:///tmp/repo", "amd64", "ubuntu"),
+            vec![
+                "file:///tmp/repo/update-ubuntu-amd64.json".to_string(),
+                "file:///tmp/repo/update-amd64.json".to_string(),
+            ]
+        );
+        assert_eq!(
+            manifest_urls_from_base("https://mirror.example/", "arm64", ""),
+            vec!["https://mirror.example/update-arm64.json".to_string()]
+        );
     }
 
     #[test]
@@ -445,6 +537,19 @@ mod tests {
         assert!(!manifest_matches_arch(&m, "arm64"));
         let all = UpdateManifest::default();
         assert!(manifest_matches_arch(&all, "anything"));
+        // 发行版匹配与目标联合校验
+        let kylin = crate::system_info::parse_os_release("ID=kylin\nID_LIKE=debian\nVERSION_ID=v10\n");
+        let ubuntu = crate::system_info::parse_os_release("ID=ubuntu\nID_LIKE=debian\nVERSION_ID=24.04\n");
+        let generic = UpdateManifest { arch: "amd64".into(), ..Default::default() };
+        assert!(manifest_matches_target(&generic, "amd64", &kylin));
+        let for_debian = UpdateManifest { arch: "amd64".into(), distro: "debian".into(), ..Default::default() };
+        assert!(manifest_matches_distro(&for_debian, &kylin)); // ID_LIKE 兼容
+        assert!(manifest_matches_distro(&for_debian, &ubuntu));
+        let for_ubuntu = UpdateManifest { arch: "amd64".into(), distro: "ubuntu".into(), ..Default::default() };
+        assert!(!manifest_matches_target(&for_ubuntu, "amd64", &kylin));
+        assert!(manifest_matches_target(&for_ubuntu, "amd64", &ubuntu));
+        let for_other_arch = UpdateManifest { arch: "arm64".into(), ..Default::default() };
+        assert!(!manifest_matches_target(&for_other_arch, "amd64", &kylin));
         assert_eq!(package_filename("https://x/y/rstype_0.2.0_amd64.deb?x=1"), "rstype_0.2.0_amd64.deb");
         assert_eq!(package_filename("file:///tmp/../bad"), "bad");
         assert_eq!(package_filename("https://x/"), "rstype-update.deb");

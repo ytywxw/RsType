@@ -99,6 +99,14 @@ pub fn stats_dir() -> PathBuf {
     }
 }
 
+/// N-06 开发者模式日志路径：`$XDG_DATA_HOME/rstype/devlog.jsonl`（`RSTYPE_DEVLOG` 可覆盖）。
+pub fn devlog_path() -> PathBuf {
+    match env_dir("RSTYPE_DEVLOG") {
+        Some(p) => p,
+        None => data_dir().join("devlog.jsonl"),
+    }
+}
+
 /// 剪贴板历史文件路径。
 pub fn clipboard_history_path() -> PathBuf {
     match env_dir("RSTYPE_CLIPBOARD_HISTORY") {

@@ -71,6 +71,14 @@ License: MIT or Apache-2.0
  声明式映射数据为项目自行整理（wubi86.scheme / wubi98.scheme 许可见对应条目）。
  来源与许可说明见 /usr/share/doc/rstype/THIRD_PARTY_NOTICES.md。
 
+Files: usr/lib/*/fcitx5/libjson-c.so.4
+Copyright: 2004-2005 Metaparadigm Pte. Ltd., 2009-2012 Hewlett-Packard Development Company, L.P., 2016 Eric Haszlakiewicz, and other json-c contributors
+License: Expat
+' 当 fcitx5 运行时直接依赖 libjson-c.so.4（在只提供旧 soname 的系统上构建）时，
+ 本包在 fcitx5 私有插件目录内置该库并用 RUNPATH 加载，以兼容只提供
+ libjson-c.so.5 的发行版；完整许可文本见
+ /usr/share/doc/rstype/licenses/libjson-c-Expat.txt。
+
 Files: usr/bin/fcitx5, usr/bin/fcitx5-remote, usr/lib/*/libFcitx5*, usr/lib/*/fcitx5/*
 Copyright: Fcitx5 contributors
 License: LGPL-2.1-or-later

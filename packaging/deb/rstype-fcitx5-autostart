@@ -70,6 +70,36 @@ if [ -z "$FCITX5_BIN" ] || [ ! -x "$FCITX5_BIN" ]; then
     exit 1
 fi
 
+# 使用系统 fcitx5 时（如 Wayland 发行版或用户级部署）：fcitx5 只从 FCITX_ADDON_DIRS
+# 与编译期插件目录加载插件，且环境变量会替换默认目录；若用户级目录下装有
+# librstype.so，则把该目录并入并保留系统插件目录。内置 fcitx5 分支保持原有路径。
+if [ "$FCITX5_BIN" != "$SELF_DIR/fcitx5" ] && [ -z "${FCITX_ADDON_DIRS:-}" ]; then
+    _multiarch="$(gcc -dumpmachine 2>/dev/null || true)"
+    [ -n "$_multiarch" ] || _multiarch="$(uname -m)-linux-gnu"
+    _user_addon=""
+    for _d in "$HOME/.local/lib/$_multiarch/fcitx5" "$HOME/.local/lib64/fcitx5" \
+              "$HOME/.local/lib/fcitx5"; do
+        if [ -f "$_d/librstype.so" ]; then
+            _user_addon="$_d"
+            break
+        fi
+    done
+    if [ -n "$_user_addon" ]; then
+        _addon_dirs="$_user_addon"
+        for _d in "/usr/lib/$_multiarch/fcitx5" "/usr/lib64/fcitx5" "/usr/lib/fcitx5" \
+                  "/usr/local/lib/$_multiarch/fcitx5"; do
+            if [ -d "$_d" ]; then
+                case ":$_addon_dirs:" in
+                    *":$_d:"*) ;;
+                    *) _addon_dirs="$_addon_dirs:$_d" ;;
+                esac
+            fi
+        done
+        export FCITX_ADDON_DIRS="$_addon_dirs"
+    fi
+    unset _multiarch _user_addon _addon_dirs _d
+fi
+
 # 与内置 fcitx5 同目录的 remote 工具，用于判断新实例已完成词库/插件加载
 FCITX5_REMOTE_BIN="${RSTYPE_FCITX5_REMOTE_BIN:-}"
 if [ -z "$FCITX5_REMOTE_BIN" ]; then

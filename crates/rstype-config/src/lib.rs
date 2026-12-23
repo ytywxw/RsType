@@ -19,6 +19,7 @@ use rstype_core::{FuzzyOptions, Options, SyllableSeparator};
 pub mod doctor;
 pub mod env_switch;
 pub mod ime;
+pub mod system_info;
 pub mod update;
 
 /// 旧配置迁移结果。
@@ -151,6 +152,10 @@ pub struct Config {
     pub cursor_move_mode: bool,
     /// R-12 繁体输出（简→繁转换，默认关；映射表缺失/损坏时回退简体）。
     pub traditional_output: bool,
+    /// R-80 / N-06 开发者模式（默认关）：开启后仅把上屏事件以明文 JSONL 写入本机
+    /// `~/.local/share/rstype/devlog.jsonl`（0600），用于排序专项错误归因与生成评测用例；
+    /// 不记录未上屏按键与剪贴板内容，密码框不记录；关闭时不建文件、零开销。
+    pub developer_mode: bool,
     /// R-83 u 模式（笔画 / 部件拆字，默认开；数据缺失/损坏时启用禁用且全拼正常）。
     pub umode_enabled: bool,
     /// WP-08 五笔等码表方案：四码唯一自动上屏（默认开）。
@@ -194,6 +199,7 @@ impl Default for Config {
             syllable_separator: SyllableSeparator::Apostrophe,
             cursor_move_mode: false,
             traditional_output: false,
+            developer_mode: false,
             umode_enabled: true,
             wubi_auto_commit: true,
             wubi_show_remaining: true,
@@ -367,6 +373,7 @@ impl Config {
             }
             "CursorMoveMode" => b!(cursor_move_mode),
             "TraditionalOutput" => b!(traditional_output),
+            "DeveloperMode" => b!(developer_mode),
             "UmodeEnabled" => b!(umode_enabled),
             "WubiAutoCommit" => b!(wubi_auto_commit),
             "WubiShowRemaining" => b!(wubi_show_remaining),
@@ -456,6 +463,7 @@ impl Config {
         ));
         s.push_str(&format!("CursorMoveMode={}\n", b(self.cursor_move_mode)));
         s.push_str(&format!("TraditionalOutput={}\n", b(self.traditional_output)));
+        s.push_str(&format!("DeveloperMode={}\n", b(self.developer_mode)));
         s.push_str(&format!("UmodeEnabled={}\n", b(self.umode_enabled)));
         s.push_str(&format!("WubiAutoCommit={}\n", b(self.wubi_auto_commit)));
         s.push_str(&format!("WubiShowRemaining={}\n", b(self.wubi_show_remaining)));
@@ -770,4 +778,18 @@ mod tests {
         assert_eq!(Config::parse("StatsRetentionDays=abc\n").stats_retention_days, 90);
         assert!(Config::parse("StatsEnabled=yes\n").stats_enabled == false);
     }
+
+    #[test]
+    fn developer_mode_defaults_off_roundtrips() {
+        let d = Config::default();
+        assert!(!d.developer_mode, "开发者模式默认关闭");
+        assert!(d.to_ini().contains("DeveloperMode=False\n"));
+        let c = Config::parse("DeveloperMode=True\n");
+        assert!(c.developer_mode);
+        assert_eq!(Config::parse(&c.to_ini()), c);
+        // 非法值回退默认关；未知旧配置不含该键时仍为关
+        assert!(!Config::parse("DeveloperMode=yes\n").developer_mode);
+        assert!(!Config::parse("Scheme=full\n").developer_mode);
+    }
+
 }
