@@ -94,6 +94,11 @@ export RSTYPE_SCHEMES="$ROOT/data/schemes"
 export XDG_DATA_DIRS="$HOME/.local/share:/usr/local/share:/usr/share"
 export XDG_CURRENT_DESKTOP=rstype-test
 export GTK_IM_MODULE=fcitx QT_IM_MODULE=fcitx XMODIFIERS=@im=fcitx
+# 若本地已构建随包 Qt5 前端插件（VM-FIX-03 方案 A），优先用它验证 Qt5 输入路径
+QT5_PLUGIN_DIR="$ROOT/.cache/fcitx5-qt5/root/usr/lib/$(dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || echo x86_64-linux-gnu)/qt5/plugins"
+if [ -d "$QT5_PLUGIN_DIR" ]; then
+    export QT_PLUGIN_PATH="$QT5_PLUGIN_DIR${QT_PLUGIN_PATH:+:$QT_PLUGIN_PATH}"
+fi
 export LANG=zh_CN.UTF-8 LC_CTYPE=zh_CN.UTF-8
 
 "$FCITX" > "$TMP/fcitx5.log" 2>&1 &

@@ -1,13 +1,10 @@
 /* RsType 引擎 C ABI（与 crates/rstype-ffi 对应；改这里时两边同步，并递增 ABI 版本） */
 #ifndef RSTYPE_H
 #define RSTYPE_H
-
 #include <stdint.h>
-
 #ifdef __cplusplus
 extern "C" {
 #endif
-
 typedef struct RsEngine RsEngine;
 
 /* 动作码 */
@@ -147,7 +144,15 @@ const char *rstype_stats_today_json(RsEngine *e);
 uint32_t rstype_platform_x11_ready(void);
 uint32_t rstype_platform_schedule_key(uint64_t keysym, uint32_t delay_ms);
 uint32_t rstype_platform_ukui_click_search(void);
-
+/* v0.4 互译「译」模式（输入框/候选条内联；密码框不进入） */
+uint32_t rstype_translate_ready(RsEngine *e); uint32_t rstype_translate_active(RsEngine *e);
+uint32_t rstype_translate_enter(RsEngine *e); uint32_t rstype_translate_leave(RsEngine *e);
+uint32_t rstype_translate_abort(RsEngine *e); uint32_t rstype_translate_key(RsEngine *e, uint32_t sym, uint32_t shift);
+uint32_t rstype_translate_emit(RsEngine *e, const char *text); uint32_t rstype_translate_tick(RsEngine *e); uint32_t rstype_translate_hotkey(RsEngine *e, uint32_t sym, uint32_t release, uint32_t modifiers); uint32_t rstype_translate_shift_enabled(RsEngine *e);
+const char *rstype_translate_shown(RsEngine *e); const char *rstype_translate_title(RsEngine *e);
+/* v0.4 语音转文字（内联；按住语音键说话松开识别，默认左右 Alt，可配任意键；密码框不启动） */ uint32_t rstype_voice_ready(RsEngine *e); uint32_t rstype_voice_active(RsEngine *e); uint32_t rstype_voice_abort(RsEngine *e);
+uint32_t rstype_voice_key(RsEngine *e, uint32_t sym, uint32_t release); uint32_t rstype_voice_key_mods(RsEngine *e, uint32_t sym, uint32_t release, uint32_t modifiers); uint32_t rstype_voice_tick(RsEngine *e);
+const char *rstype_voice_preview(RsEngine *e); const char *rstype_voice_text(RsEngine *e);
 #ifdef __cplusplus
 }
 #endif

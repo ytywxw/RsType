@@ -747,6 +747,135 @@ fn owner_thread(gen: u64, data: Vec<u8>, paste: bool) {
     }
 }
 
+/// 把文本设为 CLIPBOARD 所有者（不写入剪贴板历史；仅内存持有，供语音结果可选复制）。
+/// 文本仅保存在本进程内存与 X 选择所有权中，直到其它程序取得选择、被新的发布覆盖或服务退出；不落盘、不记日志。
+pub fn publish_text(text: &str) -> Result<(), String> {
+    ensure_init();
+    if xlib().is_none() {
+        return Err("libX11 不可用".to_string());
+    }
+    if text.is_empty() {
+        return Err("剪贴板文本为空".to_string());
+    }
+    if text.len() > 65_536 {
+        return Err("文本过长，无法放入剪贴板".to_string());
+    }
+    let gen = OWNER_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let data = text.as_bytes().to_vec();
+    let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
+    std::thread::spawn(move || {
+        text_owner_thread(gen, data, tx);
+    });
+    match rx.recv_timeout(Duration::from_millis(800)) {
+        Ok(r) => r,
+        Err(_) => Err("设置剪贴板文本超时".to_string()),
+    }
+}
+
+fn text_owner_thread(gen: u64, data: Vec<u8>, ready: std::sync::mpsc::Sender<Result<(), String>>) {
+    let Some(handle) = DisplayHandle::open() else {
+        let _ = ready.send(Err("无法连接 X11 显示".to_string()));
+        return;
+    };
+    let x = handle.x;
+    let d = handle.d;
+    unsafe {
+        let root = (x.default_root_window)(d);
+        let win = (x.create_simple_window)(d, root, 0, 0, 1, 1, 0, 0, 0);
+        if win == 0 {
+            let _ = ready.send(Err("无法创建剪贴板窗口".to_string()));
+            return;
+        }
+        let clipboard = intern(x, d, "CLIPBOARD");
+        let targets = intern(x, d, "TARGETS");
+        let utf8 = intern(x, d, "UTF8_STRING");
+        let text_plain = intern(x, d, "text/plain;charset=utf-8");
+        let text_atom = intern(x, d, "TEXT");
+        let _ = (x.set_selection_owner)(d, clipboard, win, CURRENT_TIME);
+        (x.sync)(d, 0);
+        if (x.get_selection_owner)(d, clipboard) != win {
+            let _ = (x.destroy_window)(d, win);
+            let _ = ready.send(Err("无法取得剪贴板所有权".to_string()));
+            return;
+        }
+        let _ = ready.send(Ok(()));
+        'outer: while OWNER_GEN.load(Ordering::SeqCst) == gen {
+            while (x.pending)(d) > 0 {
+                let mut ev = XEvent::zeroed();
+                let _ = (x.next_event)(d, &mut ev);
+                match ev.kind() {
+                    SELECTION_CLEAR => break 'outer,
+                    SELECTION_REQUEST => {
+                        let req = &*(ev.data.as_ptr() as *const XSelectionRequestEvent);
+                        let mut reply = XEvent::zeroed();
+                        let reply_ev = &mut *(reply.data.as_ptr() as *mut XSelectionEvent);
+                        reply_ev.r#type = SELECTION_NOTIFY;
+                        reply_ev.display = req.display;
+                        reply_ev.requestor = req.requestor;
+                        reply_ev.selection = req.selection;
+                        reply_ev.target = req.target;
+                        reply_ev.time = req.time;
+                        reply_ev.property = NONE;
+                        if req.property != NONE {
+                            if req.target == targets {
+                                let list: [c_ulong; 5] = [targets, utf8, text_plain, text_atom, XA_STRING];
+                                (x.change_property)(
+                                    d,
+                                    req.requestor,
+                                    req.property,
+                                    XA_ATOM,
+                                    32,
+                                    PROP_MODE_REPLACE,
+                                    list.as_ptr() as *const u8,
+                                    5,
+                                );
+                                reply_ev.property = req.property;
+                            } else if req.target == utf8
+                                || req.target == text_plain
+                                || req.target == text_atom
+                            {
+                                (x.change_property)(
+                                    d,
+                                    req.requestor,
+                                    req.property,
+                                    if req.target == text_atom { text_atom } else { utf8 },
+                                    8,
+                                    PROP_MODE_REPLACE,
+                                    data.as_ptr(),
+                                    data.len() as c_int,
+                                );
+                                reply_ev.property = req.property;
+                            } else if req.target == XA_STRING {
+                                (x.change_property)(
+                                    d,
+                                    req.requestor,
+                                    req.property,
+                                    XA_STRING,
+                                    8,
+                                    PROP_MODE_REPLACE,
+                                    data.as_ptr(),
+                                    data.len() as c_int,
+                                );
+                                reply_ev.property = req.property;
+                            }
+                        }
+                        (x.send_event)(d, req.requestor, 0, 0, &mut reply);
+                        (x.flush)(d);
+                    }
+                    _ => {}
+                }
+            }
+            let fd = (x.connection_number)(d);
+            let mut pfd = PollFd { fd, events: POLLIN, revents: 0 };
+            let _ = poll(&mut pfd, 1, 100);
+            if (x.get_selection_owner)(d, clipboard) != win {
+                break 'outer;
+            }
+        }
+        let _ = (x.destroy_window)(d, win);
+    }
+}
+
 unsafe fn wait_modifiers_released(x: &Xlib, d: *mut Display, timeout_ms: u64) {
     let mut codes = [0u8; 8];
     for (i, sym) in MODIFIER_KEYSYMS.iter().enumerate() {

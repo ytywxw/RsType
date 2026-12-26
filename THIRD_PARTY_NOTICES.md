@@ -7,6 +7,7 @@ RsType 源代码以 MIT 或 Apache-2.0 双许可发布（见 `LICENSE`、`LICENS
 | --- | --- | --- | --- |
 | 雾凇拼音（rime-ice） | 词库快照 `lexicon.bin` 的词表来源 | GPL-3.0 | 词库快照不随源码仓库分发，由 `scripts/fetch-lexicon.sh` 获取上游词库后经 `rstype-dict` 构建；deb 安装包内置构建好的快照，分发时请遵守 GPL-3.0 |
 | Fcitx5 5.1.12 | 输入法框架运行时 | LGPL-2.1-or-later | deb 安装包内置按 `patches/` 打补丁并编译的 fcitx5 运行时；源码仓库本身不包含 fcitx5 源码，由 `scripts/build-fcitx5-dev.sh` 从上游下载 |
+| fcitx5-qt 5.1.12（Qt5 platforminputcontext 插件） | deb 安装包内置 Qt5 前端模块，使干净 Ubuntu/Debian 的 Qt5 应用可直接经 fcitx5 输入中文（GTK3 仍走 XIM 回退，不随包 GTK immodule） | BSD-3-Clause（`qt5/dbusaddons` 与 `qt5/platforminputcontext` 源码） | 源码不随仓库分发，由 `scripts/build-fcitx5-qt5.sh` 按固定版本与 SHA256 从上游下载后仅构建 Qt5 插件（`BUILD_ONLY_PLUGIN=ON`，单文件自包含）；许可全文见 `licenses/fcitx5-qt-BSD-3-Clause.txt` |
 | json-c（`libjson-c.so.4`） | 在旧版基础库（如 Kylin V10）上构建的 fcitx5 直接依赖该 soname；更新发行版只有 `libjson-c.so.5`，故该情形下随包将 `libjson-c.so.4` 放在 fcitx5 私有插件目录并由 fcitx5 的 RUNPATH 加载 | Expat（MIT 风格） | 仅当 fcitx5 二进制需要 `libjson-c.so.4` 时随 deb 内置（`usr/lib/<multiarch>/fcitx5/libjson-c.so.4`），以兼容 Ubuntu 22.04/24.04、Debian 12/13 等只提供 `libjson-c.so.5` 的发行版；在新发行版上直接构建时链接系统 `libjson-c.so.5`，不内置 |
 | PyQt5 | 设置窗口 GUI | GPL-3.0 | 运行时依赖系统的 python3-pyqt5，不随仓库分发 |
 | OpenCC 简繁映射数据（`STCharacters.txt` / `STPhrases.txt`） | 繁体输出映射表 `trad.bin` 的构建来源 | Apache-2.0 | 数据不随源码仓库分发，由 `scripts/fetch-opencc.sh` 获取上游 OpenCC 源码数据后经 `rstype-dict build-trad` 生成；deb 安装包与用户级安装内置构建好的 `trad.bin`，分发时遵守 Apache-2.0（版权归 BYVoid 等 OpenCC 贡献者） |

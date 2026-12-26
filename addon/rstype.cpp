@@ -27,7 +27,6 @@
 #include <unordered_map>
 #include <unistd.h>
 #include <vector>
-
 #include <fcitx/addonfactory.h>
 #include <fcitx/addoninstance.h>
 #include <fcitx/action.h>
@@ -43,19 +42,17 @@
 #include <fcitx/statusarea.h>
 #include <fcitx/userinterface.h>
 #include <fcitx/userinterfacemanager.h>
+#include <ctime>
 #include <fcitx-utils/capabilityflags.h>
+#include <fcitx-utils/event.h>
 #include <fcitx-utils/key.h>
 #include <fcitx-utils/keysym.h>
 #include <fcitx-utils/log.h>
 #include <fcitx-utils/textformatflags.h>
 #include <gio/gio.h>
-
 #include "rstype.h"
-
 namespace fcitx {
-
 namespace {
-
 // 把 fcitx5 KeySym 归一成与平台无关的 ASCII 码（标点决策在 rstype-core::punct）；
 // 这些标点/括号键的 KeySym 值与 ASCII 码一致，返回 0 表示非此类键（引号由 rstype_punct_quote 处理）。
 uint32_t punctCode(KeySym sym) {
@@ -67,9 +64,7 @@ uint32_t punctCode(KeySym sym) {
     default: return 0;
     }
 }
-
 bool isPunctKeySym(KeySym sym) { return punctCode(sym) != 0; }
-
 // 把 fcitx5 KeySym 翻译成平台无关的统计键码（可见 ASCII 原样，其余映射到固定功能键码；
 // 具体计数与落盘都在 Rust 侧，addon 只做转发）。
 uint32_t statsKeyCode(KeySym sym) {
@@ -104,20 +99,17 @@ uint32_t statsKeyCode(KeySym sym) {
         return 0xffffffffu;
     }
 }
-
 // ---- 剪贴板服务 IPC 客户端（RF-05）----
 //
 // X11 剪贴板读取、PNG 落盘、图片写回/粘贴与历史持久化已外移到独立进程
 // rstype-clipboardd；addon 只通过 Unix socket 请求它（短连接、u32 大端长度前缀帧）。
 // 服务不可用时引擎显示降级提示「剪贴板历史不可用」，不影响正常打字；
 // 并按 30 秒节流尝试异步拉起服务（autostart 之外的兜底）。
-
 static long long steadyNowMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
                std::chrono::steady_clock::now().time_since_epoch())
         .count();
 }
-
 static std::string clipboarddSocketPath() {
     const char *env = std::getenv("RSTYPE_CLIPBOARDD_SOCK");
     if (env && *env) return env;
@@ -126,7 +118,6 @@ static std::string clipboarddSocketPath() {
     std::string base = (cache && *cache) ? cache : ((home && *home) ? std::string(home) + "/.cache" : "/tmp");
     return base + "/rstype/clipboardd.sock";
 }
-
 static std::string hexEncode(const std::string &s) {
     static const char *kHex = "0123456789abcdef";
     std::string out;
@@ -137,7 +128,6 @@ static std::string hexEncode(const std::string &s) {
     }
     return out;
 }
-
 static bool hexDecode(const std::string &s, std::string &out) {
     if (s.size() % 2 != 0) {
         return false;
@@ -160,7 +150,6 @@ static bool hexDecode(const std::string &s, std::string &out) {
     }
     return true;
 }
-
 static void clipboarddTrySpawn() {
     static std::atomic<long long> lastAttemptMs{0};
     const long long now = steadyNowMs();
@@ -199,7 +188,6 @@ static void clipboarddTrySpawn() {
         waitpid(pid, &status, 0);
     }
 }
-
 // 托盘菜单「切换输入法环境」：异步拉起 rstype-config 切换当前用户模式（不阻塞按键/UI）。
 static void envSwitchSpawn() {
     const pid_t pid = fork();
@@ -227,7 +215,6 @@ static void envSwitchSpawn() {
         waitpid(pid, &status, 0);
     }
 }
-
 static bool clipboarddRequest(const std::string &cmd, std::string &reply, int timeoutMs = 600) {
     const std::string sockPath = clipboarddSocketPath();
     const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
@@ -302,12 +289,10 @@ static bool clipboarddRequest(const std::string &cmd, std::string &reply, int ti
     close(fd);
     return ok;
 }
-
 static void clipboarddNotify(const std::string &cmd) {
     std::string reply;
     clipboarddRequest(cmd, reply, 120);
 }
-
 // 当前剪贴板面板选中的条目 key（文本内容或图片路径）；不在面板中返回 false。
 static bool currentClipboardKey(RsEngine *engine, std::string &key) {
     if (!engine || !rstype_is_clipboard_panel(engine)) {
@@ -320,7 +305,6 @@ static bool currentClipboardKey(RsEngine *engine, std::string &key) {
     key = t;
     return true;
 }
-
 // 打开 v 面板前向服务发一次 SYNC（读取系统剪贴板 + 取回完整历史）。
 // 返回 false 表示服务不可达（调用方设置降级提示）。
 static bool syncClipboardFromService(RsEngine *engine) {
@@ -359,7 +343,6 @@ static bool syncClipboardFromService(RsEngine *engine) {
     rstype_clipboard_sync_commit(engine);
     return true;
 }
-
 // ---- 输入服务 org.rstype.Input 适配层客户端（RF-07）----
 //
 // rstype-inputd 监听 Unix socket 并对外提供 D-Bus org.rstype.Input（SetMode/Mode/Version）。
@@ -373,7 +356,6 @@ struct InputdBridge {
     std::mutex writeMu;
     std::atomic<bool> stop{false};
 };
-
 static std::string inputdSocketPath() {
     const char *env = std::getenv("RSTYPE_INPUTD_SOCK");
     if (env && *env) return env;
@@ -382,7 +364,6 @@ static std::string inputdSocketPath() {
     std::string base = (cache && *cache) ? cache : ((home && *home) ? std::string(home) + "/.cache" : "/tmp");
     return base + "/rstype/inputd.sock";
 }
-
 static void inputdBridgeStart(const std::shared_ptr<InputdBridge> &b) {
     std::thread([b]() {
         while (!b->stop.load()) {
@@ -439,7 +420,6 @@ static void inputdBridgeStart(const std::shared_ptr<InputdBridge> &b) {
         }
     }).detach();
 }
-
 static void inputdBridgeStop(const std::shared_ptr<InputdBridge> &b) {
     b->stop.store(true);
     const int fd = b->fd.load();
@@ -447,7 +427,6 @@ static void inputdBridgeStop(const std::shared_ptr<InputdBridge> &b) {
         ::shutdown(fd, SHUT_RDWR);
     }
 }
-
 static void inputdBridgeReportMode(const std::shared_ptr<InputdBridge> &b, bool english) {
     const int cur = english ? 1 : 0;
     const int prev = b->reportedMode.exchange(cur);
@@ -462,10 +441,8 @@ static void inputdBridgeReportMode(const std::shared_ptr<InputdBridge> &b, bool 
     std::lock_guard<std::mutex> lk(b->writeMu);
     (void)::send(fd, msg, std::strlen(msg), MSG_NOSIGNAL);
 }
-
 // 剪贴板面板候选预览宽度（汉字宽），与 core 的 CLIPBOARD_PREVIEW_UNITS 一致。
 constexpr double kClipboardPreviewUnits = 8.0;
-
 // 候选条显示截断：按显示宽度估算（中文/全角=1，ASCII≈0.55）限制在约 24 个汉字宽，
 // 避免剪贴板等长文本撑爆候选窗；换行/制表符转为空格，超出加 …。
 // 只影响显示文本，选中上屏仍使用引擎里的完整文本。
@@ -512,7 +489,6 @@ std::string displayCandidateText(const std::string &text, double maxUnits = 20.0
     }
     return out;
 }
-
 // 从图片历史路径（img-1920x1080-hash.png）生成候选显示文本：「图片 1920×1080」。
 std::string clipboardImageLabel(const std::string &path) {
     const size_t slash = path.find_last_of('/');
@@ -529,14 +505,12 @@ std::string clipboardImageLabel(const std::string &path) {
     }
     return "图片";
 }
-
 std::string lowerAscii(std::string s) {
     for (auto &c : s) {
         c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     }
     return s;
 }
-
 bool isUkuiMenuProgram(InputContext *ic) {
     if (!ic) {
         return false;
@@ -546,14 +520,11 @@ bool isUkuiMenuProgram(InputContext *ic) {
            p.find("ukui_menu") != std::string::npos ||
            p.find("ukuimenu") != std::string::npos;
 }
-
 bool isTextKeySym(KeySym sym) {
     // 字母、数字与可见 ASCII 符号（不含空格/控制键）；用于判断是否开始键入
     return sym >= 0x21 && sym <= 0x7e;
 }
-
 } // namespace
-
 class RsTypeEngine;
 
 class RsTypeState {
@@ -576,9 +547,7 @@ class RsTypeCandidateWord : public CandidateWord {
 public:
     RsTypeCandidateWord(RsTypeEngine *owner, uint32_t index, std::string text)
         : CandidateWord(Text(text)), owner_(owner), index_(index) {}
-
     void select(InputContext *inputContext) const override;
-
 private:
     RsTypeEngine *owner_;
     uint32_t index_;
@@ -602,7 +571,6 @@ public:
     bool hasNext() const override { return gridPage_ + 1 < gridPageCount_; }
     void prev() override;
     void next() override;
-
 private:
     RsTypeEngine *owner_;
     InputContext *ic_;
@@ -611,7 +579,6 @@ private:
     int gridPageCount_ = 1;
     std::vector<int> gridSpans_;
 };
-
 // 托盘图标按 UKUI「窗口外观」选择：仅「浅色」(ukui-light) 任务栏为浅色，用深底镂空 rstype-tray-dark；
 // 「深浅」(ukui-default，任务栏深色) 与「深色」(ukui-dark) 用浅底镂空 rstype-tray-light；自动跟随生效样式。
 std::string trayIconName() {
@@ -631,7 +598,6 @@ std::string trayIconName() {
     const char *gtk = std::getenv("GTK_THEME");
     return gtk && std::strstr(gtk, "dark") ? "rstype-tray-light" : "rstype-tray-dark";
 }
-
 // fcitx5 薄适配层：只处理按键/输入框事件转发、动作执行、候选窗/预编辑/auxDown 呈现、
 // 状态栏动作与生命周期；业务判定全部在 Rust 侧（见 docs/平台适配契约-platform-ime.md）。
 class RsTypeEngine : public InputMethodEngineV2 {
@@ -694,20 +660,21 @@ public:
                 if (it != states_.end() && it->second) {
                     if (it->second->engine) {
                         rstype_punct_clear_pending(it->second->engine);
+                        if (rstype_translate_active(it->second->engine)) rstype_translate_abort(it->second->engine);
+                        if (rstype_voice_active(it->second->engine)) rstype_voice_abort(it->second->engine);
                     }
                     it->second->ukuiMenuFocused = false;
                 }
             });
     }
-
     ~RsTypeEngine() override {
+        translateTimer_.reset();
         if (bridge_) inputdBridgeStop(bridge_);
         states_.clear(); rstype_stats_flush();
         if (auto *d = instance_->inputContextManager().dummyInputContext())
             for (auto *a : {&langAction_, &punctAction_, &envAction_, &tradAction_, &sepInput_, &sepTools_}) d->statusArea().removeAction(a);
         for (auto *a : {&langAction_, &punctAction_, &envAction_, &tradAction_, &sepInput_, &sepTools_}) instance_->userInterfaceManager().unregisterAction(a);
     }
-
     // fcitx5 的 ReloadAddonConfig("rstype") 会调用这里：设置窗口保存后立即重载配置/常用语/用户词库
     void reloadConfig() override {
         for (auto &kv : states_) {
@@ -722,7 +689,6 @@ public:
         punctOverrideSet_ = false;
         syncStatusAction(nullptr);
     }
-
     void syncStatusAction(InputContext *ic) {
         FCITX_UNUSED(ic);
         // 只更新动作文本；不要在菜单点击回调里触发 StatusArea 刷新/重建，
@@ -737,7 +703,6 @@ public:
             for (auto *a : {&langAction_, &punctAction_, &envAction_, &tradAction_, &sepInput_, &sepTools_})
                 if (showBar) da->statusArea().addAction(StatusGroup::InputMethod, a); else da->statusArea().removeAction(a);
     }
-
     // 托盘菜单：繁体输出一键开关（写回配置，同一进程内其他输入框引擎同步重载）
     void toggleTrad(InputContext *ic) {
         auto *st = ic ? stateFor(ic, true) : nullptr; if (!st || !st->engine) return;
@@ -745,7 +710,6 @@ public:
         for (auto &kv : states_) if (kv.second && kv.second->engine && kv.second.get() != st) rstype_engine_reload(kv.second->engine, nullptr);
         syncStatusAction(ic); updateUI(ic);
     }
-
     // 把主线程切换后的中/英模式上报给 rstype-inputd（org.rstype.Input 的 Mode() 同步用）
     void notifyMode(InputContext *ic = nullptr) {
         if (bridge_) inputdBridgeReportMode(bridge_, english_);
@@ -754,7 +718,6 @@ public:
         if (target && target != dummy && target->hasFocus())
             instance_->showCustomInputMethodInformation(target, english_ ? "英文" : "中文");
     }
-
     void keyEvent(const InputMethodEntry &entry, KeyEvent &keyEvent) override {
         FCITX_UNUSED(entry);
         auto *ic = keyEvent.inputContext();
@@ -765,6 +728,8 @@ public:
         if (!st || !st->engine) {
             return;
         }
+        const bool trActive = rstype_translate_active(st->engine) != 0;
+        if (trActive || rstype_voice_active(st->engine)) armTranslateTimer();
         // RF-07：应用 org.rstype.Input SetMode 下发的模式（主线程在按键前统一生效）
         if (bridge_) {
             const int pm = bridge_->pendingMode.exchange(-1);
@@ -781,14 +746,12 @@ public:
         const bool super = states.test(KeyState::Super);
         const bool shift = states.test(KeyState::Shift);
         const bool release = keyEvent.isRelease();
-
         // RF-07：按键统计只做计数转发（默认关闭；Rust 侧判定并聚合，不记录内容/序列）
         rstype_set_context_info(st->engine, ic->program().c_str(),
                                 ic->capabilityFlags().test(CapabilityFlag::Password) ? 1u : 0u);
         if (!release) {
             rstype_stats_note_key(st->engine, statsKeyCode(sym));
         }
-
         // ---- 单按 Shift 切中/英（0.35s 双击由上层热键处理，这里只区分「单独按下」）----
         if (sym == FcitxKey_Shift_L || sym == FcitxKey_Shift_R) {
             // 不区分左右 Shift：ShiftToggle 非 Off(3) 时左右 Shift 短按均可切换
@@ -796,20 +759,23 @@ public:
                 return;
             }
             if (release) {
-                // 仅短按（≤400ms）切中/英；按住 Shift 后松手不切换（长按可能是组合/选择文本）
+                // 短按 Shift：互译可用时 中→英→译→中 循环；不可用时仅 中↔英。
                 if (st->shiftPressed && !st->shiftUsed &&
                     steadyNowMs() - st->shiftPressMs <= 400) {
-                    // 组合中单按 Shift：先把已经输入的字母原样上屏，
-                    // 再切换中英文；不能直接 reset 把输入内容静默丢掉。
-                    if (rstype_is_composing(st->engine)) {
-                        applyAction(ic, st, rstype_enter(st->engine));
+                    if (rstype_translate_shift_enabled(st->engine) && rstype_translate_active(st->engine)) {
+                        applyAction(ic, st, rstype_translate_leave(st->engine));
+                        english_ = false;
+                    } else if (rstype_translate_shift_enabled(st->engine) && english_ && rstype_translate_ready(st->engine)) {
+                        const uint32_t ta = rstype_translate_enter(st->engine);
+                        if (ta != RSTYPE_ACTION_NOT_HANDLED) { english_ = false; applyAction(ic, st, ta); armTranslateTimer(); }
+                        else english_ = !english_;
+                    } else {
+                        if (rstype_is_composing(st->engine)) applyAction(ic, st, rstype_enter(st->engine));
+                        english_ = !english_;
                     }
-                    english_ = !english_;
-                    syncStatusAction(ic);
-                    notifyMode(ic);
+                    syncStatusAction(ic); notifyMode(ic);
                 }
-                st->shiftPressed = false;
-                st->shiftUsed = false;
+                st->shiftPressed = false; st->shiftUsed = false;
             } else {
                 st->shiftPressed = true; st->shiftUsed = false; st->shiftPressMs = steadyNowMs();
             }
@@ -818,18 +784,25 @@ public:
         if (st->shiftPressed) {
             st->shiftUsed = true;
         }
+        if (rstype_voice_active(st->engine) || rstype_voice_ready(st->engine)) {
+            const uint32_t va = rstype_voice_key_mods(st->engine, static_cast<uint32_t>(sym), release ? 1u : 0u, (ctrl ? 1u : 0u) | (alt ? 2u : 0u) | (shift ? 4u : 0u) | (super ? 8u : 0u));
+            if (va != RSTYPE_ACTION_NOT_HANDLED) { applyAction(ic, st, va); armTranslateTimer(); keyEvent.accept(); return; } }
+        const uint32_t th = rstype_translate_hotkey(st->engine, static_cast<uint32_t>(sym), release ? 1u : 0u, (ctrl ? 1u : 0u) | (alt ? 2u : 0u) | (shift ? 4u : 0u) | (super ? 8u : 0u));
+        if (th != RSTYPE_ACTION_NOT_HANDLED) { if (!release) { english_ = false; applyAction(ic, st, th); armTranslateTimer(); syncStatusAction(ic); notifyMode(ic); } keyEvent.accept(); return; }
         if (release) {
             return;
         }
-
         const bool composing = rstype_is_composing(st->engine) != 0;
+        if (trActive && !ctrl && !alt && !super) {
+            const uint32_t ta = rstype_translate_key(st->engine, static_cast<uint32_t>(sym), shift ? 1u : 0u);
+            if (ta != RSTYPE_ACTION_NOT_HANDLED) { applyAction(ic, st, ta); keyEvent.accept(); return; }
+        }
         static const bool trace = std::getenv("RSTYPE_TRACE") != nullptr;
         if (trace) {
             std::fprintf(stderr, "[rstype-trace] key sym=0x%x composing=%d english=%d fullwidth=%d input=%s\n",
                          (unsigned)sym, composing ? 1 : 0, english_ ? 1 : 0, fullwidth_ ? 1 : 0,
                          rstype_preedit(st->engine));
         }
-
         // 剪贴板面板：Ctrl+P 切换当前条目的置顶状态
         if (ctrl && !alt && !super && sym == FcitxKey_p && composing) {
             std::string pinKey;
@@ -888,7 +861,6 @@ public:
         if (ctrl || alt || super) {
             return;
         }
-
         // ---- ukui-menu 开始菜单：首次键入前自动聚焦搜索框，规避 ukui-menu 3.26.0
         // 在搜索框未聚焦时收到 QInputMethodEvent 导致 setLineEditFocus 递归崩溃的 bug ----
         if (isUkuiMenuProgram(ic)) {
@@ -906,7 +878,6 @@ public:
                 }
             }
         }
-
         // ---- 未组合：Shift+Space 切换全角/半角（全角字符模式，默认半角）----
         if (!composing && sym == FcitxKey_space && shift) {
             fullwidth_ = !fullwidth_;
@@ -916,7 +887,6 @@ public:
             keyEvent.accept();
             return;
         }
-
         // ---- 字母 ----
         if ((sym >= FcitxKey_a && sym <= FcitxKey_z) ||
             (sym >= FcitxKey_A && sym <= FcitxKey_Z)) {
@@ -981,7 +951,6 @@ public:
             keyEvent.accept();
             return;
         }
-
         // ---- 组合中的功能键 ----
         if (composing) {
             // v 计算器模式：数字与运算符作为表达式字符送进引擎
@@ -1112,7 +1081,6 @@ public:
             }
             return;
         }
-
         // ---- 未组合：标点/引号/全半角/数字上下文 ----
         if (!composing) {
             // 联想：刚上屏后按 Tab 显示关联词
@@ -1173,7 +1141,6 @@ public:
             rstype_punct_note_digit(st->engine, (sym >= FcitxKey_0 && sym <= FcitxKey_9) ? 1 : 0);
         }
     }
-
     void activate(const InputMethodEntry &entry, InputContextEvent &event) override {
         FCITX_UNUSED(entry);
         auto *ic = event.inputContext();
@@ -1189,7 +1156,6 @@ public:
             }
         }
     }
-
     void deactivate(const InputMethodEntry &entry, InputContextEvent &event) override {
         FCITX_UNUSED(entry);
         auto it = states_.find(event.inputContext());
@@ -1201,7 +1167,6 @@ public:
         }
         reset(entry, event);
     }
-
     void reset(const InputMethodEntry &entry, InputContextEvent &event) override {
         FCITX_UNUSED(entry);
         auto *ic = event.inputContext();
@@ -1214,13 +1179,12 @@ public:
             if (st->engine) {
                 rstype_punct_reset(st->engine);
             }
-            if (st->engine && rstype_is_composing(st->engine)) {
+            if (st->engine && (rstype_is_composing(st->engine) || rstype_translate_active(st->engine))) {
                 rstype_reset(st->engine);
                 updateUI(ic);
             }
         }
     }
-
     std::vector<InputMethodEntry> listInputMethods() override {
         std::vector<InputMethodEntry> result;
         InputMethodEntry entry("rstype", "RsType", "zh_CN", "rstype");
@@ -1230,7 +1194,6 @@ public:
         result.push_back(std::move(entry));
         return result;
     }
-
     // 展开网格鼠标滚轮翻页：更新引擎页并重建当前页候选列表
     void gridTurnPage(InputContext *ic, uint32_t page) {
         auto *st = stateFor(ic, false);
@@ -1242,7 +1205,6 @@ public:
         }
         updateUI(ic);
     }
-
     // 候选条翻页箭头被点击后，把引擎当前页同步过去
     void syncPage(InputContext *ic, uint32_t page) {
         auto *st = stateFor(ic, false);
@@ -1254,7 +1216,6 @@ public:
         }
         rstype_goto_page(st->engine, page);
     }
-
     // 由候选词回调
     void selectGlobal(InputContext *ic, uint32_t index) {
         auto *st = stateFor(ic, false);
@@ -1263,9 +1224,7 @@ public:
         }
         applyAction(ic, st, rstype_select_global(st->engine, index));
     }
-
     void updateUI(InputContext *ic);
-
 private:
     RsTypeState *stateFor(InputContext *ic, bool create) {
         auto it = states_.find(ic);
@@ -1295,7 +1254,6 @@ private:
         states_.emplace(ic, std::move(st));
         return ptr;
     }
-
     // 发送光标移动键：优先由平台层注入真实方向键（GTK / Qt / Electron / 终端通用），
     // 平台层不可用时退回 fcitx 的 forwardKey。
     void moveCursorKey(InputContext *ic, RsTypeState *st, KeySym sym) {
@@ -1307,16 +1265,15 @@ private:
             ic->forwardKey(Key(sym));
         }
     }
-
     // 当前标点标志：英文模式 / 半角标点（状态栏覆盖优先于配置）。
     uint32_t punctFlags(RsTypeState *st) const {
         const bool half =
             punctOverrideSet_ ? punctHalf_ : (rstype_punctuation_style(st->engine) != 0);
         return (english_ ? RSTYPE_PUNCT_FLAG_ENGLISH : 0u) | (half ? RSTYPE_PUNCT_FLAG_HALF : 0u);
     }
-
     // 直出文本（英文模式字母 / Shift 大写 / 全角字符）：先向 core 取边界前缀再提交，默认关时无前缀。
     void commitDirectText(InputContext *ic, RsTypeState *st, const std::string &out, uint32_t code) {
+        if (rstype_translate_active(st->engine)) { applyAction(ic, st, rstype_translate_emit(st->engine, out.c_str())); return; }
         const char *prefix = rstype_text_prefix(st->engine, code);
         if (prefix && *prefix) {
             ic->commitString(std::string(prefix));
@@ -1324,24 +1281,26 @@ private:
         ic->commitString(out);
         rstype_stats_note_commit(st->engine, out.c_str());
     }
-
     // 执行 core 返回的标点动作序列：只做 commitString 与方向键注入。
     void applyPunctActions(InputContext *ic, RsTypeState *st, const RsPunctResult &res) {
         for (uint32_t i = 0; i < res.count && i < RSTYPE_PUNCT_ACTIONS_MAX; ++i) {
             const RsPunctAction &a = res.actions[i];
             if (a.kind == RSTYPE_PUNCT_COMMIT) {
                 if (a.text[0]) {
-                    ic->commitString(std::string(a.text));
-                    rstype_stats_note_commit(st->engine, a.text);
+                    if (rstype_translate_active(st->engine)) {
+                        applyAction(ic, st, rstype_translate_emit(st->engine, a.text));
+                    } else {
+                        ic->commitString(std::string(a.text));
+                        rstype_stats_note_commit(st->engine, a.text);
+                    }
                 }
             } else if (a.kind == RSTYPE_PUNCT_LEFT) {
-                moveCursorKey(ic, st, FcitxKey_Left);
+                if (!rstype_translate_active(st->engine)) moveCursorKey(ic, st, FcitxKey_Left);
             } else if (a.kind == RSTYPE_PUNCT_RIGHT) {
-                moveCursorKey(ic, st, FcitxKey_Right);
+                if (!rstype_translate_active(st->engine)) moveCursorKey(ic, st, FcitxKey_Right);
             }
         }
     }
-
     uint32_t applyPunctKey(InputContext *ic, RsTypeState *st, uint32_t code) {
         RsPunctResult res{};
         const uint32_t n = rstype_punct_handle(st->engine, code, punctFlags(st), &res);
@@ -1350,13 +1309,11 @@ private:
         }
         return n;
     }
-
     void applyPunctQuote(InputContext *ic, RsTypeState *st, bool doubleQ) {
         RsPunctResult res{};
         rstype_punct_quote(st->engine, doubleQ ? 1u : 0u, punctFlags(st), &res);
         applyPunctActions(ic, st, res);
     }
-
     static int calcInputChar(KeySym sym, bool shift = false) {
         if (sym >= FcitxKey_0 && sym <= FcitxKey_9) {
             return '0' + static_cast<int>(sym - FcitxKey_0);
@@ -1382,7 +1339,6 @@ private:
         default: return 0;
         }
     }
-
     void applyAction(InputContext *ic, RsTypeState *st, uint32_t action) {
         static const bool trace = std::getenv("RSTYPE_TRACE") != nullptr;
         if (action == RSTYPE_ACTION_COMMIT) {
@@ -1418,8 +1374,32 @@ private:
             updateUI(ic);
         }
     }
-
+    void armTranslateTimer() {
+        const uint64_t at = now(CLOCK_MONOTONIC) + 50000;
+        if (!translateTimer_) {
+            translateTimer_ = instance_->eventLoop().addTimeEvent(CLOCK_MONOTONIC, at, 0,
+                [this](EventSourceTime *src, uint64_t) {
+                    bool active = false;
+                    for (auto &kv : states_) {
+                        if (!kv.second || !kv.second->engine) continue;
+                        const uint32_t a = rstype_translate_tick(kv.second->engine);
+                        if (a != RSTYPE_ACTION_NOT_HANDLED) applyAction(kv.first, kv.second.get(), a);
+                        const uint32_t v = rstype_voice_tick(kv.second->engine);
+                        if (v != RSTYPE_ACTION_NOT_HANDLED) applyAction(kv.first, kv.second.get(), v);
+                        const char *pre = rstype_preedit(kv.second->engine);
+                        if ((rstype_translate_active(kv.second->engine) && pre && *pre) || rstype_voice_active(kv.second->engine)) active = true;
+                    }
+                    if (active) { src->setNextInterval(50000); src->setOneShot(); }
+                    return true;
+                });
+            translateTimer_->setOneShot();
+        } else {
+            translateTimer_->setTime(at);
+            translateTimer_->setOneShot();
+        }
+    }
     Instance *instance_;
+    std::unique_ptr<EventSourceTime> translateTimer_;
     std::unordered_map<InputContext *, std::unique_ptr<RsTypeState>> states_;
     // 按应用（program）记住最后一次上屏的上文词，跨输入上下文重建保留
     std::unordered_map<std::string, std::string> lastContextByProgram_;
@@ -1434,66 +1414,106 @@ private:
     // org.rstype.Input 适配层桥（后台线程收 SET_MODE，主线程按键前应用）
     std::shared_ptr<InputdBridge> bridge_;
 };
-
 void RsTypeCandidateList::prev() {
     if (gridPage_ > 0) {
         owner_->gridTurnPage(ic_, static_cast<uint32_t>(gridPage_ - 1));
     }
 }
-
 void RsTypeCandidateList::next() {
     if (gridPage_ + 1 < gridPageCount_) {
         owner_->gridTurnPage(ic_, static_cast<uint32_t>(gridPage_ + 1));
     }
 }
-
 void RsTypeCandidateList::setPage(int page) {
     // 候选列表始终只包含引擎当前页，本地 page 恒为 0，翻页由引擎控制
     (void)page;
 }
-
 void RsTypeCandidateWord::select(InputContext *inputContext) const {
     owner_->selectGlobal(inputContext, index_);
 }
-
 void RsTypeEngine::updateUI(InputContext *ic) {
     auto *st = stateFor(ic, false);
     auto &panel = ic->inputPanel();
     panel.reset();
-    if (!st || !st->engine || !rstype_is_composing(st->engine)) {
+    if (st && st->engine) {
+        const char *vp = rstype_voice_preview(st->engine), *vt = rstype_voice_text(st->engine);
+        if ((vp && *vp) || (vt && *vt)) {
+            Text t;
+            if (vp && *vp) { t.append(vp, TextFormatFlag::Underline); if (ic->capabilityFlags().test(CapabilityFlag::Preedit)) panel.setClientPreedit(t); else panel.setPreedit(t); }
+            if (vt && *vt) panel.setAuxDown(Text(vt));
+            ic->updatePreedit(); ic->updateUserInterface(UserInterfaceComponent::InputPanel, false); return;
+        }
+    }
+    const bool tr = st && st->engine && rstype_translate_active(st->engine) != 0;
+    if (!st || !st->engine || (!tr && !rstype_is_composing(st->engine))) {
         // 组合结束（上屏、删空、Esc）时必须通知前端清空内联预编辑，
         // 否则最后一个字母会以预编辑残影留在输入框里删不掉。
         ic->updatePreedit();
         ic->updateUserInterface(UserInterfaceComponent::InputPanel, true);
         return;
     }
-
     // 预编辑：应用支持内联预编辑时放进客户端（输入框内带下划线），否则显示在候选窗内。
     // 提示框状态下同样设置，确保触发字母/原始输入始终可见。
     Text preedit;
     const bool useClientPreedit = ic->capabilityFlags().test(CapabilityFlag::Preedit);
     const char *pre = rstype_preedit(st->engine);
-    if (pre && *pre) {
-        preedit.append(pre, TextFormatFlag::Underline);
-        preedit.setCursor(static_cast<int>(rstype_preedit_cursor(st->engine)));
-    }
-    if (useClientPreedit) {
-        panel.setClientPreedit(preedit);
-    } else if (!preedit.empty()) {
-        panel.setPreedit(preedit);
-    }
-
-    // 计算器空表达式 / 空面板 / 模式引导：使用 auxDown 提示框（纯文本、不可左右选择、数字/空格不提交提示）
     const char *hint = rstype_hint_text(st->engine);
-    if (hint && *hint) {
-        Text hintText;
-        hintText.append(hint);
-        panel.setAuxDown(hintText);
-        ic->updatePreedit();
-        ic->updateUserInterface(UserInterfaceComponent::InputPanel, false);
-        return;
+    if (tr) {
+        // 互译：候选框上方显示攒着的原文+未选拼音，输入框客户端预编辑显示译文（保留上一句直到新译文到达）
+        const char *shown = rstype_translate_shown(st->engine);
+        const char *title = rstype_translate_title(st->engine);
+        const bool hasBox = pre && *pre, hasShown = shown && *shown, hasHint = hint && *hint;
+        if (!hasBox && !hasShown && !hasHint) {
+            ic->updatePreedit();
+            ic->updateUserInterface(UserInterfaceComponent::InputPanel, true);
+            return;
+        }
+        Text box;
+        if (hasBox) box.append(pre);
+        box.setCursor(static_cast<int>(box.textLength()));
+        panel.setPreedit(box);
+        if (title && *title) panel.setAuxUp(Text(title));
+        std::string down;
+        if (useClientPreedit) {
+            if (hasShown) {
+                Text shownText;
+                shownText.append(shown, TextFormatFlag::Underline);
+                shownText.setCursor(static_cast<int>(shownText.textLength()));
+                panel.setClientPreedit(shownText);
+            }
+        } else if (hasShown) {
+            down = shown;
+        }
+        if (hasHint) {
+            if (!down.empty()) down += "\n";
+            down += hint;
+        }
+        if (!down.empty()) panel.setAuxDown(Text(down));
+        if (rstype_candidate_count(st->engine) == 0) {
+            ic->updatePreedit();
+            ic->updateUserInterface(UserInterfaceComponent::InputPanel, false);
+            return;
+        }
+    } else {
+        if (pre && *pre) {
+            preedit.append(pre, TextFormatFlag::Underline);
+            preedit.setCursor(static_cast<int>(rstype_preedit_cursor(st->engine)));
+        }
+        if (useClientPreedit) {
+            panel.setClientPreedit(preedit);
+        } else if (!preedit.empty()) {
+            panel.setPreedit(preedit);
+        }
+        // 计算器空表达式 / 空面板 / 模式引导：使用 auxDown 提示框（纯文本、不可左右选择、数字/空格不提交提示）
+        if (hint && *hint) {
+            Text hintText;
+            hintText.append(hint);
+            panel.setAuxDown(hintText);
+            ic->updatePreedit();
+            ic->updateUserInterface(UserInterfaceComponent::InputPanel, false);
+            return;
+        }
     }
-
     const uint32_t total = rstype_candidate_count(st->engine);
     const bool expanded = rstype_is_expanded(st->engine) != 0;
     const uint32_t page = rstype_page(st->engine);
@@ -1502,7 +1522,6 @@ void RsTypeEngine::updateUI(InputContext *ic) {
         this, ic, expanded, static_cast<int>(page),
         static_cast<int>(std::max<uint32_t>(1, pageCount)));
     candidateList->setCursorPositionAfterPaging(CursorPositionAfterPaging::ResetToFirst);
-
     {
         // 候选列表始终只放引擎当前页：常规候选条按宽度流式装填、展开网格按行跨列，
         // 每页条数都不固定，由引擎页边界决定。
@@ -1564,7 +1583,6 @@ void RsTypeEngine::updateUI(InputContext *ic) {
         }
     }
     panel.setCandidateList(std::move(candidateList));
-
     ic->updatePreedit();
     // 用默认的延迟刷新：让应用先收到预编辑更新并回传 SetCursorRect，
     // 候选窗在下一轮事件循环按正确光标位置首次显示，避免「先在左边闪一下再跳过去」。
@@ -1577,7 +1595,6 @@ public:
         return new RsTypeEngine(manager->instance());
     }
 };
-
 } // namespace fcitx
 
 FCITX_ADDON_FACTORY_V2(rstype, fcitx::RsTypeEngineFactory)

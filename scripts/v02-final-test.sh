@@ -54,7 +54,7 @@ for line in open(conf_path, encoding="utf-8"):
 st = open(settings_path, encoding="utf-8").read()
 block = re.search(r"DEFAULT_RSTYPE = \{(.*?)\n\}", st, re.S).group(1)
 want = dict(re.findall(r'"([A-Za-z0-9]+)":\s*"([^"]*)"', block))
-assert len(want) == 45, len(want)
+assert len(want) == 55, len(want)
 assert set(got.keys()) == set(want.keys()), (sorted(set(got) - set(want)), sorted(set(want) - set(got)))
 diff = {k: (want[k], got[k]) for k in want if want[k] != got[k]}
 assert not diff, diff
@@ -66,6 +66,11 @@ expect = {
     "WubiAutoCommit": "True", "WubiShowRemaining": "True",
     "StatsEnabled": "False", "StatsRetentionDays": "90", "UpdateUrl": "",
     "DeveloperMode": "False",
+    "AssistVoiceEnabled": "False", "AssistTranslateEnabled": "False",
+    "AssistPolishEnabled": "False", "AssistVoiceConsent": "False",
+    "AssistTranslateConsent": "False", "AssistPolishConsent": "False",
+    "AssistTranslateTarget": "Auto", "AssistTranslateFormal": "False",
+    "AssistTranslateKey": "Shift", "AssistTranslateBackend": "Byok",
 }
 for k, v in expect.items():
     assert got[k] == v, (k, got[k], v)
@@ -107,7 +112,7 @@ CONFEOF
     fi
 fi
 if [ "$schema_fail" = 0 ]; then
-    echo "OK: 配置 schema/默认值（45 键与设置窗口一致）、setup 旧配置保留、doctor 配置摘要"
+    echo "OK: 配置 schema/默认值（55 键与设置窗口一致）、setup 旧配置保留、doctor 配置摘要"
     pass=$((pass + 1))
 else
     echo "FAIL: 配置 schema/默认值/doctor 收口"

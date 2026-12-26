@@ -1,0 +1,7 @@
+{
+  "lexicon_sha256": "39c511853d43dd1b964307b144762529c10fb7e741b475b043df80c459abbc27",
+  "eval_total": 520,
+  "eval_min": 519,
+  "e2e_min": 97,
+  "notes": "评测门禁基线绑定到该词库快照（data/lexicon.bin）；若安装/重建时现场拉取的语料或词库不同，请先核对 lexicon_sha256，再判断差异是快照漂移还是引擎回归。"
+}

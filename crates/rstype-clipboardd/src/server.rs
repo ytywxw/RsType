@@ -191,6 +191,11 @@ fn handle_request(state: &ServiceState, payload: &str) -> (String, bool) {
             Ok(()) => ("OK".to_string(), false),
             Err(e) => (encode_err(&e), false),
         },
+        // 只把文本设为 CLIPBOARD 所有者，不写入剪贴板历史、不落盘。
+        Request::CopyText(text) => match x11::publish_text(&text) {
+            Ok(()) => ("OK".to_string(), false),
+            Err(e) => (encode_err(&e), false),
+        },
         Request::Shutdown => ("OK".to_string(), true),
     }
 }

@@ -17,10 +17,12 @@ import math
 import os
 import re
 import shutil
+import signal
 import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
 import zlib
 from pathlib import Path
@@ -45,6 +47,62 @@ def config_dir():
 
 def data_dir():
     return _xdg("XDG_DATA_HOME", ".local/share") / "rstype"
+
+
+def voice_models_dir():
+    """已导入语音模型根目录（与 rstype-assist::voice::models_root 一致）。"""
+    return data_dir() / "models" / "voice"
+
+
+def translate_models_dir():
+    """已导入本地翻译模型根目录（与 rstype-assist::local_translate::models_root 一致）。"""
+    return data_dir() / "models" / "translate"
+
+
+def _kill_model_proc(proc):
+    """终止模型下载/导入子进程及其同组子进程（curl 等）。"""
+    if proc is None:
+        return
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+    except Exception:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+
+
+def _model_proc_worker(task):
+    """后台执行模型下载/导入子进程并收集输出（UI 线程经 QTimer 轮询 task）。"""
+    proc = None
+    try:
+        proc = subprocess.Popen(
+            task["cmd"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, start_new_session=True)
+        task["proc"] = proc
+        if task.get("cancel"):
+            _kill_model_proc(proc)
+        out = bytearray()
+        fd = proc.stdout.fileno()
+        while True:
+            chunk = os.read(fd, 512)
+            if not chunk:
+                break
+            out.extend(chunk)
+            if len(out) > 16384:
+                del out[:-8192]
+            task["text"] = out.decode("utf-8", "replace")
+        task["code"] = proc.wait()
+    except Exception as e:
+        task["error"] = str(e)
+        task["code"] = -1
+    finally:
+        try:
+            if proc is not None and proc.stdout is not None:
+                proc.stdout.close()
+        except Exception:
+            pass
+        task["done"] = True
 
 
 # R-32：内置输入方案（id, 显示名）；与 crates/rstype-core/src/scheme.rs 保持一致
@@ -467,6 +525,37 @@ def rstype_config_bin():
     return None
 
 
+def assist_byok_path():
+    """智能助手 BYOK 配置（0600，翻译与 AI 润色共用）。"""
+    return config_dir() / "rstype" / "assist-byok.conf"
+
+
+def rstype_assist_bin():
+    """定位 rstype-assist（内置智能助手 CLI），找不到时返回 None。"""
+    env = os.environ.get("RSTYPE_ASSIST_BIN", "").strip()
+    if env and Path(env).exists():
+        return Path(env)
+    here = Path(__file__).resolve().parent
+    cands = []
+    exe_dir = Path(sys.argv[0]).resolve().parent if sys.argv and sys.argv[0] else None
+    if exe_dir:
+        cands.append(exe_dir / "rstype-assist")
+    cands.extend([
+        here / "rstype-assist",
+        here.parent / "target" / "release" / "rstype-assist",
+        Path.home() / ".local" / "bin" / "rstype-assist",
+        Path("/usr/local/bin/rstype-assist"),
+        Path("/usr/bin/rstype-assist"),
+    ])
+    for c in cands:
+        try:
+            if c.is_file() and os.access(c, os.X_OK):
+                return c
+        except OSError:
+            continue
+    return None
+
+
 def phrases_path():
     v = os.environ.get("RSTYPE_PHRASES")
     return Path(v) if v else data_dir() / "phrases.tsv"
@@ -667,6 +756,16 @@ DEFAULT_RSTYPE = {
     "CursorMoveMode": "False",
     "TraditionalOutput": "False",
     "DeveloperMode": "False",
+    "AssistVoiceEnabled": "False",
+    "AssistTranslateEnabled": "False",
+    "AssistPolishEnabled": "False",
+    "AssistVoiceConsent": "False",
+    "AssistTranslateConsent": "False",
+    "AssistPolishConsent": "False",
+    "AssistTranslateTarget": "Auto",
+    "AssistTranslateFormal": "False",
+    "AssistTranslateKey": "Shift",
+    "AssistTranslateBackend": "Byok",
     "UmodeEnabled": "True",
     "WubiAutoCommit": "True",
     "WubiShowRemaining": "True",
@@ -757,6 +856,62 @@ def remove_ini_keys(path, keys):
         tmp = path.with_name(path.name + ".tmp")
         tmp.write_text("\n".join(keep) + "\n", encoding="utf-8")
         os.replace(tmp, path)
+
+
+TRANSLATE_KEY_NAMES = {
+    "f1": "F1", "f2": "F2", "f3": "F3", "f4": "F4", "f5": "F5", "f6": "F6",
+    "f7": "F7", "f8": "F8", "f9": "F9", "f10": "F10", "f11": "F11", "f12": "F12",
+    "f13": "F13", "f14": "F14", "f15": "F15", "f16": "F16", "f17": "F17",
+    "f18": "F18", "f19": "F19", "f20": "F20", "f21": "F21", "f22": "F22",
+    "f23": "F23", "f24": "F24",
+    "control_l": "Control_L", "control_r": "Control_R",
+    "meta_l": "Meta_L", "meta_r": "Meta_R",
+    "alt_l": "Alt_L", "alt_r": "Alt_R",
+    "super_l": "Super_L", "super_r": "Super_R",
+    "caps_lock": "Caps_Lock", "num_lock": "Num_Lock", "scroll_lock": "Scroll_Lock",
+    "pause": "Pause", "print": "Print", "menu": "Menu",
+}
+TRANSLATE_KEY_SYMS = {
+    "F1": 0xffbe, "F2": 0xffbf, "F3": 0xffc0, "F4": 0xffc1, "F5": 0xffc2, "F6": 0xffc3,
+    "F7": 0xffc4, "F8": 0xffc5, "F9": 0xffc6, "F10": 0xffc7, "F11": 0xffc8, "F12": 0xffc9,
+    "F13": 0xffca, "F14": 0xffcb, "F15": 0xffcc, "F16": 0xffcd, "F17": 0xffce,
+    "F18": 0xffcf, "F19": 0xffd0, "F20": 0xffd1, "F21": 0xffd2, "F22": 0xffd3,
+    "F23": 0xffd4, "F24": 0xffd5,
+    "Control_L": 0xffe3, "Control_R": 0xffe4, "Meta_L": 0xffe7, "Meta_R": 0xffe8,
+    "Alt_L": 0xffe9, "Alt_R": 0xffea, "Super_L": 0xffeb, "Super_R": 0xffec,
+    "Caps_Lock": 0xffe5, "Num_Lock": 0xff7f, "Scroll_Lock": 0xff14,
+    "Pause": 0xff13, "Print": 0xff61, "Menu": 0xff67,
+}
+TRANSLATE_KEY_ALIASES = {
+    "ctrl_l": "Control_L", "ctrl_r": "Control_R",
+    "alt_l": "Alt_L", "alt_r": "Alt_R", "super_l": "Super_L", "super_r": "Super_R",
+    "capslock": "Caps_Lock", "numlock": "Num_Lock", "scrolllock": "Scroll_Lock",
+}
+
+
+def normalize_translate_key(raw):
+    """规范化互译快捷键（与 Rust rstype_config::keys 一致）；返回 (ok, 规范化值或错误说明)。"""
+    k = str(raw or "").strip()
+    if not k:
+        return False, "互译快捷键不能为空（可用 Shift、off，或 F1–F24 / Control_R 等按键）"
+    lower = k.lower()
+    if lower in ("shift", "single", "single_shift"):
+        return True, "Shift"
+    if lower in ("off", "none", "disabled", "disable"):
+        return True, "off"
+    alias = TRANSLATE_KEY_ALIASES.get(lower, k)
+    canon = TRANSLATE_KEY_NAMES.get(alias.lower())
+    if canon is None and lower.startswith("0x"):
+        hx = lower[2:]
+        if hx and len(hx) <= 8 and all(c in "0123456789abcdef" for c in hx):
+            sym = int(hx, 16)
+            for name, val in TRANSLATE_KEY_SYMS.items():
+                if val == sym:
+                    canon = name
+                    break
+    if canon is None:
+        return False, "格式无效：可用 Shift/off，或 F1–F24、Control_R、Alt_L、Super_L、Caps_Lock 等按键，或 0x 开头的 keysym"
+    return True, canon
 
 
 def default_rstype_conf_text():
@@ -2278,7 +2433,8 @@ class UserLexiconDialog(FramedDialog):
 
 
 NAV_ITEMS = [("input", "输入"), ("shortcuts", "快捷键"), ("appearance", "外观"),
-             ("phrases", "常用语"), ("stats", "统计"), ("advanced", "高级"), ("about", "关于")]
+             ("phrases", "常用语"), ("stats", "统计"), ("assist", "智能助手"),
+             ("advanced", "高级"), ("about", "关于")]
 
 # 样式表模板：颜色用 @{token} 占位，由 palette.json 按主题注入，
 # 浅色 / 暗色 / 以后新增的主题共用这一套规则。
@@ -2766,7 +2922,9 @@ class FilePickerDialog(FramedDialog):
         self.lbl_error.hide()
         lay.addWidget(self.lbl_error)
 
-        name_row = QtWidgets.QHBoxLayout()
+        self._name_row = QtWidgets.QWidget()
+        name_row = QtWidgets.QHBoxLayout(self._name_row)
+        name_row.setContentsMargins(0, 0, 0, 0)
         name_row.setSpacing(10)
         lbl = QtWidgets.QLabel("文件名")
         lbl.setObjectName("rowTitle")
@@ -2775,13 +2933,15 @@ class FilePickerDialog(FramedDialog):
         self._filename.setPlaceholderText("输入文件名")
         self._filename.returnPressed.connect(self._confirm)
         name_row.addWidget(self._filename, 1)
-        lay.addLayout(name_row)
+        if self.mode == "dir":
+            self._name_row.hide()
+        lay.addWidget(self._name_row)
 
         btns = QtWidgets.QHBoxLayout()
         btns.setSpacing(10)
         btns.addStretch(1)
         btns.addWidget(make_button("取消", "ghost", self.reject))
-        confirm_label = "保存" if self.mode == "save" else "打开"
+        confirm_label = "保存" if self.mode == "save" else ("选择当前目录" if self.mode == "dir" else "打开")
         btns.addWidget(make_button(confirm_label, "primary", self._confirm))
         lay.addLayout(btns)
 
@@ -2831,7 +2991,8 @@ class FilePickerDialog(FramedDialog):
             self.file_list.addItem(item)
         self._refresh_guard = False
         if not entries:
-            self._set_error("此目录为空，可切换到其他目录或直接输入文件路径")
+            self._set_error("此目录为空，可直接选择当前目录" if self.mode == "dir"
+                            else "此目录为空，可切换到其他目录或直接输入文件路径")
 
     def _go_up(self):
         parent = self._dir.parent
@@ -2844,7 +3005,7 @@ class FilePickerDialog(FramedDialog):
             self._navigate(raw)
 
     def _on_item_selected(self):
-        if self._refresh_guard:
+        if self._refresh_guard or self.mode == "dir":
             return
         items = self.file_list.selectedItems()
         if items:
@@ -2856,11 +3017,18 @@ class FilePickerDialog(FramedDialog):
         data = item.data(QtCore.Qt.UserRole) or {}
         if data.get("is_dir"):
             self._navigate(data.get("path", ""))
-        else:
+        elif self.mode != "dir":
             self._filename.setText(data.get("name", ""))
             self._confirm()
 
     def _confirm(self):
+        if self.mode == "dir":
+            if not self._dir.is_dir():
+                self._set_error(f"不是有效目录：{self._dir}")
+                return
+            self.selected_path = str(self._dir)
+            self.accept()
+            return
         name = self._filename.text().strip()
         if not name:
             self._set_error("请输入文件名")
@@ -2894,6 +3062,12 @@ class FilePickerDialog(FramedDialog):
     @staticmethod
     def get_open_file_name(parent, title, start_path):
         dlg = FilePickerDialog(parent, title, "open", start_path)
+        accepted = dlg.exec_() == QtWidgets.QDialog.Accepted
+        return (dlg.selected_path if accepted else ""), ""
+
+    @staticmethod
+    def get_existing_directory(parent, title, start_path):
+        dlg = FilePickerDialog(parent, title, "dir", start_path)
         accepted = dlg.exec_() == QtWidgets.QDialog.Accepted
         return (dlg.selected_path if accepted else ""), ""
 
@@ -3112,6 +3286,7 @@ class SettingsWindow(QtWidgets.QWidget):
         self.pages.addWidget(self._build_appearance_page())
         self.pages.addWidget(self._build_phrases_page())
         self.pages.addWidget(self._build_stats_page())
+        self.pages.addWidget(self._build_assist_page())
         self.pages.addWidget(self._build_advanced_page())
         self.pages.addWidget(self._build_about_page())
         rl.addWidget(self.pages, 1)
@@ -3828,6 +4003,492 @@ class SettingsWindow(QtWidgets.QWidget):
         env_hint.setWordWrap(True)
         cl.addWidget(env_hint)
 
+    # ---------------- 智能助手页 ----------------
+    def _build_assist_page(self):
+        page, lay = self._scroll_page(
+            "智能助手",
+            "内置官方模块（默认全部关闭）：翻译在输入框/候选条内的「译」模式中进行；AI 润色仅用于语音转文字后的整理（去口水话、补标点等）；不做 AI 问答或聊天。")
+
+        # 语音转文字（AM-02：本地离线识别器 + 离线导入模型）
+        cl = self._new_card(lay, "语音转文字（本地离线）")
+        self.chk_assist_voice = QtWidgets.QCheckBox("启用语音转文字（默认关闭）")
+        self.chk_assist_voice.setCursor(QtCore.Qt.PointingHandCursor)
+        self.chk_assist_voice.stateChanged.connect(
+            lambda st: self._on_toggle_assist_module("voice", st))
+        cl.addWidget(self.chk_assist_voice)
+        lbl_voice = QtWidgets.QLabel(
+            "默认关闭、仅本机离线识别：识别器程序读取本地模型，录音只写入临时文件并在识别后删除，不上传。"
+            "需先配置本地识别器路径与模型目录（模型可用 rstype-assist voice import-model <目录> --name <名字> 离线导入并做 SHA256 校验，已导入模型可在下方列表查看/删除）；"
+            "语音键默认 Alt（左右均可，可点击切换预设或填写自定义键如 F9 / Control_R），短按或组合键不会触发。"
+            "打开「AI 润色」后，每次识别完成都会自动整理转写文本（去口水话/补标点），结果在编辑区/候选条预览确认。")
+        lbl_voice.setObjectName("rowDesc")
+        lbl_voice.setWordWrap(True)
+        cl.addWidget(lbl_voice)
+        vform = QtWidgets.QGridLayout()
+        vform.setHorizontalSpacing(12)
+        vform.setVerticalSpacing(8)
+        vform.setColumnStretch(1, 1)
+        self.edit_voice_recognizer = QtWidgets.QLineEdit()
+        self.edit_voice_recognizer.setPlaceholderText("/path/to/本地识别器可执行文件（参数：<模型目录> <wav>）")
+        self.edit_voice_model_dir = QtWidgets.QLineEdit()
+        self.edit_voice_model_dir.setPlaceholderText("/path/to/模型目录（如 ~/.local/share/rstype/models/voice/demo）")
+        self.edit_voice_timeout = QtWidgets.QLineEdit("60")
+        self.edit_voice_timeout.setFixedWidth(72)
+        self._voice_key_value = "alt"
+        self.btn_voice_key = make_button("语音键：Alt（左 / 右均可）", "ghost", self._cycle_voice_key)
+        self.edit_voice_key = QtWidgets.QLineEdit()
+        self.edit_voice_key.setPlaceholderText("自定义键（如 F9 / Control_R / 0xffc6）")
+        self.edit_voice_key.setFixedWidth(220)
+        key_box = QtWidgets.QWidget()
+        key_lay = QtWidgets.QHBoxLayout(key_box)
+        key_lay.setContentsMargins(0, 0, 0, 0)
+        key_lay.setSpacing(8)
+        key_lay.addWidget(self.btn_voice_key)
+        key_lay.addWidget(self.edit_voice_key)
+        key_lay.addStretch(1)
+        self.chk_voice_copy_result = QtWidgets.QCheckBox("上屏时同时复制结果到剪贴板（不写入剪贴板历史）")
+        self.chk_voice_copy_result.setCursor(QtCore.Qt.PointingHandCursor)
+        for row, (label, widget) in enumerate([
+            ("识别器", self.edit_voice_recognizer),
+            ("模型目录", self.edit_voice_model_dir),
+            ("超时(秒)", self.edit_voice_timeout),
+            ("语音键", key_box),
+            ("复制结果", self.chk_voice_copy_result),
+        ]):
+            lb = QtWidgets.QLabel(label)
+            lb.setObjectName("rowTitle")
+            vform.addWidget(lb, row, 0)
+            vform.addWidget(widget, row, 1)
+        cl.addLayout(vform)
+        vrow = QtWidgets.QHBoxLayout()
+        vrow.setSpacing(10)
+        self.btn_voice_save = make_button("保存语音配置", "primary", self._on_save_voice_config)
+        vrow.addWidget(self.btn_voice_save)
+        vrow.addStretch(1)
+        cl.addLayout(vrow)
+        self.lbl_assist_voice_status = QtWidgets.QLabel("")
+        self.lbl_assist_voice_status.setObjectName("hint")
+        self.lbl_assist_voice_status.setWordWrap(True)
+        cl.addWidget(self.lbl_assist_voice_status)
+
+        # 已导入模型列表与删除管理（仅本机数据目录；使用中的模型拒绝删除）
+        self._add_separator(cl)
+        mhead = QtWidgets.QHBoxLayout()
+        mhead.setSpacing(8)
+        mt = QtWidgets.QLabel("已导入模型")
+        mt.setObjectName("rowTitle")
+        self.lbl_voice_models_count = QtWidgets.QLabel("")
+        self.lbl_voice_models_count.setObjectName("hint")
+        self.btn_voice_models_refresh = make_button("刷新", "ghost", self._refresh_voice_models)
+        mhead.addWidget(mt)
+        mhead.addWidget(self.lbl_voice_models_count)
+        mhead.addStretch(1)
+        mhead.addWidget(self.btn_voice_models_refresh)
+        cl.addLayout(mhead)
+        mnote = QtWidgets.QLabel(
+            "模型保存于本机数据目录 models/voice/<名字>（含 SHA256 校验清单）；可在下方直接下载（tar 归档，"
+            "支持断点续传）或离线导入，也可用命令行 voice import-model / voice download-model。"
+            "删除会移除整个模型目录且不可恢复，正在被语音配置使用的模型拒绝删除（请先切换模型目录或清除语音配置）。")
+        mnote.setObjectName("hint")
+        mnote.setWordWrap(True)
+        cl.addWidget(mnote)
+        self.voice_models_host = QtWidgets.QWidget()
+        self.voice_models_host.setObjectName("listHost")
+        self.voice_models_layout = QtWidgets.QVBoxLayout(self.voice_models_host)
+        self.voice_models_layout.setContentsMargins(0, 0, 4, 0)
+        self.voice_models_layout.setSpacing(6)
+        self.voice_models_layout.addStretch(1)
+        cl.addWidget(self.voice_models_host)
+        self._voice_models = []
+        self._voice_model_delete_btns = {}
+
+        # 添加模型：在线下载 / 离线导入，完成后自动配置模型目录并启用语音（仅显式点击触发）
+        self._add_separator(cl)
+        at = QtWidgets.QLabel("添加模型（完成后自动配置并启用语音）")
+        at.setObjectName("rowTitle")
+        cl.addWidget(at)
+        anote = QtWidgets.QLabel(
+            "下载仅支持 http(s):// 的 tar 归档并必须填写预期 SHA256 校验值（支持断点续传与取消）；"
+            "离线导入以所选目录名作为模型名并生成 SHA256 清单。开始前需在上方填写可执行的识别器绝对路径；"
+            "完成后自动保存到所选模型目录并启用语音转文字（本地离线识别，录音不上传；首次录音时仍会请求麦克风权限）。")
+        anote.setObjectName("hint")
+        anote.setWordWrap(True)
+        cl.addWidget(anote)
+        aform = QtWidgets.QGridLayout()
+        aform.setHorizontalSpacing(12)
+        aform.setVerticalSpacing(8)
+        aform.setColumnStretch(1, 1)
+        self.edit_model_url = QtWidgets.QLineEdit()
+        self.edit_model_url.setPlaceholderText("https://…/model.tar.gz（tar / tar.gz / tar.xz 等，支持断点续传）")
+        self.edit_model_sha = QtWidgets.QLineEdit()
+        self.edit_model_sha.setPlaceholderText("64 位十六进制 SHA256 校验值（必填，不符会拒绝导入）")
+        self.edit_model_name = QtWidgets.QLineEdit()
+        self.edit_model_name.setPlaceholderText("模型名（下载必填；离线导入取目录名）")
+        for row, (label, widget) in enumerate([
+            ("下载地址", self.edit_model_url),
+            ("SHA256", self.edit_model_sha),
+            ("模型名", self.edit_model_name),
+        ]):
+            lb = QtWidgets.QLabel(label)
+            lb.setObjectName("rowTitle")
+            aform.addWidget(lb, row, 0)
+            aform.addWidget(widget, row, 1)
+        cl.addLayout(aform)
+        arow = QtWidgets.QHBoxLayout()
+        arow.setSpacing(10)
+        self.btn_model_download = make_button(
+            "下载并导入（下载后将启用语音）", "primary", self._on_download_model)
+        self.btn_model_import = make_button(
+            "离线导入目录…（导入后将启用语音）", "ghost", self._on_import_model_dir)
+        arow.addWidget(self.btn_model_download)
+        arow.addWidget(self.btn_model_import)
+        arow.addStretch(1)
+        cl.addLayout(arow)
+        trow = QtWidgets.QHBoxLayout()
+        trow.setSpacing(10)
+        self.lbl_voice_model_progress = QtWidgets.QLabel("")
+        self.lbl_voice_model_progress.setObjectName("hint")
+        self.lbl_voice_model_progress.setWordWrap(True)
+        self.lbl_voice_model_progress.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+        self.lbl_voice_model_progress.hide()
+        self.btn_voice_model_cancel = make_button("取消", "ghost", self._on_cancel_model_task)
+        self.btn_voice_model_cancel.hide()
+        trow.addWidget(self.lbl_voice_model_progress, 1)
+        trow.addWidget(self.btn_voice_model_cancel, 0, QtCore.Qt.AlignTop)
+        cl.addLayout(trow)
+        self._model_task = None
+        self._model_task_timer = QtCore.QTimer(self)
+        self._model_task_timer.setInterval(120)
+        self._model_task_timer.timeout.connect(self._on_model_task_tick)
+
+        # 内置模型清单（catalog）：一键下载安装清单条目（含内置运行时）
+        self._add_separator(cl)
+        vch = QtWidgets.QHBoxLayout()
+        vch.setSpacing(8)
+        vct = QtWidgets.QLabel("内置模型清单")
+        vct.setObjectName("rowTitle")
+        self.lbl_voice_catalog_count = QtWidgets.QLabel("")
+        self.lbl_voice_catalog_count.setObjectName("hint")
+        self.btn_voice_catalog_refresh = make_button("刷新", "ghost", self._refresh_voice_catalog)
+        vch.addWidget(vct)
+        vch.addWidget(self.lbl_voice_catalog_count)
+        vch.addStretch(1)
+        vch.addWidget(self.btn_voice_catalog_refresh)
+        cl.addLayout(vch)
+        vcnote = QtWidgets.QLabel(
+            "清单来自内置/发行版/用户的 model-catalog.json（不内置第三方下载源）；点击「下载并安装」会下载 tar 归档、"
+            "校验 SHA256 并导入模型；条目若带内置运行时（语音运行时描述符），完成后自动配置并启用语音；"
+            "未带运行时的条目仅下载模型，需自行配置识别器。仅显式点击时联网。")
+        vcnote.setObjectName("hint")
+        vcnote.setWordWrap(True)
+        cl.addWidget(vcnote)
+        self.voice_catalog_host = QtWidgets.QWidget()
+        self.voice_catalog_host.setObjectName("listHost")
+        self.voice_catalog_layout = QtWidgets.QVBoxLayout(self.voice_catalog_host)
+        self.voice_catalog_layout.setContentsMargins(0, 0, 4, 0)
+        self.voice_catalog_layout.setSpacing(6)
+        self.voice_catalog_layout.addStretch(1)
+        cl.addWidget(self.voice_catalog_host)
+        self._voice_catalog = []
+
+        # BYOK（翻译与 AI 润色共用）
+        cl = self._new_card(lay, "BYOK 接口（翻译与语音整理共用）")
+        lbl_byok = QtWidgets.QLabel(
+            "OpenAI 兼容接口，请求发往 <端点>/chat/completions；配置保存在本机 "
+            f"{assist_byok_path()}（权限 0600）。密钥字段不回显、不写入日志；不内置任何密钥或自建服务。")
+        lbl_byok.setObjectName("rowDesc")
+        lbl_byok.setWordWrap(True)
+        cl.addWidget(lbl_byok)
+        form = QtWidgets.QGridLayout()
+        form.setHorizontalSpacing(12)
+        form.setVerticalSpacing(8)
+        form.setColumnStretch(1, 1)
+        self.edit_byok_url = QtWidgets.QLineEdit()
+        self.edit_byok_url.setPlaceholderText("https://api.example.com/v1")
+        self.edit_byok_model = QtWidgets.QLineEdit()
+        self.edit_byok_model.setPlaceholderText("模型名，例如 gpt-4o-mini")
+        self.edit_byok_key = QtWidgets.QLineEdit()
+        self.edit_byok_key.setEchoMode(QtWidgets.QLineEdit.Password)
+        self.edit_byok_key.setPlaceholderText("API 密钥（已保存时可留空保持原密钥）")
+        self.edit_byok_timeout = QtWidgets.QLineEdit("30")
+        self.edit_byok_timeout.setFixedWidth(72)
+        for row, (label, widget) in enumerate([
+            ("端点", self.edit_byok_url), ("模型", self.edit_byok_model),
+            ("密钥", self.edit_byok_key), ("超时(秒)", self.edit_byok_timeout),
+        ]):
+            lb = QtWidgets.QLabel(label)
+            lb.setObjectName("rowTitle")
+            form.addWidget(lb, row, 0)
+            form.addWidget(widget, row, 1)
+        cl.addLayout(form)
+        row_byok = QtWidgets.QHBoxLayout()
+        row_byok.setSpacing(10)
+        self.btn_byok_save = make_button("保存 BYOK", "primary", self._on_save_byok)
+        self.btn_byok_clear = make_button("清除 BYOK", "danger", self._on_clear_byok)
+        row_byok.addWidget(self.btn_byok_save)
+        row_byok.addWidget(self.btn_byok_clear)
+        row_byok.addStretch(1)
+        cl.addLayout(row_byok)
+        self.lbl_byok_status = QtWidgets.QLabel("")
+        self.lbl_byok_status.setObjectName("hint")
+        self.lbl_byok_status.setWordWrap(True)
+        cl.addWidget(self.lbl_byok_status)
+
+        # 翻译
+        cl = self._new_card(lay, "翻译（互译）")
+        self.chk_assist_translate = QtWidgets.QCheckBox("启用翻译（默认关闭）")
+        self.chk_assist_translate.setCursor(QtCore.Qt.PointingHandCursor)
+        self.chk_assist_translate.stateChanged.connect(
+            lambda st: self._on_toggle_assist_module("translate", st))
+        cl.addWidget(self.chk_assist_translate)
+        lbl_tr = QtWidgets.QLabel(
+            "中文 ↔ 英文互译。默认使用 BYOK（也可在下方切换为本地翻译器并配置路径与模型目录），开启时确认同意；启用后默认单按 Shift 在 中→英→译→中 循环"
+            "（也可在下方改为自定义互译键或关闭单按 Shift 进入互译）："
+            "「译」模式照常拼音选词（按 Tab 可在拼音选词与外文直录之间切换，外文直录直接键入外文→中文），"
+            "原文攒在光标/候选区不上屏，停顿约 0.5 秒或句末自动翻译，"
+            "译文在输入框/候选条预览；回车/空格上屏译文、Shift+回车上屏原文、Esc 清空；密码框不翻译、不记录正文。")
+        lbl_tr.setObjectName("rowDesc")
+        lbl_tr.setWordWrap(True)
+        cl.addWidget(lbl_tr)
+        self.seg_translate_target = Segmented(
+            ["自动（中↔英）", "译成英文", "译成简体中文"], 0)
+        self.seg_translate_target.changed.connect(self._on_translate_options_changed)
+        self._add_row(
+            cl, "目标语言",
+            "自动：中文→英文、非中文→简体中文；也可强制译为英文或简体中文（仅改变发送给翻译后端的翻译指令）",
+            self.seg_translate_target)
+        self._add_separator(cl)
+        self.seg_translate_backend = Segmented(["BYOK 接口（默认）", "本地翻译器"], 0)
+        self.seg_translate_backend.changed.connect(self._on_translate_backend_changed)
+        self._add_row(
+            cl, "翻译后端",
+            "BYOK：向「BYOK 接口」页保存的接口发送原文（需联网，默认）；本地翻译器：本机离线翻译，不联网、不读取 BYOK，需配置本地翻译器与模型目录",
+            self.seg_translate_backend)
+        self._add_separator(cl)
+        tr_local_form = QtWidgets.QGridLayout()
+        tr_local_form.setHorizontalSpacing(12)
+        tr_local_form.setVerticalSpacing(8)
+        tr_local_form.setColumnStretch(1, 1)
+        self.edit_translate_local_translator = QtWidgets.QLineEdit()
+        self.edit_translate_local_translator.setPlaceholderText(
+            "/path/to/本地翻译器可执行文件（参数：<模型目录> --target en|zh --tone natural|formal；原文经 stdin 传入）")
+        self.edit_translate_local_model_dir = QtWidgets.QLineEdit()
+        self.edit_translate_local_model_dir.setPlaceholderText("/path/to/本地翻译模型目录")
+        self.edit_translate_local_timeout = QtWidgets.QLineEdit("60")
+        self.edit_translate_local_timeout.setFixedWidth(72)
+        for row, (label, widget) in enumerate([
+            ("本地翻译器", self.edit_translate_local_translator),
+            ("翻译模型目录", self.edit_translate_local_model_dir),
+            ("超时(秒)", self.edit_translate_local_timeout),
+        ]):
+            lb = QtWidgets.QLabel(label)
+            lb.setObjectName("rowTitle")
+            tr_local_form.addWidget(lb, row, 0)
+            tr_local_form.addWidget(widget, row, 1)
+        cl.addLayout(tr_local_form)
+        tr_local_row = QtWidgets.QHBoxLayout()
+        tr_local_row.setSpacing(10)
+        self.btn_translate_local_save = make_button(
+            "保存本地翻译配置", "ghost", self._on_save_translate_local)
+        tr_local_row.addWidget(self.btn_translate_local_save)
+        tr_local_row.addStretch(1)
+        cl.addLayout(tr_local_row)
+        self.lbl_translate_local_status = QtWidgets.QLabel("")
+        self.lbl_translate_local_status.setObjectName("hint")
+        self.lbl_translate_local_status.setWordWrap(True)
+        cl.addWidget(self.lbl_translate_local_status)
+
+        # 已导入本地翻译模型列表与删除管理（模型位于 models/translate；使用中的模型拒绝删除）
+        self._add_separator(cl)
+        tmhead = QtWidgets.QHBoxLayout()
+        tmhead.setSpacing(8)
+        tmt = QtWidgets.QLabel("已导入翻译模型")
+        tmt.setObjectName("rowTitle")
+        self.lbl_translate_models_count = QtWidgets.QLabel("")
+        self.lbl_translate_models_count.setObjectName("hint")
+        self.btn_translate_models_refresh = make_button("刷新", "ghost", self._refresh_translate_models)
+        tmhead.addWidget(tmt)
+        tmhead.addWidget(self.lbl_translate_models_count)
+        tmhead.addStretch(1)
+        tmhead.addWidget(self.btn_translate_models_refresh)
+        cl.addLayout(tmhead)
+        tmnote = QtWidgets.QLabel(
+            "模型保存于本机数据目录 models/translate/<名字>（含 SHA256 校验清单）；可在下方离线导入或显式下载"
+            "（tar 归档，支持断点续传），也可用命令行 translate-local import-model / download-model。"
+            "删除会移除整个模型目录且不可恢复，正在被本地翻译配置使用的模型拒绝删除（请先切换模型目录或清除本地翻译配置）。")
+        tmnote.setObjectName("hint")
+        tmnote.setWordWrap(True)
+        cl.addWidget(tmnote)
+        self.translate_models_host = QtWidgets.QWidget()
+        self.translate_models_host.setObjectName("listHost")
+        self.translate_models_layout = QtWidgets.QVBoxLayout(self.translate_models_host)
+        self.translate_models_layout.setContentsMargins(0, 0, 4, 0)
+        self.translate_models_layout.setSpacing(6)
+        self.translate_models_layout.addStretch(1)
+        cl.addWidget(self.translate_models_host)
+        self._translate_models = []
+        self._translate_model_delete_btns = {}
+
+        # 添加本地翻译模型：导入/下载后仅填入模型目录，不改本地翻译器配置
+        self._add_separator(cl)
+        tat = QtWidgets.QLabel("添加翻译模型（导入后填入模型目录，保存本地翻译配置后生效）")
+        tat.setObjectName("rowTitle")
+        cl.addWidget(tat)
+        tanote = QtWidgets.QLabel(
+            "下载仅支持 http(s):// 的 tar 归档并必须填写预期 SHA256 校验值（支持断点续传与取消）；"
+            "离线导入以所选目录名作为模型名并生成 SHA256 清单。导入完成后会把模型目录填入上表，"
+            "确认本地翻译器路径后点击「保存本地翻译配置」即可用于「译」模式（本机离线翻译，不联网）。")
+        tanote.setObjectName("hint")
+        tanote.setWordWrap(True)
+        cl.addWidget(tanote)
+        taform = QtWidgets.QGridLayout()
+        taform.setHorizontalSpacing(12)
+        taform.setVerticalSpacing(8)
+        taform.setColumnStretch(1, 1)
+        self.edit_tr_model_url = QtWidgets.QLineEdit()
+        self.edit_tr_model_url.setPlaceholderText("https://…/model.tar.gz（tar / tar.gz / tar.xz 等，支持断点续传）")
+        self.edit_tr_model_sha = QtWidgets.QLineEdit()
+        self.edit_tr_model_sha.setPlaceholderText("64 位十六进制 SHA256 校验值（必填，不符会拒绝导入）")
+        self.edit_tr_model_name = QtWidgets.QLineEdit()
+        self.edit_tr_model_name.setPlaceholderText("模型名（下载必填；离线导入取目录名）")
+        for row, (label, widget) in enumerate([
+            ("下载地址", self.edit_tr_model_url),
+            ("SHA256", self.edit_tr_model_sha),
+            ("模型名", self.edit_tr_model_name),
+        ]):
+            lb = QtWidgets.QLabel(label)
+            lb.setObjectName("rowTitle")
+            taform.addWidget(lb, row, 0)
+            taform.addWidget(widget, row, 1)
+        cl.addLayout(taform)
+        tarow = QtWidgets.QHBoxLayout()
+        tarow.setSpacing(10)
+        self.btn_translate_model_download = make_button(
+            "下载并导入翻译模型", "primary", self._on_translate_download_model)
+        self.btn_translate_model_import = make_button(
+            "离线导入目录…", "ghost", self._on_translate_import_model_dir)
+        tarow.addWidget(self.btn_translate_model_download)
+        tarow.addWidget(self.btn_translate_model_import)
+        tarow.addStretch(1)
+        cl.addLayout(tarow)
+        tmrow = QtWidgets.QHBoxLayout()
+        tmrow.setSpacing(10)
+        self.lbl_translate_model_progress = QtWidgets.QLabel("")
+        self.lbl_translate_model_progress.setObjectName("hint")
+        self.lbl_translate_model_progress.setWordWrap(True)
+        self.lbl_translate_model_progress.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+        self.lbl_translate_model_progress.hide()
+        self.btn_translate_model_cancel = make_button(
+            "取消", "ghost", self._on_cancel_translate_model_task)
+        self.btn_translate_model_cancel.hide()
+        tmrow.addWidget(self.lbl_translate_model_progress, 1)
+        tmrow.addWidget(self.btn_translate_model_cancel, 0, QtCore.Qt.AlignTop)
+        cl.addLayout(tmrow)
+        self._translate_model_task = None
+        self._translate_model_task_timer = QtCore.QTimer(self)
+        self._translate_model_task_timer.setInterval(120)
+        self._translate_model_task_timer.timeout.connect(self._on_translate_model_task_tick)
+
+        # 内置翻译模型清单（catalog）
+        self._add_separator(cl)
+        tch = QtWidgets.QHBoxLayout()
+        tch.setSpacing(8)
+        tct = QtWidgets.QLabel("内置模型清单")
+        tct.setObjectName("rowTitle")
+        self.lbl_translate_catalog_count = QtWidgets.QLabel("")
+        self.lbl_translate_catalog_count.setObjectName("hint")
+        self.btn_translate_catalog_refresh = make_button(
+            "刷新", "ghost", self._refresh_translate_catalog)
+        tch.addWidget(tct)
+        tch.addWidget(self.lbl_translate_catalog_count)
+        tch.addStretch(1)
+        tch.addWidget(self.btn_translate_catalog_refresh)
+        cl.addLayout(tch)
+        tcnote = QtWidgets.QLabel(
+            "清单来自内置/发行版/用户的 model-catalog.json（不内置第三方下载源）；点击「下载并安装」会下载 tar 归档、"
+            "校验 SHA256 并导入翻译模型；带内置翻译运行时的条目完成后自动写入本地翻译配置并把后端切到本地翻译器"
+            "（启用互译仍需在上方勾选）；未带运行时的条目仅下载模型。仅显式点击时联网。")
+        tcnote.setObjectName("hint")
+        tcnote.setWordWrap(True)
+        cl.addWidget(tcnote)
+        self.translate_catalog_host = QtWidgets.QWidget()
+        self.translate_catalog_host.setObjectName("listHost")
+        self.translate_catalog_layout = QtWidgets.QVBoxLayout(self.translate_catalog_host)
+        self.translate_catalog_layout.setContentsMargins(0, 0, 4, 0)
+        self.translate_catalog_layout.setSpacing(6)
+        self.translate_catalog_layout.addStretch(1)
+        cl.addWidget(self.translate_catalog_host)
+        self._translate_catalog = []
+
+        self._add_separator(cl)
+        self.chk_translate_formal = QtWidgets.QCheckBox("正式语气（书面、得体；默认自然口语）")
+        self.chk_translate_formal.setCursor(QtCore.Qt.PointingHandCursor)
+        self.chk_translate_formal.stateChanged.connect(lambda _s: self._on_translate_options_changed())
+        self._add_row(
+            cl, "正式语气",
+            "开启后要求译文使用正式、得体的书面语气；关闭保持自然、流畅语气；仅改提示词，不改变发送范围与隐私边界",
+            self.chk_translate_formal)
+        self._add_separator(cl)
+        self._translate_key_value = "Shift"
+        self._translate_key_loaded = "Shift"
+        self.btn_translate_key = make_button(
+            "互译键：单按 Shift（点击切换）", "ghost", self._cycle_translate_key)
+        self.edit_translate_key = QtWidgets.QLineEdit()
+        self.edit_translate_key.setPlaceholderText("自定义互译键（如 F9 / Control_R / 0xffc6）")
+        self.edit_translate_key.setFixedWidth(220)
+        self.edit_translate_key.returnPressed.connect(self._on_apply_translate_key)
+        self.btn_translate_key_apply = make_button(
+            "应用互译键", "ghost", self._on_apply_translate_key)
+        tr_key_box = QtWidgets.QWidget()
+        tr_key_lay = QtWidgets.QHBoxLayout(tr_key_box)
+        tr_key_lay.setContentsMargins(0, 0, 0, 0)
+        tr_key_lay.setSpacing(8)
+        tr_key_lay.addWidget(self.btn_translate_key)
+        tr_key_lay.addWidget(self.edit_translate_key)
+        tr_key_lay.addWidget(self.btn_translate_key_apply)
+        tr_key_lay.addStretch(1)
+        self._add_row(
+            cl, "互译快捷键",
+            "默认单按 Shift（左右均可）在 中→英→译→中 循环；可关闭单按 Shift（仅中↔英），或改为 F1–F24、Control/Alt/Super 等不参与文字输入的按键直接进入/离开「译」模式；自定义键仅在互译可用时生效，密码框不触发",
+            tr_key_box)
+        self.lbl_assist_translate_status = QtWidgets.QLabel("")
+        self.lbl_assist_translate_status.setObjectName("hint")
+        self.lbl_assist_translate_status.setWordWrap(True)
+        cl.addWidget(self.lbl_assist_translate_status)
+
+        # AI 润色（仅语音转文字整理）
+        cl = self._new_card(lay, "AI 润色（语音整理）")
+        self.chk_assist_polish = QtWidgets.QCheckBox("启用 AI 润色（默认关闭）")
+        self.chk_assist_polish.setCursor(QtCore.Qt.PointingHandCursor)
+        self.chk_assist_polish.stateChanged.connect(
+            lambda st: self._on_toggle_assist_module("polish", st))
+        cl.addWidget(self.chk_assist_polish)
+        lbl_pl = QtWidgets.QLabel(
+            "仅用于语音转文字后的自动整理：打开开关后，每次语音识别完成都会自动去除口水话、语气词与重复，补标点与分段，保留原意；"
+            "结果在编辑区/候选条预览确认。不是键入文字时的选中文本润色，不做 AI 问答、聊天或长文生成。"
+            "与翻译共用 BYOK 配置但独立开关，开启需确认同意；不记录内容。语音转文字识别完成后自动生效。")
+        lbl_pl.setObjectName("rowDesc")
+        lbl_pl.setWordWrap(True)
+        cl.addWidget(lbl_pl)
+        self.lbl_assist_polish_status = QtWidgets.QLabel("")
+        self.lbl_assist_polish_status.setObjectName("hint")
+        self.lbl_assist_polish_status.setWordWrap(True)
+        cl.addWidget(self.lbl_assist_polish_status)
+
+        # 隐私与边界
+        cl = self._new_card(lay, "隐私与边界")
+        lbl_privacy = QtWidgets.QLabel(
+            "默认全部关闭；未启用时不联网、不启动后台进程。仅在显式开启并主动调用时联网，"
+            "请求只发往你配置的 BYOK 端点；不记录正文或历史，不上传、不参与同步与诊断导出；"
+            "不提供 AI 问答/聊天/知识库/长文生成。")
+        lbl_privacy.setObjectName("rowDesc")
+        lbl_privacy.setWordWrap(True)
+        cl.addWidget(lbl_privacy)
+
+        lay.addStretch(1)
+        self._refresh_assist()
+        return page
+
     def _build_advanced_page(self):
         page, lay = self._scroll_page("高级", "输入法环境、配置备份、自动更新与维护工具")
 
@@ -4032,10 +4693,12 @@ class SettingsWindow(QtWidgets.QWidget):
         elif idx == 4:
             self._refresh_stats()
         elif idx == 5:
-            self._refresh_advanced()
+            self._refresh_assist()
         elif idx == 6:
+            self._refresh_advanced()
+        elif idx == 7:
             self._refresh_about()
-        if idx in (0, 5):
+        if idx in (0, 6):
             self._refresh_env_status()
 
     def _position_status(self):
@@ -4121,6 +4784,138 @@ class SettingsWindow(QtWidgets.QWidget):
             theme_idx = 2 if dark else 1
         self.seg_theme.set_current(theme_idx)
         self._apply_dark_theme(dark)
+        if hasattr(self, "seg_translate_target"):
+            self._sync_translate_options_ui()
+
+    def _sync_translate_options_ui(self):
+        if hasattr(self, "seg_translate_target"):
+            tgt = str(self.cfg.get("AssistTranslateTarget", "Auto")).strip()
+            self.seg_translate_target.set_current(
+                {"Auto": 0, "English": 1, "Chinese": 2}.get(tgt, 0))
+        if hasattr(self, "chk_translate_formal"):
+            self.chk_translate_formal.blockSignals(True)
+            self.chk_translate_formal.setChecked(
+                str(self.cfg.get("AssistTranslateFormal", "False")).strip() == "True")
+            self.chk_translate_formal.blockSignals(False)
+        if hasattr(self, "seg_translate_backend"):
+            backend = str(self.cfg.get("AssistTranslateBackend", "Byok")).strip().lower()
+            self.seg_translate_backend.set_current(1 if backend in ("local", "offline") else 0)
+        if hasattr(self, "btn_translate_key"):
+            key = str(self.cfg.get("AssistTranslateKey", "Shift")).strip() or "Shift"
+            if key not in ("Shift", "off"):
+                ok, norm = normalize_translate_key(key)
+                key = norm if ok else "Shift"
+            self._set_translate_key_ui(key)
+            if hasattr(self, "edit_translate_key") and not self.edit_translate_key.hasFocus():
+                prev_key = getattr(self, "_translate_key_loaded", "")
+                cur_key = self.edit_translate_key.text().strip()
+                if key in ("Shift", "off"):
+                    if cur_key == prev_key:
+                        self.edit_translate_key.clear()
+                elif not cur_key or cur_key == prev_key:
+                    self.edit_translate_key.setText(key)
+            self._translate_key_loaded = key
+
+    def _on_translate_options_changed(self, *_):
+        if not hasattr(self, "seg_translate_target") or not hasattr(self, "chk_translate_formal"):
+            return
+        idx = self.seg_translate_target.current()
+        target = {0: "Auto", 1: "English", 2: "Chinese"}.get(idx, "Auto")
+        formal = "True" if self.chk_translate_formal.isChecked() else "False"
+        self.cfg = load_settings()
+        self.cfg["AssistTranslateTarget"] = target
+        self.cfg["AssistTranslateFormal"] = formal
+        write_ini_keys(rstype_conf_path(), {
+            "AssistTranslateTarget": target,
+            "AssistTranslateFormal": formal,
+        })
+        reload_addon("rstype")
+        self._toast("已保存翻译目标/语气选项（下一句翻译生效）")
+
+    def _on_translate_backend_changed(self, *_):
+        if not hasattr(self, "seg_translate_backend"):
+            return
+        backend = "Local" if self.seg_translate_backend.current() == 1 else "Byok"
+        write_ini_keys(rstype_conf_path(), {"AssistTranslateBackend": backend})
+        self.cfg = load_settings()
+        reload_addon("rstype")
+        self._refresh_assist()
+        self._toast("已切换翻译后端：" + ("本地翻译器（离线）" if backend == "Local" else "BYOK 接口"))
+
+    def _on_save_translate_local(self, *_):
+        tr = self.edit_translate_local_translator.text().strip()
+        md = self.edit_translate_local_model_dir.text().strip()
+        timeout_text = self.edit_translate_local_timeout.text().strip() or "60"
+        if not md:
+            self.lbl_translate_local_status.setText(
+                "请填写本地翻译器路径与模型目录（均需绝对路径）。")
+            self._toast("本地翻译配置不完整")
+            return
+        try:
+            timeout = int(timeout_text)
+        except ValueError:
+            self.lbl_translate_local_status.setText("超时应为 5–300 的整数秒。")
+            self._toast("本地翻译超时无效")
+            return
+        args = ["translate-local", "configure"]
+        if tr:
+            args += ["--translator", tr]
+        args += ["--model-dir", md, "--timeout", str(timeout)]
+        ok, out, err = self._run_assist_cmd(args)
+        if not ok:
+            msg = (err or out or "保存失败").strip()
+            self.lbl_translate_local_status.setText(f"保存本地翻译配置失败：{msg[:200]}")
+            self._toast("本地翻译配置保存失败")
+            return
+        self._refresh_assist()
+        self._toast("已保存本地翻译配置（0600）")
+
+    TRANSLATE_KEY_LABELS = {"Shift": "单按 Shift", "off": "关闭"}
+
+    def _set_translate_key_ui(self, key):
+        key = str(key or "Shift")
+        if key in self.TRANSLATE_KEY_LABELS:
+            self._translate_key_value = key
+            if hasattr(self, "btn_translate_key"):
+                self.btn_translate_key.setText(
+                    f"互译键：{self.TRANSLATE_KEY_LABELS[key]}（点击切换）")
+        elif hasattr(self, "btn_translate_key"):
+            self.btn_translate_key.setText(f"互译键：{key}（自定义，点击切回预设）")
+
+    def _cycle_translate_key(self):
+        if hasattr(self, "edit_translate_key") and self.edit_translate_key.text().strip():
+            self.edit_translate_key.clear()
+            self._set_translate_key_ui("Shift")
+        else:
+            cur = getattr(self, "_translate_key_value", "Shift")
+            self._set_translate_key_ui("off" if cur == "Shift" else "Shift")
+        self._on_apply_translate_key()
+
+    def _on_apply_translate_key(self, *_):
+        raw = self.edit_translate_key.text().strip() if hasattr(self, "edit_translate_key") else ""
+        if raw:
+            ok, val = normalize_translate_key(raw)
+            if not ok:
+                self._toast("互译快捷键无效，未保存")
+                if hasattr(self, "lbl_assist_translate_status"):
+                    self.lbl_assist_translate_status.setText(f"互译快捷键无效：{val}")
+                return
+            key = val
+            if key in ("Shift", "off"):
+                self._translate_key_value = key
+        else:
+            key = getattr(self, "_translate_key_value", "Shift")
+        write_ini_keys(rstype_conf_path(), {"AssistTranslateKey": key})
+        self.cfg = load_settings()
+        self._translate_key_loaded = key
+        self._set_translate_key_ui(key)
+        if hasattr(self, "edit_translate_key"):
+            if key in self.TRANSLATE_KEY_LABELS:
+                self.edit_translate_key.clear()
+            else:
+                self.edit_translate_key.setText(key)
+        reload_addon("rstype")
+        self._toast(f"已保存互译快捷键：{self.TRANSLATE_KEY_LABELS.get(key, key)}")
 
     def _refresh_scheme_combo(self):
         if not hasattr(self, "combo_shuangpin") or not hasattr(self, "combo_wubi"):
@@ -4894,6 +5689,1289 @@ class SettingsWindow(QtWidgets.QWidget):
         self._refresh_about()
         self._toast(f"已删除常用语「{text}」")
 
+    # ---------------- 智能助手（v0.4） ----------------
+    def _run_assist_cmd(self, args, timeout=20, stdin_text=None):
+        exe = rstype_assist_bin()
+        if exe is None:
+            return False, "", "找不到 rstype-assist 命令"
+        try:
+            out = subprocess.run([str(exe)] + list(args), input=stdin_text,
+                                 capture_output=True, text=True, timeout=timeout)
+            return out.returncode == 0, out.stdout.strip(), out.stderr.strip()
+        except Exception as e:
+            return False, "", str(e)
+
+    def _query_assist_status(self):
+        exe = rstype_assist_bin()
+        if exe is None:
+            return None, "找不到 rstype-assist 命令"
+        try:
+            out = subprocess.run([str(exe), "status", "--json"], capture_output=True,
+                                 text=True, timeout=10)
+        except Exception as e:
+            return None, str(e)
+        if out.returncode != 0:
+            return None, (out.stderr or out.stdout or "读取状态失败").strip()[:200]
+        try:
+            lines = [l for l in out.stdout.splitlines() if l.strip()]
+            data = json.loads(lines[-1])
+            if isinstance(data, dict):
+                return data, None
+        except Exception as e:
+            return None, f"状态输出无法解析：{e}"
+        return None, "状态输出无法解析"
+
+    def _query_voice_status(self):
+        exe = rstype_assist_bin()
+        if exe is None:
+            return None, "找不到 rstype-assist 命令"
+        try:
+            out = subprocess.run([str(exe), "voice", "status", "--json"], capture_output=True,
+                                 text=True, timeout=10)
+        except Exception as e:
+            return None, str(e)
+        if out.returncode != 0:
+            return None, (out.stderr or out.stdout or "读取语音状态失败").strip()[:200]
+        try:
+            lines = [l for l in out.stdout.splitlines() if l.strip()]
+            data = json.loads(lines[-1])
+            if isinstance(data, dict):
+                return data, None
+        except Exception as e:
+            return None, f"语音状态输出无法解析：{e}"
+        return None, "语音状态输出无法解析"
+
+    def _query_translate_local_status(self):
+        exe = rstype_assist_bin()
+        if exe is None:
+            return None, "找不到 rstype-assist 命令"
+        try:
+            out = subprocess.run([str(exe), "translate-local", "status", "--json"],
+                                 capture_output=True, text=True, timeout=10)
+        except Exception as e:
+            return None, str(e)
+        if out.returncode != 0:
+            return None, (out.stderr or out.stdout or "读取本地翻译状态失败").strip()[:200]
+        try:
+            lines = [l for l in out.stdout.splitlines() if l.strip()]
+            data = json.loads(lines[-1])
+            if isinstance(data, dict):
+                return data, None
+        except Exception as e:
+            return None, f"本地翻译状态输出无法解析：{e}"
+        return None, "本地翻译状态输出无法解析"
+
+    def _update_translate_local_ui(self, tl, tl_err):
+        if not hasattr(self, "lbl_translate_local_status"):
+            return
+        tl = tl or {}
+        if tl_err and not tl:
+            self.lbl_translate_local_status.setText(f"无法读取本地翻译状态：{tl_err}")
+        elif tl.get("error"):
+            self.lbl_translate_local_status.setText(f"本地翻译配置无效：{tl.get('error')}")
+        elif tl.get("configured"):
+            usable = bool(tl.get("usable"))
+            if tl.get("runtime") and not tl.get("translator"):
+                t_who = f"内置运行时 {tl.get('runtime_label', '')}"
+            else:
+                t_who = str(tl.get("translator") or "")
+            self.lbl_translate_local_status.setText(
+                f"已配置（0600）：本地翻译器 {t_who} · 模型目录 {tl.get('model_dir', '')}"
+                f" · 超时 {tl.get('timeout_secs', 60)} 秒 · "
+                + ("可用（本机离线翻译，不联网）" if usable else
+                   "配置不可用，请检查本地翻译器是否可执行与模型目录是否非空"))
+            if tl.get("runtime"):
+                if not self.edit_translate_local_translator.hasFocus():
+                    self.edit_translate_local_translator.clear()
+            elif not self.edit_translate_local_translator.text().strip() and tl.get("translator"):
+                self.edit_translate_local_translator.setText(str(tl.get("translator")))
+            if not self.edit_translate_local_model_dir.text().strip() and tl.get("model_dir"):
+                self.edit_translate_local_model_dir.setText(str(tl.get("model_dir")))
+            if tl.get("timeout_secs") and not self.edit_translate_local_timeout.hasFocus():
+                self.edit_translate_local_timeout.setText(str(tl.get("timeout_secs")))
+        else:
+            root = str(tl.get("models_root") or "")
+            suffix = f"；模型可离线导入到 {root}（translate-local import-model <目录> --name <名字>）" if root else ""
+            self.lbl_translate_local_status.setText(
+                "尚未配置本地翻译器：填写可执行的本地翻译器绝对路径与模型目录后保存"
+                "（协议：<模型目录> --target en|zh --tone natural|formal，原文经 stdin 传入，不进入命令行参数）。" + suffix)
+
+    def _query_voice_models(self):
+        exe = rstype_assist_bin()
+        if exe is None:
+            return None, "找不到 rstype-assist 命令"
+        try:
+            out = subprocess.run([str(exe), "voice", "models", "--json"], capture_output=True,
+                                 text=True, timeout=10)
+        except Exception as e:
+            return None, str(e)
+        if out.returncode != 0:
+            return None, (out.stderr or out.stdout or "读取模型列表失败").strip()[:200]
+        try:
+            lines = [l for l in out.stdout.splitlines() if l.strip()]
+            data = json.loads(lines[-1])
+            if isinstance(data, dict) and isinstance(data.get("models"), list):
+                return data, None
+        except Exception as e:
+            return None, f"模型列表输出无法解析：{e}"
+        return None, "模型列表输出无法解析"
+
+    @staticmethod
+    def _fmt_voice_bytes(n):
+        try:
+            n = int(n)
+        except (TypeError, ValueError):
+            n = 0
+        units = ["B", "KiB", "MiB", "GiB"]
+        v = float(n)
+        i = 0
+        while v >= 1024.0 and i + 1 < len(units):
+            v /= 1024.0
+            i += 1
+        return f"{n} B" if i == 0 else f"{v:.1f} {units[i]}"
+
+    def _refresh_voice_models(self):
+        if not hasattr(self, "voice_models_layout"):
+            return
+        while self.voice_models_layout.count():
+            item = self.voice_models_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+            elif item.layout() is not None:
+                self._clear_layout(item.layout())
+        data, err = self._query_voice_models()
+        models = []
+        if isinstance(data, dict) and isinstance(data.get("models"), list):
+            models = [m for m in data["models"] if isinstance(m, dict) and m.get("name")]
+        self._voice_models = models
+        self._voice_model_delete_btns = {}
+        self.lbl_voice_models_count.setText(f"共 {len(models)} 个" if models else "")
+        if err and not models:
+            hint = QtWidgets.QLabel(f"无法读取已导入模型：{err}")
+            hint.setObjectName("hint")
+            hint.setWordWrap(True)
+            self.voice_models_layout.addWidget(hint)
+        elif not models:
+            empty = QtWidgets.QLabel(
+                "尚未导入语音模型：在终端运行 rstype-assist voice import-model <模型目录> --name <名字> "
+                "离线导入（复制到本机模型目录并生成 SHA256 校验清单）。")
+            empty.setObjectName("emptyHint")
+            empty.setAlignment(QtCore.Qt.AlignCenter)
+            empty.setWordWrap(True)
+            self.voice_models_layout.addWidget(empty)
+        else:
+            for m in models:
+                self.voice_models_layout.addWidget(self._voice_model_row(m))
+        self.voice_models_layout.addStretch(1)
+
+    def _voice_model_row(self, m):
+        name = str(m.get("name", ""))
+        active = bool(m.get("active"))
+        size = self._fmt_voice_bytes(m.get("size_bytes", 0))
+        try:
+            files = int(m.get("files", 0))
+        except (TypeError, ValueError):
+            files = 0
+        state = "SHA256 清单正常" if m.get("manifest") else "缺少 SHA256 清单"
+        meta_txt = (("使用中 · " if active else "") + f"{size} · {files} 个文件 · {state}")
+        row = HoverRow()
+        lay = QtWidgets.QHBoxLayout(row)
+        lay.setContentsMargins(12, 7, 8, 7)
+        lay.setSpacing(8)
+        pill = QtWidgets.QLabel(name)
+        pill.setObjectName("codePill")
+        pill.setMaximumWidth(170)
+        pill.setToolTip(str(m.get("path", name)))
+        meta = ElidedLabel(meta_txt)
+        meta.setObjectName("hint")
+        acts = QtWidgets.QWidget(row)
+        acts.setFixedWidth(28)
+        act_lay = QtWidgets.QHBoxLayout(acts)
+        act_lay.setContentsMargins(0, 0, 0, 0)
+        act_lay.setSpacing(0)
+        del_btn = RowIconButton(
+            "trash", "删除语音模型",
+            lambda _c=False, n=name: self._on_remove_voice_model(n), row, danger=True)
+        if active:
+            del_btn.setEnabled(False)
+            del_btn.setToolTip("模型正在被语音配置使用：先在语音配置中切换模型目录或清除配置后再删除")
+            row.add_hover_button(del_btn, always=True)
+        else:
+            row.add_hover_button(del_btn, always=False)
+        act_lay.addWidget(del_btn, 0, QtCore.Qt.AlignCenter)
+        lay.addWidget(pill, 0, QtCore.Qt.AlignVCenter)
+        lay.addWidget(meta, 1, QtCore.Qt.AlignVCenter)
+        lay.addWidget(acts, 0, QtCore.Qt.AlignVCenter)
+        self._voice_model_delete_btns[name] = del_btn
+        for w in [row] + row.findChildren(QtWidgets.QWidget):
+            w.setContextMenuPolicy(QtCore.Qt.NoContextMenu)
+        return row
+
+    def _on_remove_voice_model(self, name):
+        for m in getattr(self, "_voice_models", []):
+            if m.get("name") == name and m.get("active"):
+                self._toast(f"模型「{name}」正在使用中：请先在语音配置中切换模型目录或清除配置后再删除")
+                return
+        ok = ConfirmDialog.ask(
+            self, "删除语音模型",
+            f"将删除本机已导入模型「{name}」的整个模型目录与 SHA256 校验清单（不可恢复）。"
+            "若语音配置正在引用该目录将拒绝删除。确定删除？",
+            confirm_label="删除")
+        if not ok:
+            return
+        ok2, out, err = self._run_assist_cmd(["voice", "remove-model", name])
+        if not ok2:
+            msg = (err or out or "删除失败").strip()
+            self.lbl_assist_voice_status.setText(f"删除模型失败：{msg[:200]}")
+            self._toast("删除语音模型失败")
+            self._refresh_voice_models()
+            return
+        self._refresh_assist()
+        self._toast(f"已删除语音模型「{name}」")
+
+    def _query_translate_models(self):
+        exe = rstype_assist_bin()
+        if exe is None:
+            return None, "找不到 rstype-assist 命令"
+        try:
+            out = subprocess.run([str(exe), "translate-local", "models", "--json"],
+                                 capture_output=True, text=True, timeout=10)
+        except Exception as e:
+            return None, str(e)
+        if out.returncode != 0:
+            return None, (out.stderr or out.stdout or "读取翻译模型列表失败").strip()[:200]
+        try:
+            lines = [l for l in out.stdout.splitlines() if l.strip()]
+            data = json.loads(lines[-1])
+            if isinstance(data, dict) and isinstance(data.get("models"), list):
+                return data, None
+        except Exception as e:
+            return None, f"翻译模型列表输出无法解析：{e}"
+        return None, "翻译模型列表输出无法解析"
+
+    def _refresh_translate_models(self):
+        if not hasattr(self, "translate_models_layout"):
+            return
+        while self.translate_models_layout.count():
+            item = self.translate_models_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+            elif item.layout() is not None:
+                self._clear_layout(item.layout())
+        data, err = self._query_translate_models()
+        models = []
+        if isinstance(data, dict) and isinstance(data.get("models"), list):
+            models = [m for m in data["models"] if isinstance(m, dict) and m.get("name")]
+        self._translate_models = models
+        self._translate_model_delete_btns = {}
+        self.lbl_translate_models_count.setText(f"共 {len(models)} 个" if models else "")
+        if err and not models:
+            hint = QtWidgets.QLabel(f"无法读取已导入翻译模型：{err}")
+            hint.setObjectName("hint")
+            hint.setWordWrap(True)
+            self.translate_models_layout.addWidget(hint)
+        elif not models:
+            empty = QtWidgets.QLabel(
+                "尚未导入翻译模型：可在下方下载/离线导入到 models/translate，"
+                "或运行 rstype-assist translate-local import-model <模型目录> --name <名字>。")
+            empty.setObjectName("emptyHint")
+            empty.setAlignment(QtCore.Qt.AlignCenter)
+            empty.setWordWrap(True)
+            self.translate_models_layout.addWidget(empty)
+        else:
+            for m in models:
+                self.translate_models_layout.addWidget(self._translate_model_row(m))
+        self.translate_models_layout.addStretch(1)
+
+    def _translate_model_row(self, m):
+        name = str(m.get("name", ""))
+        active = bool(m.get("active"))
+        size = self._fmt_voice_bytes(m.get("size_bytes", 0))
+        try:
+            files = int(m.get("files", 0))
+        except (TypeError, ValueError):
+            files = 0
+        state = "SHA256 清单正常" if m.get("manifest") else "缺少 SHA256 清单"
+        meta_txt = (("使用中 · " if active else "") + f"{size} · {files} 个文件 · {state}")
+        row = HoverRow()
+        lay = QtWidgets.QHBoxLayout(row)
+        lay.setContentsMargins(12, 7, 8, 7)
+        lay.setSpacing(8)
+        pill = QtWidgets.QLabel(name)
+        pill.setObjectName("codePill")
+        pill.setMaximumWidth(170)
+        pill.setToolTip(str(m.get("path", name)))
+        meta = ElidedLabel(meta_txt)
+        meta.setObjectName("hint")
+        acts = QtWidgets.QWidget(row)
+        acts.setFixedWidth(28)
+        act_lay = QtWidgets.QHBoxLayout(acts)
+        act_lay.setContentsMargins(0, 0, 0, 0)
+        act_lay.setSpacing(0)
+        del_btn = RowIconButton(
+            "trash", "删除翻译模型",
+            lambda _c=False, n=name: self._on_remove_translate_model(n), row, danger=True)
+        if active:
+            del_btn.setEnabled(False)
+            del_btn.setToolTip("模型正在被本地翻译配置使用：先在本地翻译配置中切换模型目录或清除配置后再删除")
+            row.add_hover_button(del_btn, always=True)
+        else:
+            row.add_hover_button(del_btn, always=False)
+        act_lay.addWidget(del_btn, 0, QtCore.Qt.AlignCenter)
+        lay.addWidget(pill, 0, QtCore.Qt.AlignVCenter)
+        lay.addWidget(meta, 1, QtCore.Qt.AlignVCenter)
+        lay.addWidget(acts, 0, QtCore.Qt.AlignVCenter)
+        self._translate_model_delete_btns[name] = del_btn
+        for w in [row] + row.findChildren(QtWidgets.QWidget):
+            w.setContextMenuPolicy(QtCore.Qt.NoContextMenu)
+        return row
+
+    def _on_remove_translate_model(self, name):
+        for m in getattr(self, "_translate_models", []):
+            if m.get("name") == name and m.get("active"):
+                self._toast(f"模型「{name}」正在使用中：请先在本地翻译配置中切换模型目录或清除配置后再删除")
+                return
+        ok = ConfirmDialog.ask(
+            self, "删除翻译模型",
+            f"将删除本机已导入翻译模型「{name}」的整个模型目录与 SHA256 校验清单（不可恢复）。"
+            "若本地翻译配置正在引用该目录将拒绝删除。确定删除？",
+            confirm_label="删除")
+        if not ok:
+            return
+        ok2, out, err = self._run_assist_cmd(["translate-local", "remove-model", name])
+        if not ok2:
+            msg = (err or out or "删除失败").strip()
+            self.lbl_translate_local_status.setText(f"删除翻译模型失败：{msg[:200]}")
+            self._toast("删除翻译模型失败")
+            self._refresh_translate_models()
+            return
+        self._refresh_assist()
+        self._toast(f"已删除翻译模型「{name}」")
+
+    def _query_voice_catalog(self):
+        exe = rstype_assist_bin()
+        if exe is None:
+            return None, "找不到 rstype-assist 命令"
+        try:
+            out = subprocess.run([str(exe), "voice", "catalog", "--json"],
+                                 capture_output=True, text=True, timeout=10)
+        except Exception as e:
+            return None, str(e)
+        if out.returncode != 0:
+            return None, (out.stderr or out.stdout or "读取语音模型清单失败").strip()[:200]
+        try:
+            lines = [l for l in out.stdout.splitlines() if l.strip()]
+            data = json.loads(lines[-1])
+            if isinstance(data, dict) and isinstance(data.get("entries"), list):
+                return data, None
+        except Exception as e:
+            return None, f"语音模型清单输出无法解析：{e}"
+        return None, "语音模型清单输出无法解析"
+
+    def _refresh_voice_catalog(self):
+        if not hasattr(self, "voice_catalog_layout"):
+            return
+        self._clear_catalog_layout(self.voice_catalog_layout)
+        data, err = self._query_voice_catalog()
+        entries = []
+        if isinstance(data, dict) and isinstance(data.get("entries"), list):
+            entries = [e for e in data["entries"] if isinstance(e, dict) and e.get("id")]
+        self._voice_catalog = entries
+        self.lbl_voice_catalog_count.setText(f"共 {len(entries)} 个" if entries else "")
+        if err and not entries:
+            hint = QtWidgets.QLabel(f"无法读取语音模型清单：{err}")
+            hint.setObjectName("hint")
+            hint.setWordWrap(True)
+            self.voice_catalog_layout.addWidget(hint)
+        elif not entries:
+            empty = QtWidgets.QLabel(
+                "暂无语音模型清单条目（可由发行版或用户在 model-catalog.json 提供；"
+                "不内置第三方下载源）。")
+            empty.setObjectName("emptyHint")
+            empty.setAlignment(QtCore.Qt.AlignCenter)
+            empty.setWordWrap(True)
+            self.voice_catalog_layout.addWidget(empty)
+        else:
+            for e in entries:
+                self.voice_catalog_layout.addWidget(self._catalog_row(e, "voice"))
+        self.voice_catalog_layout.addStretch(1)
+
+    def _query_translate_catalog(self):
+        exe = rstype_assist_bin()
+        if exe is None:
+            return None, "找不到 rstype-assist 命令"
+        try:
+            out = subprocess.run([str(exe), "translate-local", "catalog", "--json"],
+                                 capture_output=True, text=True, timeout=10)
+        except Exception as e:
+            return None, str(e)
+        if out.returncode != 0:
+            return None, (out.stderr or out.stdout or "读取翻译模型清单失败").strip()[:200]
+        try:
+            lines = [l for l in out.stdout.splitlines() if l.strip()]
+            data = json.loads(lines[-1])
+            if isinstance(data, dict) and isinstance(data.get("entries"), list):
+                return data, None
+        except Exception as e:
+            return None, f"翻译模型清单输出无法解析：{e}"
+        return None, "翻译模型清单输出无法解析"
+
+    def _refresh_translate_catalog(self):
+        if not hasattr(self, "translate_catalog_layout"):
+            return
+        self._clear_catalog_layout(self.translate_catalog_layout)
+        data, err = self._query_translate_catalog()
+        entries = []
+        if isinstance(data, dict) and isinstance(data.get("entries"), list):
+            entries = [e for e in data["entries"] if isinstance(e, dict) and e.get("id")]
+        self._translate_catalog = entries
+        self.lbl_translate_catalog_count.setText(f"共 {len(entries)} 个" if entries else "")
+        if err and not entries:
+            hint = QtWidgets.QLabel(f"无法读取翻译模型清单：{err}")
+            hint.setObjectName("hint")
+            hint.setWordWrap(True)
+            self.translate_catalog_layout.addWidget(hint)
+        elif not entries:
+            empty = QtWidgets.QLabel(
+                "暂无翻译模型清单条目（可由发行版或用户在 model-catalog.json 提供；"
+                "不内置第三方下载源）。")
+            empty.setObjectName("emptyHint")
+            empty.setAlignment(QtCore.Qt.AlignCenter)
+            empty.setWordWrap(True)
+            self.translate_catalog_layout.addWidget(empty)
+        else:
+            for e in entries:
+                self.translate_catalog_layout.addWidget(self._catalog_row(e, "translate"))
+        self.translate_catalog_layout.addStretch(1)
+
+    def _clear_catalog_layout(self, layout):
+        while layout.count():
+            item = layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+            elif item.layout() is not None:
+                self._clear_layout(item.layout())
+
+    def _catalog_row(self, e, module):
+        entry_id = str(e.get("id", ""))
+        name = str(e.get("name", entry_id))
+        size = self._fmt_voice_bytes(e.get("size_bytes", 0))
+        lic = str(e.get("license", ""))
+        desc = str(e.get("description", ""))
+        rt = bool(e.get("runtime"))
+        meta_txt = f"{size} · 许可 {lic} · {'内置运行时' if rt else '需配置运行时'}"
+        if desc:
+            meta_txt += f" · {desc}"
+        row = HoverRow()
+        lay = QtWidgets.QHBoxLayout(row)
+        lay.setContentsMargins(12, 7, 8, 7)
+        lay.setSpacing(8)
+        pill = QtWidgets.QLabel(entry_id)
+        pill.setObjectName("codePill")
+        pill.setMaximumWidth(150)
+        pill.setToolTip(f"{entry_id} → {name}\n{e.get('url', '')}")
+        meta = ElidedLabel(meta_txt)
+        meta.setObjectName("hint")
+        meta.setToolTip(meta_txt)
+        if module == "voice":
+            btn = make_button(
+                "下载并安装", "ghost",
+                lambda _c=False, i=entry_id: self._on_install_voice_catalog(i))
+        else:
+            btn = make_button(
+                "下载并安装", "ghost",
+                lambda _c=False, i=entry_id: self._on_install_translate_catalog(i))
+        btn.setFocusPolicy(QtCore.Qt.NoFocus)
+        acts = QtWidgets.QWidget(row)
+        act_lay = QtWidgets.QHBoxLayout(acts)
+        act_lay.setContentsMargins(0, 0, 0, 0)
+        act_lay.setSpacing(0)
+        act_lay.addWidget(btn, 0, QtCore.Qt.AlignCenter)
+        lay.addWidget(pill, 0, QtCore.Qt.AlignVCenter)
+        lay.addWidget(meta, 1, QtCore.Qt.AlignVCenter)
+        lay.addWidget(acts, 0, QtCore.Qt.AlignVCenter)
+        for w in [row] + row.findChildren(QtWidgets.QWidget):
+            w.setContextMenuPolicy(QtCore.Qt.NoContextMenu)
+        return row
+
+    def _on_install_voice_catalog(self, entry_id):
+        if getattr(self, "_model_task", None):
+            return
+        entry = next((e for e in getattr(self, "_voice_catalog", []) if e.get("id") == entry_id), None)
+        if not entry:
+            return
+        has_rt = bool(entry.get("runtime"))
+        args = ["voice", "install-catalog", entry_id]
+        if has_rt:
+            if not self._confirm_model_auto_enable("catalog"):
+                return
+            args.append("--consent")
+        name = str(entry.get("name") or entry_id)
+        self._start_model_task(
+            "catalog", name, voice_models_dir() / name, args,
+            "", "", "", "", runtime=has_rt)
+
+    def _on_install_translate_catalog(self, entry_id):
+        if getattr(self, "_translate_model_task", None):
+            return
+        entry = next((e for e in getattr(self, "_translate_catalog", []) if e.get("id") == entry_id), None)
+        if not entry:
+            return
+        has_rt = bool(entry.get("runtime"))
+        name = str(entry.get("name") or entry_id)
+        self._start_translate_model_task(
+            "catalog", name, translate_models_dir() / name,
+            ["translate-local", "install-catalog", entry_id], runtime=has_rt)
+
+    def _tr_model_progress_msg(self, text, toast=None):
+        if hasattr(self, "lbl_translate_model_progress"):
+            self.lbl_translate_model_progress.setText(str(text))
+            self.lbl_translate_model_progress.show()
+        if toast:
+            self._toast(toast)
+
+    @staticmethod
+    def _valid_model_name(name):
+        return (bool(name) and len(name) <= 64 and name not in (".", "..")
+                and not any(c in name for c in ("/", "\\"))
+                and not any(ord(c) < 32 for c in name))
+
+    def _on_translate_download_model(self):
+        if getattr(self, "_translate_model_task", None):
+            return
+        url = self.edit_tr_model_url.text().strip()
+        sha = self.edit_tr_model_sha.text().strip().lower()
+        name = self.edit_tr_model_name.text().strip()
+        if not (url.startswith("http://") or url.startswith("https://")) or \
+                any(c.isspace() or ord(c) < 32 for c in url):
+            self._tr_model_progress_msg("下载地址需为 http:// 或 https:// 开头且不含空白。", "请填写有效的下载地址")
+            return
+        if len(sha) != 64 or any(c not in "0123456789abcdef" for c in sha):
+            self._tr_model_progress_msg("SHA256 需为 64 位十六进制校验值（必填，用于校验下载完整性）。", "请填写有效的 SHA256")
+            return
+        if not self._valid_model_name(name):
+            self._tr_model_progress_msg("模型名长度应为 1–64 个字符，且不能包含路径分隔符或控制字符。", "请填写有效的模型名")
+            return
+        dest = translate_models_dir() / name
+        if dest.exists():
+            self._tr_model_progress_msg(f"模型「{name}」已存在：如需替换请先在下方列表删除旧模型。", "同名模型已存在")
+            return
+        self._start_translate_model_task(
+            "download", name, dest,
+            ["translate-local", "download-model", url, "--name", name, "--sha256", sha])
+
+    def _on_translate_import_model_dir(self):
+        if getattr(self, "_translate_model_task", None):
+            return
+        src, _ = FilePickerDialog.get_existing_directory(self, "选择离线翻译模型目录", str(Path.home()))
+        if not src:
+            return
+        src_path = Path(src)
+        if not src_path.is_dir():
+            self._tr_model_progress_msg(f"所选路径不是目录：{src_path}", "请选择模型目录")
+            return
+        name = src_path.name.strip()
+        if not self._valid_model_name(name):
+            self._tr_model_progress_msg("无法从目录名推断模型名（应为 1–64 个合法字符）。", "目录名不能作为模型名")
+            return
+        dest = translate_models_dir() / name
+        if dest.exists():
+            self._tr_model_progress_msg(f"模型「{name}」已存在：如需替换请先在下方列表删除旧模型。", "同名模型已存在")
+            return
+        self._start_translate_model_task(
+            "import", name, dest, ["translate-local", "import-model", str(src_path)])
+
+    def _start_translate_model_task(self, kind, name, model_path, args, runtime=False):
+        exe = rstype_assist_bin()
+        if exe is None:
+            self._tr_model_progress_msg("找不到 rstype-assist 命令，无法下载/导入翻译模型。", "找不到 rstype-assist")
+            return
+        task = {
+            "kind": kind, "name": name, "path": str(model_path), "runtime": bool(runtime),
+            "cmd": [str(exe)] + list(args),
+            "proc": None, "cancel": False, "done": False, "code": None, "text": "", "error": "",
+        }
+        self._translate_model_task = task
+        self.btn_translate_model_download.setEnabled(False)
+        self.btn_translate_model_import.setEnabled(False)
+        self.btn_translate_model_cancel.setEnabled(True)
+        self.btn_translate_model_cancel.show()
+        self.lbl_translate_model_progress.setText(
+            "正在下载翻译模型归档（支持断点续传与 SHA256 校验）…" if kind == "download"
+            else ("正在下载并安装翻译清单模型（支持断点续传与 SHA256 校验）…" if kind == "catalog"
+                  else "正在导入翻译模型目录（生成并校验 SHA256 清单）…"))
+        self.lbl_translate_model_progress.show()
+        threading.Thread(target=_model_proc_worker, args=(task,), daemon=True).start()
+        self._translate_model_task_timer.start()
+
+    def _set_translate_model_busy(self, busy):
+        if hasattr(self, "btn_translate_model_download"):
+            self.btn_translate_model_download.setEnabled(not busy)
+            self.btn_translate_model_import.setEnabled(not busy)
+            self.btn_translate_model_cancel.setEnabled(busy)
+            self.btn_translate_model_cancel.setVisible(busy)
+
+    def _on_cancel_translate_model_task(self):
+        task = getattr(self, "_translate_model_task", None)
+        if not task or task.get("cancel"):
+            return
+        task["cancel"] = True
+        self.btn_translate_model_cancel.setEnabled(False)
+        self.lbl_translate_model_progress.setText("正在取消…（下载会保留未完成文件以便续传）")
+        _kill_model_proc(task.get("proc"))
+
+    def _on_translate_model_task_tick(self):
+        task = getattr(self, "_translate_model_task", None)
+        if task is None:
+            if hasattr(self, "_translate_model_task_timer"):
+                self._translate_model_task_timer.stop()
+            return
+        text = str(task.get("text") or "")
+        if text and not task.get("cancel"):
+            last = self._model_last_line(text)
+            if last:
+                prefix = "下载中… " if task.get("kind") == "download" else (
+                    "安装中… " if task.get("kind") == "catalog" else "导入中… ")
+                self.lbl_translate_model_progress.setText((prefix + last)[:260])
+        if not task.get("done"):
+            return
+        self._translate_model_task_timer.stop()
+        self._translate_model_task = None
+        self._set_translate_model_busy(False)
+        kind = task.get("kind")
+        what = "下载" if kind == "download" else ("安装" if kind == "catalog" else "导入")
+        if task.get("cancel"):
+            if kind in ("download", "catalog"):
+                self.lbl_translate_model_progress.setText("已取消下载（未完成文件已保留，可重新下载续传）")
+                self._toast("已取消下载翻译模型")
+            else:
+                self.lbl_translate_model_progress.setText("已取消导入翻译模型")
+                self._toast("已取消导入翻译模型")
+            if kind == "catalog":
+                self._refresh_translate_catalog()
+            else:
+                self._refresh_translate_models()
+            return
+        if task.get("error") or task.get("code") != 0:
+            info = self._model_last_line(text)
+            if not info:
+                info = str(task.get("error") or f"退出码 {task.get('code')}")
+            self.lbl_translate_model_progress.setText(f"{what}失败：{info[:220]}")
+            self._refresh_translate_models()
+            self._refresh_translate_catalog()
+            self._toast(f"翻译模型{what}失败")
+            return
+        self._finish_translate_model_task(task)
+
+    def _finish_translate_model_task(self, task):
+        name = str(task.get("name") or "")
+        model_path = Path(str(task.get("path") or ""))
+        if task.get("kind") == "catalog":
+            self._refresh_assist()
+            if task.get("runtime"):
+                self._tr_model_progress_msg(
+                    f"已下载并安装翻译模型「{name}」并自动配置内置翻译运行时（已切换本地翻译后端；勾选启用翻译后生效）",
+                    f"已安装翻译模型「{name}」")
+            else:
+                self.edit_translate_local_model_dir.setText(str(model_path))
+                self._tr_model_progress_msg(
+                    f"已下载翻译模型「{name}」到 {model_path}（该清单条目未提供内置运行时，请配置本地翻译器并保存）",
+                    f"已下载翻译模型「{name}」")
+            return
+        if not model_path.is_dir():
+            self._tr_model_progress_msg(f"模型已处理但未找到模型目录：{model_path}", "翻译模型目录缺失")
+            self._refresh_assist()
+            return
+        self.edit_translate_local_model_dir.setText(str(model_path))
+        self._refresh_assist()
+        self._tr_model_progress_msg(
+            f"已导入翻译模型「{name}」（模型目录已填入：{model_path}），点击「保存本地翻译配置」后生效。",
+            f"已导入翻译模型「{name}」")
+
+    @staticmethod
+    def _model_last_line(text):
+        for part in reversed(re.split(r"[\r\n]+", str(text or ""))):
+            part = part.strip()
+            if part:
+                return part[:240]
+        return ""
+
+    def _model_progress_msg(self, text, toast=None):
+        if hasattr(self, "lbl_voice_model_progress"):
+            self.lbl_voice_model_progress.setText(str(text))
+            self.lbl_voice_model_progress.show()
+        if toast:
+            self._toast(toast)
+
+    def _validate_model_voice_form(self):
+        rec = self.edit_voice_recognizer.text().strip()
+        if not rec or not os.path.isabs(rec) or not Path(rec).is_file() or not os.access(rec, os.X_OK):
+            self._model_progress_msg(
+                "请先在上方填写可执行的本地识别器绝对路径（下载/导入后将自动配置并启用语音）。",
+                "请先填写本地识别器路径")
+            return None
+        timeout_text = self.edit_voice_timeout.text().strip() or "60"
+        try:
+            timeout = int(timeout_text)
+            if not (5 <= timeout <= 300):
+                raise ValueError
+        except Exception:
+            self._model_progress_msg("超时应为 5–300 的整数秒。", "超时配置无效")
+            return None
+        custom = self.edit_voice_key.text().strip() if hasattr(self, "edit_voice_key") else ""
+        key = custom if custom else str(getattr(self, "_voice_key_value", "alt") or "alt")
+        copy = "on" if (hasattr(self, "chk_voice_copy_result")
+                        and self.chk_voice_copy_result.isChecked()) else "off"
+        return rec, timeout, key, copy
+
+    def _confirm_model_auto_enable(self, kind):
+        cfg = load_settings()
+        if str(cfg.get("AssistVoiceConsent", "False")).strip() == "True":
+            return True
+        if kind == "catalog":
+            what = "下载清单模型归档并校验 SHA256"
+            verb = "下载并安装"
+            title = "下载并启用语音"
+        elif kind == "download":
+            what = "下载模型归档并校验 SHA256"
+            verb = "下载并启用"
+            title = "下载并启用语音"
+        else:
+            what = "离线导入所选模型目录并校验 SHA256"
+            verb = "导入并启用"
+            title = "导入并启用语音"
+        return ConfirmDialog.ask(
+            self, title,
+            f"将{what}；完成后会自动保存模型目录并启用语音转文字（记录同意；本地离线识别，录音不上传；"
+            "首次录音时仍会请求系统麦克风权限）。\n\n"
+            f"确定{verb}？",
+            confirm_label=verb)
+
+    def _on_download_model(self):
+        if getattr(self, "_model_task", None):
+            return
+        form = self._validate_model_voice_form()
+        if form is None:
+            return
+        url = self.edit_model_url.text().strip()
+        sha = self.edit_model_sha.text().strip().lower()
+        name = self.edit_model_name.text().strip()
+        if not (url.startswith("http://") or url.startswith("https://")) or \
+                any(c.isspace() or ord(c) < 32 for c in url):
+            self._model_progress_msg("下载地址需为 http:// 或 https:// 开头且不含空白。", "请填写有效的下载地址")
+            return
+        if len(sha) != 64 or any(c not in "0123456789abcdef" for c in sha):
+            self._model_progress_msg("SHA256 需为 64 位十六进制校验值（必填，用于校验下载完整性）。", "请填写有效的 SHA256")
+            return
+        if (not name or len(name) > 64 or name in (".", "..")
+                or any(c in name for c in ("/", "\\")) or any(ord(c) < 32 for c in name)):
+            self._model_progress_msg("模型名长度应为 1–64 个字符，且不能包含路径分隔符或控制字符。", "请填写有效的模型名")
+            return
+        dest = voice_models_dir() / name
+        if dest.exists():
+            self._model_progress_msg(f"模型「{name}」已存在：如需替换请先在下方列表删除旧模型。", "同名模型已存在")
+            return
+        if not self._confirm_model_auto_enable("download"):
+            return
+        rec, timeout, key, copy = form
+        self._start_model_task(
+            "download", name, dest,
+            ["voice", "download-model", url, "--name", name, "--sha256", sha],
+            rec, timeout, key, copy)
+
+    def _on_import_model_dir(self):
+        if getattr(self, "_model_task", None):
+            return
+        form = self._validate_model_voice_form()
+        if form is None:
+            return
+        src, _ = FilePickerDialog.get_existing_directory(self, "选择离线模型目录", str(Path.home()))
+        if not src:
+            return
+        src_path = Path(src)
+        if not src_path.is_dir():
+            self._model_progress_msg(f"所选路径不是目录：{src_path}", "请选择模型目录")
+            return
+        name = src_path.name.strip()
+        if (not name or len(name) > 64 or name in (".", "..")
+                or any(c in name for c in ("/", "\\")) or any(ord(c) < 32 for c in name)):
+            self._model_progress_msg("无法从目录名推断模型名（应为 1–64 个合法字符）。", "目录名不能作为模型名")
+            return
+        dest = voice_models_dir() / name
+        if dest.exists():
+            self._model_progress_msg(f"模型「{name}」已存在：如需替换请先在下方列表删除旧模型。", "同名模型已存在")
+            return
+        if not self._confirm_model_auto_enable("import"):
+            return
+        rec, timeout, key, copy = form
+        self._start_model_task(
+            "import", name, dest, ["voice", "import-model", str(src_path)],
+            rec, timeout, key, copy)
+
+    def _start_model_task(self, kind, name, model_path, args, rec, timeout, key, copy, runtime=False):
+        exe = rstype_assist_bin()
+        if exe is None:
+            self._model_progress_msg("找不到 rstype-assist 命令，无法下载/导入模型。", "找不到 rstype-assist")
+            return
+        task = {
+            "kind": kind, "name": name, "path": str(model_path), "runtime": bool(runtime),
+            "cmd": [str(exe)] + list(args),
+            "recognizer": rec, "timeout": timeout, "key": key, "copy": copy,
+            "proc": None, "cancel": False, "done": False, "code": None, "text": "", "error": "",
+        }
+        self._model_task = task
+        self.btn_model_download.setEnabled(False)
+        self.btn_model_import.setEnabled(False)
+        self.btn_voice_model_cancel.setEnabled(True)
+        self.btn_voice_model_cancel.show()
+        self.lbl_voice_model_progress.setText(
+            "正在下载模型归档（支持断点续传与 SHA256 校验）…" if kind == "download"
+            else ("正在下载并安装清单模型（支持断点续传与 SHA256 校验）…" if kind == "catalog"
+                  else "正在导入模型目录（生成并校验 SHA256 清单）…"))
+        self.lbl_voice_model_progress.show()
+        threading.Thread(target=_model_proc_worker, args=(task,), daemon=True).start()
+        self._model_task_timer.start()
+
+    def _set_model_task_busy(self, busy):
+        if hasattr(self, "btn_model_download"):
+            self.btn_model_download.setEnabled(not busy)
+            self.btn_model_import.setEnabled(not busy)
+            self.btn_voice_model_cancel.setEnabled(busy)
+            self.btn_voice_model_cancel.setVisible(busy)
+
+    def _on_cancel_model_task(self):
+        task = getattr(self, "_model_task", None)
+        if not task or task.get("cancel"):
+            return
+        task["cancel"] = True
+        self.btn_voice_model_cancel.setEnabled(False)
+        self.lbl_voice_model_progress.setText("正在取消…（下载会保留未完成文件以便续传）")
+        _kill_model_proc(task.get("proc"))
+
+    def _on_model_task_tick(self):
+        task = getattr(self, "_model_task", None)
+        if task is None:
+            if hasattr(self, "_model_task_timer"):
+                self._model_task_timer.stop()
+            return
+        text = str(task.get("text") or "")
+        if text and not task.get("cancel"):
+            last = self._model_last_line(text)
+            if last:
+                prefix = "下载中… " if task.get("kind") == "download" else (
+                    "安装中… " if task.get("kind") == "catalog" else "导入中… ")
+                self.lbl_voice_model_progress.setText((prefix + last)[:260])
+        if not task.get("done"):
+            return
+        self._model_task_timer.stop()
+        self._model_task = None
+        self._set_model_task_busy(False)
+        kind = task.get("kind")
+        what = "下载" if kind == "download" else ("安装" if kind == "catalog" else "导入")
+        if task.get("cancel"):
+            if kind in ("download", "catalog"):
+                self.lbl_voice_model_progress.setText("已取消下载（未完成文件已保留，可重新下载续传）")
+                self._toast("已取消下载")
+            else:
+                self.lbl_voice_model_progress.setText("已取消导入模型")
+                self._toast("已取消导入")
+            if kind == "catalog":
+                self._refresh_voice_catalog()
+            else:
+                self._refresh_voice_models()
+            return
+        if task.get("error") or task.get("code") != 0:
+            info = self._model_last_line(text)
+            if not info:
+                info = str(task.get("error") or f"退出码 {task.get('code')}")
+            self.lbl_voice_model_progress.setText(f"{what}失败：{info[:220]}")
+            self._refresh_voice_models()
+            self._refresh_voice_catalog()
+            self._toast(f"模型{what}失败")
+            return
+        self._finish_model_task(task)
+
+    def _finish_model_task(self, task):
+        name = str(task.get("name") or "")
+        model_path = Path(str(task.get("path") or ""))
+        if task.get("kind") == "catalog":
+            self._refresh_assist()
+            if task.get("runtime"):
+                self._model_progress_msg(
+                    f"已下载并安装语音模型「{name}」并自动配置启用（内置运行时）",
+                    f"已安装语音模型「{name}」")
+            else:
+                self._model_progress_msg(
+                    f"已下载语音模型「{name}」到 {model_path}（该清单条目未提供内置运行时，请配置识别器后使用）",
+                    f"已下载语音模型「{name}」")
+            return
+        if not model_path.is_dir():
+            self._model_progress_msg(f"模型已处理但未找到模型目录：{model_path}", "模型目录缺失")
+            self._refresh_assist()
+            return
+        rec = str(task.get("recognizer") or "")
+        timeout = str(task.get("timeout") or 60)
+        key = str(task.get("key") or "alt")
+        copy = str(task.get("copy") or "off")
+        self.edit_voice_model_dir.setText(str(model_path))
+        self.edit_voice_recognizer.setText(rec)
+        self.edit_voice_timeout.setText(timeout)
+        self._set_voice_key_ui(key)
+        if hasattr(self, "edit_voice_key"):
+            if key in self.VOICE_KEY_LABELS:
+                self.edit_voice_key.clear()
+            else:
+                self.edit_voice_key.setText(key)
+        if hasattr(self, "chk_voice_copy_result"):
+            self.chk_voice_copy_result.setChecked(copy == "on")
+        ok, out, err = self._run_assist_cmd([
+            "voice", "configure", "--recognizer", rec, "--model-dir", str(model_path),
+            "--timeout", timeout, "--key", key, "--copy-result", copy,
+        ])
+        if not ok:
+            msg = (err or out or "配置失败").strip()
+            self._model_progress_msg(
+                f"模型已导入，但保存语音配置失败：{msg[:200]}",
+                "语音配置保存失败，请检查识别器路径后重试")
+            self._refresh_assist()
+            return
+        ok, out, err = self._run_assist_cmd(["enable", "voice", "--consent"])
+        if not ok:
+            msg = (err or out or "启用失败").strip()
+            self._model_progress_msg(
+                f"模型已导入并配置，但启用语音失败：{msg[:200]}", "启用语音失败")
+            self._refresh_assist()
+            return
+        self._refresh_assist()
+        vs = getattr(self, "_assist_voice_status", {}) or {}
+        key_now = str(vs.get("key") or key)
+        self._set_voice_key_ui(key_now)
+        if hasattr(self, "edit_voice_key"):
+            self.edit_voice_key.setText("" if key_now in self.VOICE_KEY_LABELS else key_now)
+            self._voice_key_loaded = key_now
+        self._model_progress_msg(
+            f"已导入并启用语音「{name}」（模型目录：{model_path}）",
+            f"已导入并启用语音「{name}」")
+
+    VOICE_KEY_LABELS = {
+        "alt": "Alt（左 / 右均可）",
+        "left": "左 Alt",
+        "right": "右 Alt",
+        "off": "关闭（仅命令行）",
+    }
+
+    def _set_voice_key_ui(self, key):
+        key = str(key or "alt")
+        if key in self.VOICE_KEY_LABELS:
+            self._voice_key_value = key
+            if hasattr(self, "btn_voice_key"):
+                self.btn_voice_key.setText(f"语音键：{self.VOICE_KEY_LABELS[key]}（点击切换）")
+        elif hasattr(self, "btn_voice_key"):
+            self.btn_voice_key.setText(f"语音键：{key}（自定义，点击切回预设）")
+
+    def _cycle_voice_key(self):
+        keys = ["alt", "left", "right", "off"]
+        if hasattr(self, "edit_voice_key") and self.edit_voice_key.text().strip():
+            self.edit_voice_key.clear()
+            self._set_voice_key_ui("alt")
+            return
+        cur = getattr(self, "_voice_key_value", "alt")
+        idx = keys.index(cur) if cur in keys else 0
+        self._set_voice_key_ui(keys[(idx + 1) % len(keys)])
+
+    def _on_save_voice_config(self):
+        rec = self.edit_voice_recognizer.text().strip()
+        mdir = self.edit_voice_model_dir.text().strip()
+        timeout_text = self.edit_voice_timeout.text().strip() or "60"
+        has_runtime = bool((getattr(self, "_assist_voice_status", None) or {}).get("runtime"))
+        if not mdir or (not rec and not has_runtime):
+            self.lbl_assist_voice_status.setText("请填写识别器路径与模型目录（均需绝对路径）。")
+            return
+        try:
+            timeout = int(timeout_text)
+        except ValueError:
+            self.lbl_assist_voice_status.setText("超时应为 5–300 的整数秒。")
+            return
+        custom_key = self.edit_voice_key.text().strip() if hasattr(self, "edit_voice_key") else ""
+        vkey = custom_key if custom_key else (self._voice_key_value if hasattr(self, "_voice_key_value") else "alt")
+        copytxt = "on" if (hasattr(self, "chk_voice_copy_result")
+                           and self.chk_voice_copy_result.isChecked()) else "off"
+        args = ["voice", "configure"]
+        if rec:
+            args += ["--recognizer", rec]
+        args += ["--model-dir", mdir, "--timeout", str(timeout),
+                 "--key", str(vkey or "alt"), "--copy-result", copytxt]
+        ok, out, err = self._run_assist_cmd(args)
+        if not ok:
+            msg = (err or out or "保存失败").strip()
+            self.lbl_assist_voice_status.setText(f"保存语音配置失败：{msg[:200]}")
+            self._toast("语音配置保存失败")
+            return
+        if hasattr(self, "edit_voice_key"):
+            self.edit_voice_key.clear()
+        self._refresh_assist()
+        self._toast("已保存语音识别器配置（0600）")
+
+    def _read_existing_byok_key(self):
+        path = assist_byok_path()
+        try:
+            if os.stat(path).st_mode & 0o077:
+                return ""
+            for line in path.read_text(encoding="utf-8").splitlines():
+                if line.startswith("ApiKey="):
+                    return line.split("=", 1)[1].strip()
+        except OSError:
+            return ""
+        return ""
+
+    def _refresh_assist(self):
+        if not hasattr(self, "chk_assist_translate"):
+            return
+        self.cfg = load_settings()
+        self._sync_translate_options_ui()
+        data, err = self._query_assist_status()
+        self._assist_status = data or {}
+        byok = self._assist_status.get("byok")
+        if not isinstance(byok, dict):
+            byok = {}
+        byok_ok = bool(byok.get("configured"))
+        mods = {}
+        for m in self._assist_status.get("modules") or []:
+            if isinstance(m, dict) and m.get("id"):
+                mods[m["id"]] = m
+        vdata, verr = self._query_voice_status()
+        self._assist_voice_status = vdata or {}
+        tldata, tlerr = self._query_translate_local_status()
+        self._assist_translate_local_status = tldata or {}
+        self._update_translate_local_ui(tldata, tlerr)
+        if not hasattr(self, "chk_assist_voice"):
+            pass
+        if err and not data:
+            self.lbl_byok_status.setText(f"无法读取智能助手状态：{err}")
+        elif byok.get("error"):
+            self.lbl_byok_status.setText(f"BYOK 配置无效：{byok.get('error')}")
+        elif byok_ok:
+            self.lbl_byok_status.setText(
+                f"已保存（0600）：{byok.get('base_url', '')} · 模型 {byok.get('model', '')}"
+                f" · 密钥 {byok.get('key_hint', '')} · 超时 {byok.get('timeout_secs', 30)} 秒")
+            if not self.edit_byok_url.text().strip() and byok.get("base_url"):
+                self.edit_byok_url.setText(str(byok.get("base_url")))
+            if not self.edit_byok_model.text().strip() and byok.get("model"):
+                self.edit_byok_model.setText(str(byok.get("model")))
+            if byok.get("timeout_secs") and not self.edit_byok_timeout.hasFocus():
+                self.edit_byok_timeout.setText(str(byok.get("timeout_secs")))
+        else:
+            self.lbl_byok_status.setText(
+                "尚未配置 BYOK：填写端点（OpenAI 兼容）、模型与密钥后点击保存；"
+                "密钥仅保存在本机 0600 文件，不写入日志。")
+        # 语音模块状态与配置回填
+        vs = self._assist_voice_status
+        v_enabled = str(self.cfg.get("AssistVoiceEnabled", "False")).strip() == "True"
+        v_mod = mods.get("voice", {})
+        v_conf = bool(vs.get("configured"))
+        self.chk_assist_voice.blockSignals(True)
+        self.chk_assist_voice.setChecked(v_enabled)
+        self.chk_assist_voice.blockSignals(False)
+        if verr and not vs:
+            self.lbl_assist_voice_status.setText(f"无法读取语音状态：{verr}")
+        elif vs.get("error"):
+            self.lbl_assist_voice_status.setText(f"语音配置无效：{vs.get('error')}")
+        elif v_conf:
+            key_now = str(vs.get("key") or "alt")
+            v_who = str(vs.get("recognizer") or "")
+            if not v_who and vs.get("runtime"):
+                v_who = f"内置运行时 {vs.get('runtime_label', '')}"
+            self.lbl_assist_voice_status.setText(
+                f"已配置（0600）：识别器 {v_who} · 模型 {vs.get('model_dir', '')}"
+                f" · 超时 {vs.get('timeout_secs', 60)} 秒 · 语音键 {vs.get('key_label', '')}"
+                f" · 上屏同时复制 {'开' if vs.get('copy_result') else '关'} · "
+                + ("已启用（本地离线识别）" if v_enabled and v_mod.get("available") else
+                   ("已启用但配置不可用，请检查识别器/模型" if v_enabled else "未启用 · 勾选开启需确认同意")))
+            if hasattr(self, "chk_voice_copy_result"):
+                self.chk_voice_copy_result.blockSignals(True)
+                self.chk_voice_copy_result.setChecked(bool(vs.get("copy_result")))
+                self.chk_voice_copy_result.blockSignals(False)
+            if not self.edit_voice_recognizer.text().strip() and vs.get("recognizer"):
+                self.edit_voice_recognizer.setText(str(vs.get("recognizer")))
+            if not self.edit_voice_model_dir.text().strip() and vs.get("model_dir"):
+                self.edit_voice_model_dir.setText(str(vs.get("model_dir")))
+            if vs.get("timeout_secs") and not self.edit_voice_timeout.hasFocus():
+                self.edit_voice_timeout.setText(str(vs.get("timeout_secs")))
+            if hasattr(self, "btn_voice_key"):
+                self._set_voice_key_ui(key_now)
+            if hasattr(self, "edit_voice_key") and not self.edit_voice_key.hasFocus():
+                prev_key = getattr(self, "_voice_key_loaded", "")
+                cur_key = self.edit_voice_key.text().strip()
+                if key_now in self.VOICE_KEY_LABELS:
+                    if cur_key == prev_key:
+                        self.edit_voice_key.clear()
+                elif not cur_key or cur_key == prev_key:
+                    self.edit_voice_key.setText(key_now)
+            self._voice_key_loaded = key_now
+        else:
+            self.lbl_assist_voice_status.setText(
+                "尚未配置本地语音识别器与模型：填写识别器路径与模型目录后保存；"
+                "模型可先用 rstype-assist voice import-model <目录> --name <名字> 离线导入。")
+        for mod, chk, lbl in [
+            ("translate", self.chk_assist_translate, self.lbl_assist_translate_status),
+            ("polish", self.chk_assist_polish, self.lbl_assist_polish_status),
+        ]:
+            m = mods.get(mod, {})
+            enabled_key = "AssistTranslateEnabled" if mod == "translate" else "AssistPolishEnabled"
+            consent_key = "AssistTranslateConsent" if mod == "translate" else "AssistPolishConsent"
+            enabled = bool(m.get("enabled")) or str(self.cfg.get(enabled_key, "False")).strip() == "True"
+            consented = bool(m.get("consented")) or str(self.cfg.get(consent_key, "False")).strip() == "True"
+            available = bool(m.get("available"))
+            chk.blockSignals(True)
+            chk.setChecked(enabled)
+            chk.blockSignals(False)
+            if err and not data:
+                text = "无法读取状态：请确认已安装 rstype-assist"
+            elif enabled and available:
+                if mod == "polish":
+                    text = "已启用 · 每次语音转文字识别完成后自动整理（去口水话/补标点）"
+                else:
+                    text = "已启用 · 在输入框/候选条内进入「译」模式并停顿时才发送"
+            elif enabled and not byok_ok:
+                text = "已启用但缺少有效 BYOK 配置：请在上方保存端点/模型/密钥后使用"
+            elif enabled and not consented:
+                text = "已启用但未记录同意：请关闭后重新开启并确认"
+            elif enabled:
+                text = "已启用 · 等待可用"
+            elif not byok_ok:
+                text = "未启用 · 请先在上方保存 BYOK 配置，再勾选开启并确认同意"
+            else:
+                text = "未启用 · 已保存 BYOK；勾选开启时需确认同意"
+            lbl.setText(text)
+            lbl.setToolTip(str(m.get("detail", "")))
+        if hasattr(self, "voice_models_layout"):
+            self._refresh_voice_models()
+        if hasattr(self, "translate_models_layout"):
+            self._refresh_translate_models()
+        if hasattr(self, "voice_catalog_layout"):
+            self._refresh_voice_catalog()
+        if hasattr(self, "translate_catalog_layout"):
+            self._refresh_translate_catalog()
+
+    def _revert_assist_check(self, chk):
+        chk.blockSignals(True)
+        chk.setChecked(False)
+        chk.blockSignals(False)
+
+    def _on_toggle_assist_module(self, mod, state):
+        mapping = {
+            "voice": ("语音转文字", "AssistVoiceEnabled", "AssistVoiceConsent", self.chk_assist_voice),
+            "translate": ("翻译", "AssistTranslateEnabled", "AssistTranslateConsent", self.chk_assist_translate),
+            "polish": ("AI 润色（语音整理）", "AssistPolishEnabled", "AssistPolishConsent", self.chk_assist_polish),
+        }
+        name, enabled_key, consent_key, chk = mapping[mod]
+        want = state == QtCore.Qt.Checked
+        if want:
+            if mod == "voice":
+                vs = getattr(self, "_assist_voice_status", {}) or {}
+                if not vs.get("configured"):
+                    self._revert_assist_check(chk)
+                    self._refresh_assist()
+                    self._toast("请先配置本地语音识别器与模型（或先用 voice import-model 离线导入模型）")
+                    return
+                ok = ConfirmDialog.ask(
+                    self, "启用语音转文字",
+                    "启用后，使用语音输入时会访问麦克风，并在本机离线识别（录音只写入临时文件、识别后删除，不上传）。"
+                    "若同时开启 AI 润色，每次识别完成后会自动把转写文本发送到你配置的 BYOK 接口整理。\n\n确定记录同意并启用？",
+                    confirm_label="同意并启用")
+                if not ok:
+                    self._revert_assist_check(chk)
+                    return
+                write_ini_keys(rstype_conf_path(), {enabled_key: "True", consent_key: "True"})
+                self._refresh_assist()
+                self._toast(f"已启用{name}")
+                return
+            byok = (getattr(self, "_assist_status", {}) or {}).get("byok")
+            if not isinstance(byok, dict) or not byok.get("configured"):
+                self._revert_assist_check(chk)
+                self._refresh_assist()
+                self._toast("请先在上方保存 BYOK 配置（端点/模型/密钥）")
+                return
+            if mod == "polish":
+                when_txt = "启用后，每次语音转文字识别完成都会自动把本次转写文本发送到你配置的 BYOK 接口整理（去口水话/补标点/分段）"
+            else:
+                when_txt = "启用后，在输入框/候选条内进入「译」模式并停顿翻译时，会把当前输入文本发送到你配置的 BYOK 接口"
+            ok = ConfirmDialog.ask(
+                self, f"启用{name}",
+                f"{when_txt}（{byok.get('base_url', '')} / 模型 {byok.get('model', '')}）。"
+                "仅由本机发起请求，不记录正文或历史；"
+                "不做 AI 问答或聊天。\n\n确定记录同意并启用？",
+                confirm_label="同意并启用")
+            if not ok:
+                self._revert_assist_check(chk)
+                return
+            write_ini_keys(rstype_conf_path(), {enabled_key: "True", consent_key: "True"})
+        else:
+            write_ini_keys(rstype_conf_path(), {enabled_key: "False"})
+        self._refresh_assist()
+        self._toast(f"已启用{name}" if want else f"已关闭{name}（保留同意记录）")
+
+    def _on_save_byok(self):
+        url = self.edit_byok_url.text().strip()
+        model = self.edit_byok_model.text().strip()
+        key = self.edit_byok_key.text().strip()
+        timeout_text = self.edit_byok_timeout.text().strip() or "30"
+        if not url or not model:
+            self.lbl_byok_status.setText("请填写 BYOK 端点与模型名。")
+            return
+        if not key:
+            key = self._read_existing_byok_key()
+        if not key:
+            self.lbl_byok_status.setText("请填写 BYOK 密钥（不显示、不写入日志）。")
+            return
+        try:
+            timeout = int(timeout_text)
+        except ValueError:
+            self.lbl_byok_status.setText("超时应为 5–120 的整数秒。")
+            return
+        ok, out, err = self._run_assist_cmd(
+            ["byok", "set", "--base-url", url, "--model", model,
+             "--api-key-stdin", "--timeout", str(timeout)],
+            stdin_text=key + "\n")
+        if not ok:
+            msg = err or out or "保存失败"
+            if key:
+                msg = msg.replace(key, "***")
+            self.lbl_byok_status.setText(f"保存 BYOK 失败：{msg[:200]}")
+            self._toast("BYOK 保存失败")
+            return
+        self.edit_byok_key.clear()
+        self._refresh_assist()
+        self._toast("已保存 BYOK 配置（0600）")
+
+    def _on_clear_byok(self):
+        ok = ConfirmDialog.ask(
+            self, "清除 BYOK 配置",
+            f"将删除本机 {assist_byok_path()}；已开启的翻译 / AI 润色（语音整理）会因缺少配置而不可用，"
+            "需要重新填写后才能使用。确定清除？",
+            confirm_label="清除")
+        if not ok:
+            return
+        ok2, out, err = self._run_assist_cmd(["byok", "clear"])
+        if not ok2:
+            self.lbl_byok_status.setText(f"清除 BYOK 失败：{(err or out or '未知错误')[:200]}")
+            return
+        self.edit_byok_url.clear()
+        self.edit_byok_model.clear()
+        self.edit_byok_key.clear()
+        self.edit_byok_timeout.setText("30")
+        self._refresh_assist()
+        self._toast("已清除 BYOK 配置")
+
     def _refresh_advanced(self):
         self.cfg = load_settings()
         if hasattr(self, "chk_developer_mode"):
@@ -5378,6 +7456,13 @@ class SettingsWindow(QtWidgets.QWidget):
             set_row("stats", str(st_dir), f"{len(st_days)} 天记录 · {'已开启' if st_enabled else '已关闭'} · 仅计数不含输入内容")
         else:
             set_row("stats", str(st_dir), f"{'已开启，暂无记录' if st_enabled else '默认关闭'} · 仅在本机按天聚合计数")
+
+    def closeEvent(self, event):
+        for task in (getattr(self, "_model_task", None), getattr(self, "_translate_model_task", None)):
+            if task:
+                task["cancel"] = True
+                _kill_model_proc(task.get("proc"))
+        super().closeEvent(event)
 
     def _open_path(self, path):
         path = Path(path)

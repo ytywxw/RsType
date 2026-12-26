@@ -91,9 +91,9 @@ else
         local desc="$1" id="$2" keys="$3" preedit="$4" top="$5" out
         out="$(run_type "Scheme=$id
 " "$TMP/schemes" "$keys")"
-        echo "$out" | grep -q "方案: .*（$id）" || { echo "FAIL: $desc 未加载方案 $id"; echo "$out" | head -4; cli_fail=1; return; }
-        echo "$out" | grep -q "预编辑: $preedit" || { echo "FAIL: $desc 预编辑不是 $preedit"; echo "$out" | head -5; cli_fail=1; return; }
-        echo "$out" | grep -q "1\. \[[SWC]\] $top " || { echo "FAIL: $desc 首选候选不是 $top"; echo "$out" | head -7; cli_fail=1; return; }
+        grep -q "方案: .*（$id）" <<< "$out" || { echo "FAIL: $desc 未加载方案 $id"; echo "$out" | head -4; cli_fail=1; return; }
+        grep -q "预编辑: $preedit" <<< "$out" || { echo "FAIL: $desc 预编辑不是 $preedit"; echo "$out" | head -5; cli_fail=1; return; }
+        grep -q "1\. \[[SWC]\] $top " <<< "$out" || { echo "FAIL: $desc 首选候选不是 $top"; echo "$out" | head -7; cli_fail=1; return; }
     }
     check_scheme_case "自然码 zhongguo" natural "vsgo" "zhong'guo" "中国"
     check_scheme_case "自然码 xue" natural "xt" "xue" "学"
@@ -107,37 +107,37 @@ else
     # 4) 全拼默认 / 未知方案回退 / 大写 V 计算器 / 小写 v 为声母键
     out="$(run_type 'Scheme=full
 ' "$TMP/schemes" nihao)"
-    echo "$out" | grep -q '方案: 全拼' && echo "$out" | grep -q "1\. \[[SWC]\] 你好 " && echo "$out" | grep -q "预编辑: ni'hao" \
+    grep -q '方案: 全拼' <<< "$out" && grep -q "1\. \[[SWC]\] 你好 " <<< "$out" && grep -q "预编辑: ni'hao" <<< "$out" \
         || { echo "FAIL: 全拼默认方案异常"; echo "$out" | head -5; cli_fail=1; }
     out="$(run_type 'Scheme=unknown
 ' "$TMP/schemes" nihao)"
-    echo "$out" | grep -q '方案: 全拼' || { echo "FAIL: 未知方案未回退全拼"; echo "$out" | head -4; cli_fail=1; }
+    grep -q '方案: 全拼' <<< "$out" || { echo "FAIL: 未知方案未回退全拼"; echo "$out" | head -4; cli_fail=1; }
     out="$(run_type 'Scheme=natural
 ' "$TMP/schemes" "V=1+2")"
-    echo "$out" | grep -q "预编辑: v1+2" && echo "$out" | grep -q "1\. \[P\] 3 " \
+    grep -q "预编辑: v1+2" <<< "$out" && grep -q "1\. \[P\] 3 " <<< "$out" \
         || { echo "FAIL: 双拼大写 V 未进入计算器"; echo "$out" | head -6; cli_fail=1; }
     out="$(run_type 'Scheme=natural
 ' "$TMP/schemes" "v")"
-    echo "$out" | grep -q "预编辑: zh" || { echo "FAIL: 双拼小写 v 未作声母键"; echo "$out" | head -4; cli_fail=1; }
+    grep -q "预编辑: zh" <<< "$out" || { echo "FAIL: 双拼小写 v 未作声母键"; echo "$out" | head -4; cli_fail=1; }
 
     # 5) 方案数据缺失 / 损坏 / id 不一致：回退全拼并提示，不崩溃
     mkdir -p "$TMP/empty-schemes"
     out="$(run_type 'Scheme=natural
 ' "$TMP/empty-schemes" nihao)"
-    echo "$out" | grep -q '方案: 全拼' && echo "$out" | grep -q "你好" && grep -q '回退全拼' "$TMP/err.txt" \
+    grep -q '方案: 全拼' <<< "$out" && grep -q "你好" <<< "$out" && grep -q '回退全拼' "$TMP/err.txt" \
         || { echo "FAIL: 方案缺失未回退全拼/缺提示"; echo "$out" | head -4; cat "$TMP/err.txt"; cli_fail=1; }
     mkdir -p "$TMP/bad-schemes"
     cp "$TMP/schemes/natural.scheme" "$TMP/bad-schemes/natural.scheme"
     printf '\x00' | dd of="$TMP/bad-schemes/natural.scheme" bs=1 seek=40 conv=notrunc status=none
     out="$(run_type 'Scheme=natural
 ' "$TMP/bad-schemes" nihao)"
-    echo "$out" | grep -q '方案: 全拼' && echo "$out" | grep -q "你好" && grep -q '回退全拼' "$TMP/err.txt" \
+    grep -q '方案: 全拼' <<< "$out" && grep -q "你好" <<< "$out" && grep -q '回退全拼' "$TMP/err.txt" \
         || { echo "FAIL: 方案损坏未回退全拼/缺提示"; echo "$out" | head -4; cat "$TMP/err.txt"; cli_fail=1; }
     rm -rf "$TMP/wrongid-schemes"; mkdir -p "$TMP/wrongid-schemes"
     cp "$TMP/schemes/flypy.scheme" "$TMP/wrongid-schemes/natural.scheme"
     out="$(run_type 'Scheme=natural
 ' "$TMP/wrongid-schemes" nihao)"
-    echo "$out" | grep -q '方案: 全拼' && grep -q '回退全拼' "$TMP/err.txt" \
+    grep -q '方案: 全拼' <<< "$out" && grep -q '回退全拼' "$TMP/err.txt" \
         || { echo "FAIL: 方案 id 不一致未回退全拼"; echo "$out" | head -4; cat "$TMP/err.txt"; cli_fail=1; }
     rm -rf "$TMP/empty-schemes" "$TMP/bad-schemes" "$TMP/wrongid-schemes"
 fi

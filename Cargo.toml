@@ -10,6 +10,7 @@ members = [
     "crates/rstype-platform-x11",
     "crates/rstype-stats",
     "crates/rstype-inputd",
+    "crates/rstype-assist",
 ]
 
 [workspace.package]

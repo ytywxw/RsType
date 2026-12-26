@@ -31,16 +31,26 @@ fetch "$NPM_MIRROR/chinese-character-strokes/-/chinese-character-strokes-0.0.3.t
 fetch "$JSDELIVR/gh/stroke-input/stroke-input-data@v1.30.0/codepoint-character-sequence.txt" conway.txt
 fetch "$JSDELIVR/gh/stroke-input/stroke-input-data@v1.30.0/ranking-simplified.txt" ranking.txt
 if [ ! -s "$DEST/hanzi_chaizi.whl" ]; then
-    WHEEL_URL=$(curl -fsSL "$PIPI/simple/hanzi-chaizi/" | python3 - "$PIPI/simple/hanzi-chaizi/" <<'PY'
+    # 先落盘索引再解析：不能把 curl 管道与 python heredoc 混用（heredoc 会占用 stdin，
+    # 管道读端消失导致 curl 报 Failed writing body / 解析为空，VM-FIX-08）。
+    INDEX_URL="$PIPI/simple/hanzi-chaizi/"
+    INDEX_FILE="$DEST/hanzi_chaizi.index.html"
+    if ! curl -fsSL --connect-timeout 20 --retry 3 -m 180 -o "$INDEX_FILE.part" "$INDEX_URL"; then
+        rm -f "$INDEX_FILE.part"
+        echo "下载 hanzi-chaizi 索引失败: $INDEX_URL" >&2
+        exit 1
+    fi
+    mv -f "$INDEX_FILE.part" "$INDEX_FILE"
+    WHEEL_URL=$(python3 - "$INDEX_FILE" "$INDEX_URL" <<'PY'
 import re, sys
 from urllib.parse import urljoin
-base = sys.argv[1]
-html = sys.stdin.read()
+index_file, base = sys.argv[1], sys.argv[2]
+html = open(index_file, encoding="utf-8", errors="ignore").read()
 links = re.findall(r'href="([^"]*hanzi_chaizi-0\.4\.0[^"]*\.whl[^"]*)"', html)
 print(urljoin(base, links[-1]) if links else "")
 PY
 )
-    if [ -z "$WHEEL_URL" ]; then echo "无法解析 hanzi_chaizi wheel 地址" >&2; exit 1; fi
+    if [ -z "$WHEEL_URL" ]; then echo "无法解析 hanzi_chaizi wheel 地址（索引 $INDEX_FILE 无匹配链接）" >&2; exit 1; fi
     fetch "$WHEEL_URL" hanzi_chaizi.whl
 fi
 

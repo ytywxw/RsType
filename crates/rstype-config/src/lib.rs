@@ -18,6 +18,7 @@ use rstype_core::{FuzzyOptions, Options, SyllableSeparator};
 
 pub mod doctor;
 pub mod env_switch;
+pub mod keys;
 pub mod ime;
 pub mod system_info;
 pub mod update;
@@ -118,6 +119,21 @@ pub enum ThemeMode {
     Dark,
 }
 
+/// 互译目标语言：自动判断方向（中文→英文、非中文→简体中文）/ 始终英文 / 始终简体中文。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TranslateTarget {
+    Auto,
+    English,
+    Chinese,
+}
+
+/// 翻译后端：默认 BYOK（OpenAI 兼容接口，联网）；可选本地翻译器（本机离线，外部本地翻译器协议）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TranslateBackend {
+    Byok,
+    Local,
+}
+
 /// 全部配置项（字段名与 INI 键一一对应）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
@@ -156,6 +172,22 @@ pub struct Config {
     /// `~/.local/share/rstype/devlog.jsonl`（0600），用于排序专项错误归因与生成评测用例；
     /// 不记录未上屏按键与剪贴板内容，密码框不记录；关闭时不建文件、零开销。
     pub developer_mode: bool,
+    /// v0.4 内置智能助手（默认全关）：语音转文字 / 翻译 / AI 润色。
+    /// 开关与同意记录分开保存：开启前需用户确认（同意记为 True），关闭不丢同意。
+    pub assist_voice_enabled: bool,
+    pub assist_translate_enabled: bool,
+    pub assist_polish_enabled: bool,
+    pub assist_voice_consent: bool,
+    pub assist_translate_consent: bool,
+    pub assist_polish_consent: bool,
+    /// 互译目标语言（默认 Auto：中文→英文、非中文→简体中文）与可选正式语气（默认关）。
+    pub assist_translate_target: TranslateTarget,
+    pub assist_translate_formal: bool,
+    /// 互译快捷键：默认 `Shift`（单按 Shift 在 中→英→译→中 循环）；`off` 关闭单按 Shift 进入互译；
+    /// 或自定义 F1–F24 / 修饰键等（见 `keys::normalize_translate_key`）。
+    pub assist_translate_key: String,
+    /// 翻译后端：默认 `Byok`（向配置的 BYOK 接口发送）；`Local` 使用本机本地翻译器（不联网）。
+    pub assist_translate_backend: TranslateBackend,
     /// R-83 u 模式（笔画 / 部件拆字，默认开；数据缺失/损坏时启用禁用且全拼正常）。
     pub umode_enabled: bool,
     /// WP-08 五笔等码表方案：四码唯一自动上屏（默认开）。
@@ -200,6 +232,16 @@ impl Default for Config {
             cursor_move_mode: false,
             traditional_output: false,
             developer_mode: false,
+            assist_voice_enabled: false,
+            assist_translate_enabled: false,
+            assist_polish_enabled: false,
+            assist_voice_consent: false,
+            assist_translate_consent: false,
+            assist_polish_consent: false,
+            assist_translate_target: TranslateTarget::Auto,
+            assist_translate_formal: false,
+            assist_translate_key: "Shift".to_string(),
+            assist_translate_backend: TranslateBackend::Byok,
             umode_enabled: true,
             wubi_auto_commit: true,
             wubi_show_remaining: true,
@@ -374,6 +416,33 @@ impl Config {
             "CursorMoveMode" => b!(cursor_move_mode),
             "TraditionalOutput" => b!(traditional_output),
             "DeveloperMode" => b!(developer_mode),
+            "AssistVoiceEnabled" => b!(assist_voice_enabled),
+            "AssistTranslateEnabled" => b!(assist_translate_enabled),
+            "AssistPolishEnabled" => b!(assist_polish_enabled),
+            "AssistVoiceConsent" => b!(assist_voice_consent),
+            "AssistTranslateConsent" => b!(assist_translate_consent),
+            "AssistPolishConsent" => b!(assist_polish_consent),
+            "AssistTranslateTarget" => {
+                self.assist_translate_target = match val.trim().to_ascii_lowercase().as_str() {
+                    "auto" => TranslateTarget::Auto,
+                    "english" | "en" => TranslateTarget::English,
+                    "chinese" | "zh" | "zh-cn" | "simplifiedchinese" => TranslateTarget::Chinese,
+                    _ => d.assist_translate_target,
+                };
+            }
+            "AssistTranslateFormal" => b!(assist_translate_formal),
+            "AssistTranslateKey" => {
+                if let Ok(k) = keys::normalize_translate_key(val) {
+                    self.assist_translate_key = k;
+                }
+            }
+            "AssistTranslateBackend" => {
+                self.assist_translate_backend = match val.trim().to_ascii_lowercase().as_str() {
+                    "byok" | "openai" | "api" => TranslateBackend::Byok,
+                    "local" | "offline" | "offline-local" => TranslateBackend::Local,
+                    _ => d.assist_translate_backend,
+                };
+            }
             "UmodeEnabled" => b!(umode_enabled),
             "WubiAutoCommit" => b!(wubi_auto_commit),
             "WubiShowRemaining" => b!(wubi_show_remaining),
@@ -464,6 +533,32 @@ impl Config {
         s.push_str(&format!("CursorMoveMode={}\n", b(self.cursor_move_mode)));
         s.push_str(&format!("TraditionalOutput={}\n", b(self.traditional_output)));
         s.push_str(&format!("DeveloperMode={}\n", b(self.developer_mode)));
+        s.push_str(&format!(
+            "AssistVoiceEnabled={}\nAssistTranslateEnabled={}\nAssistPolishEnabled={}\n",
+            b(self.assist_voice_enabled),
+            b(self.assist_translate_enabled),
+            b(self.assist_polish_enabled)
+        ));
+        s.push_str(&format!(
+            "AssistVoiceConsent={}\nAssistTranslateConsent={}\nAssistPolishConsent={}\n",
+            b(self.assist_voice_consent),
+            b(self.assist_translate_consent),
+            b(self.assist_polish_consent)
+        ));
+        s.push_str(&format!(
+            "AssistTranslateTarget={}\nAssistTranslateFormal={}\nAssistTranslateKey={}\nAssistTranslateBackend={}\n",
+            match self.assist_translate_target {
+                TranslateTarget::Auto => "Auto",
+                TranslateTarget::English => "English",
+                TranslateTarget::Chinese => "Chinese",
+            },
+            b(self.assist_translate_formal),
+            self.assist_translate_key,
+            match self.assist_translate_backend {
+                TranslateBackend::Byok => "Byok",
+                TranslateBackend::Local => "Local",
+            }
+        ));
         s.push_str(&format!("UmodeEnabled={}\n", b(self.umode_enabled)));
         s.push_str(&format!("WubiAutoCommit={}\n", b(self.wubi_auto_commit)));
         s.push_str(&format!("WubiShowRemaining={}\n", b(self.wubi_show_remaining)));
@@ -790,6 +885,91 @@ mod tests {
         // 非法值回退默认关；未知旧配置不含该键时仍为关
         assert!(!Config::parse("DeveloperMode=yes\n").developer_mode);
         assert!(!Config::parse("Scheme=full\n").developer_mode);
+    }
+
+
+    #[test]
+    fn assist_modules_default_off_and_keep_consent() {
+        let d = Config::default();
+        assert!(!d.assist_voice_enabled && !d.assist_translate_enabled && !d.assist_polish_enabled);
+        assert!(
+            !d.assist_voice_consent && !d.assist_translate_consent && !d.assist_polish_consent
+        );
+        let ini = d.to_ini();
+        for k in [
+            "AssistVoiceEnabled=False",
+            "AssistTranslateEnabled=False",
+            "AssistPolishEnabled=False",
+            "AssistVoiceConsent=False",
+            "AssistTranslateConsent=False",
+            "AssistPolishConsent=False",
+            "AssistTranslateTarget=Auto",
+            "AssistTranslateFormal=False",
+            "AssistTranslateKey=Shift",
+            "AssistTranslateBackend=Byok",
+        ] {
+            assert!(ini.contains(k), "缺少 {k}");
+        }
+        let c = Config::parse(
+            "AssistTranslateEnabled=True\nAssistTranslateConsent=True\nAssistPolishEnabled=True\n",
+        );
+        assert!(c.assist_translate_enabled && c.assist_translate_consent);
+        assert!(c.assist_polish_enabled && !c.assist_polish_consent);
+        assert!(!c.assist_voice_enabled && !c.assist_voice_consent);
+        let off = Config::parse("AssistTranslateEnabled=False\nAssistTranslateConsent=True\n");
+        assert!(!off.assist_translate_enabled && off.assist_translate_consent);
+        let bad = Config::parse("AssistVoiceEnabled=yes\nAssistVoiceConsent=1\n");
+        assert!(!bad.assist_voice_enabled && !bad.assist_voice_consent);
+        // 翻译目标语言与正式语气：默认 Auto/False，解析别名与回退
+        assert_eq!(d.assist_translate_target, TranslateTarget::Auto);
+        assert!(!d.assist_translate_formal);
+        assert_eq!(
+            Config::parse("AssistTranslateTarget=English\nAssistTranslateFormal=True\n").assist_translate_target,
+            TranslateTarget::English
+        );
+        let zh = Config::parse("AssistTranslateTarget=zh\nAssistTranslateFormal=True\n");
+        assert_eq!(zh.assist_translate_target, TranslateTarget::Chinese);
+        assert!(zh.assist_translate_formal);
+        assert_eq!(
+            Config::parse("AssistTranslateTarget=Japanese\n").assist_translate_target,
+            TranslateTarget::Auto
+        );
+        assert!(!Config::parse("AssistTranslateFormal=yes\n").assist_translate_formal);
+        let mut rt = Config::default();
+        rt.assist_translate_target = TranslateTarget::Chinese;
+        rt.assist_translate_formal = true;
+        rt.assist_translate_key = "F9".to_string();
+        assert_eq!(Config::parse(&rt.to_ini()), rt);
+        // 互译快捷键：默认 Shift；可设 off 或 F1–F24/修饰键；非法值与保留键回退默认
+        assert_eq!(d.assist_translate_key, "Shift");
+        assert_eq!(Config::parse("AssistTranslateKey=off\n").assist_translate_key, "off");
+        assert_eq!(Config::parse("AssistTranslateKey=ctrl_r\n").assist_translate_key, "Control_R");
+        assert_eq!(Config::parse("AssistTranslateKey=0xffc6\n").assist_translate_key, "F9");
+        for bad in ["", "Shift_L", "Escape", "a", "F25", "0x0", "bogus"] {
+            let parsed = Config::parse(&format!("AssistTranslateKey={bad}\n"));
+            assert_eq!(parsed.assist_translate_key, "Shift", "非法值应回退默认: {bad}");
+        }
+        // 翻译后端：默认 Byok；支持 Local 与别名；未知值回退 Byok
+        assert_eq!(d.assist_translate_backend, TranslateBackend::Byok);
+        assert_eq!(
+            Config::parse("AssistTranslateBackend=local\n").assist_translate_backend,
+            TranslateBackend::Local
+        );
+        assert_eq!(
+            Config::parse("AssistTranslateBackend=offline\n").assist_translate_backend,
+            TranslateBackend::Local
+        );
+        assert_eq!(
+            Config::parse("AssistTranslateBackend=openai\n").assist_translate_backend,
+            TranslateBackend::Byok
+        );
+        assert_eq!(
+            Config::parse("AssistTranslateBackend=cloud-nope\n").assist_translate_backend,
+            TranslateBackend::Byok
+        );
+        let mut rt_local = Config::default();
+        rt_local.assist_translate_backend = TranslateBackend::Local;
+        assert_eq!(Config::parse(&rt_local.to_ini()), rt_local);
     }
 
 }

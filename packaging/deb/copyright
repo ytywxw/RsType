@@ -86,3 +86,13 @@ License: LGPL-2.1-or-later
  修改（候选网格接口、classicui 布局、托盘菜单、dbus 前端 flush、旧前端名称队列交接等）；
  完整许可文本见 /usr/share/doc/rstype/licenses/fcitx5-LGPL-2.1-or-later.txt，
  对应源码可经 scripts/build-fcitx5-dev.sh 从上游获取并应用 patches/ 重建。
+
+Files: usr/lib/*/qt5/plugins/platforminputcontexts/libfcitx5platforminputcontextplugin.so
+Copyright: 2012-2017 CSSlayer <wengxt@gmail.com> and fcitx5-qt contributors
+License: BSD-3-Clause
+' 本包内置的 fcitx5-qt 5.1.12 Qt5 platforminputcontext 插件由
+ scripts/build-fcitx5-qt5.sh 按固定版本与 SHA256 从上游源码构建（仅 Qt5 插件，
+ BUILD_ONLY_PLUGIN=ON），用于在干净 Ubuntu/Debian 系统上让 Qt5 应用经 fcitx5
+ 输入中文；与系统 fcitx5-frontend-qt5 包互斥（见 control 的 Conflicts/Provides）。
+ 来源与许可见 /usr/share/doc/rstype/THIRD_PARTY_NOTICES.md，完整许可文本见
+ /usr/share/doc/rstype/licenses/fcitx5-qt-BSD-3-Clause.txt。

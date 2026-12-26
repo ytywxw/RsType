@@ -13,3 +13,5 @@ rstype-core = { path = "../rstype-core" }
 rstype-config = { path = "../rstype-config" }
 rstype-platform-x11 = { path = "../rstype-platform-x11" }
 rstype-stats = { path = "../rstype-stats" }
+rstype-assist = { path = "../rstype-assist" }
+rstype-clipboardd = { path = "../rstype-clipboardd" }

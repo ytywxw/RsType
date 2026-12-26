@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 开发/用户目录安装：
 #   1) 构建 Rust 引擎（ffi + cli）与词库（若缺失）
-#   2) 构建并安装 fcitx5 插件、主题、图标到 $PREFIX（默认 ~/.local）
+#   2) 构建并安装 fcitx5 插件、主题、图标到 ${PREFIX}（默认 ~/.local）
 #      同时安装设置窗口 rstype-settings 与桌面入口
 #   3) 写入 fcitx5 测试配置（profile 默认输入法=rstype，主题=rstype）
 #
@@ -16,65 +16,14 @@ export PKG_CONFIG_PATH="$PREFIX/$LIBDIR/pkgconfig:${PKG_CONFIG_PATH:-}"
 
 echo "==> 1/3 构建 Rust 组件"
 cd "$ROOT"
-cargo build --release -p rstype-ffi -p rstype-cli -p rstype-dict -p rstype-config -p rstype-clipboardd -p rstype-inputd
+cargo build --release -p rstype-ffi -p rstype-cli -p rstype-dict -p rstype-config -p rstype-clipboardd -p rstype-inputd -p rstype-assist -p rstype-platform-x11
 
-if [ ! -f "$ROOT/data/lexicon.bin" ]; then
-    if [ ! -f "$ROOT/.cache/rime-ice/cn_dicts/base.dict.yaml" ]; then
-        "$ROOT/scripts/fetch-lexicon.sh"
-    fi
-    CORPUS_ARGS=()
-    if [ ! -s "$ROOT/.cache/corpus/corpus_all.txt" ]; then
-        "$ROOT/scripts/fetch-corpus.sh" || true
-    fi
-    if [ -s "$ROOT/.cache/corpus/corpus_all.txt" ]; then
-        CORPUS_ARGS=(--corpus "$ROOT/.cache/corpus/corpus_all.txt")
-    fi
-    if [ -s "$ROOT/data/lexicon-overrides.tsv" ]; then
-        CORPUS_ARGS+=(--overrides "$ROOT/data/lexicon-overrides.tsv")
-    fi
-    if [ -f "$ROOT/.cache/rime-ice/cn_dicts/tencent.dict.yaml" ]; then
-        if [ ! -s "$ROOT/.cache/tencent.dict.yaml" ]; then
-            python3 "$ROOT/scripts/annotate-tencent.py" || true
-        fi
-        if [ -s "$ROOT/.cache/tencent.dict.yaml" ]; then
-            CORPUS_ARGS+=(--tencent-dict "$ROOT/.cache/tencent.dict.yaml")
-        fi
-    fi
-    echo "==> 构建词库快照"
-    "$ROOT/target/release/rstype-dict" build --rime-dir "$ROOT/.cache/rime-ice" --out "$ROOT/data/lexicon.bin" "${CORPUS_ARGS[@]}"
-fi
-# 繁体输出映射表（OpenCC 简→繁，Apache-2.0；缺数据时自动获取并构建）
-if [ ! -f "$ROOT/data/trad.bin" ]; then
-    "$ROOT/scripts/fetch-opencc.sh"
-    "$ROOT/target/release/rstype-dict" build-trad --dict-dir "$ROOT/.cache/opencc/dictionary" --out "$ROOT/data/trad.bin"
-fi
-# u 模式字库（笔画/拆字/常用度；缺数据时自动获取并构建）
-if [ ! -f "$ROOT/data/glyph.bin" ]; then
-    "$ROOT/scripts/fetch-glyph-data.sh"
-    "$ROOT/target/release/rstype-dict" build-glyph --data-dir "$ROOT/.cache/glyph" --out "$ROOT/data/glyph.bin"
-fi
+# 构建/复用数据（词库、繁体、字库、输入方案、五笔码表、topwords；幂等）
+bash "$ROOT/scripts/build-data.sh"
 mkdir -p "$PREFIX/share/rstype"
 cp -f "$ROOT/data/lexicon.bin" "$PREFIX/share/rstype/lexicon.bin"
 cp -f "$ROOT/data/trad.bin" "$PREFIX/share/rstype/trad.bin"
 cp -f "$ROOT/data/glyph.bin" "$PREFIX/share/rstype/glyph.bin"
-# 输入方案数据（R-32 双拼等；由 data/schemes/*.txt 构建为带校验的 .scheme）
-if ! ls "$ROOT"/data/schemes/*.scheme >/dev/null 2>&1; then
-    "$ROOT/target/release/rstype-dict" build-scheme --dir "$ROOT/data/schemes" --out "$ROOT/data/schemes"
-fi
-# 五笔码表（WP-08；缺数据时自动获取 rime-wubi / wubi98 并构建五笔 86 / 98 两套方案）
-if [ ! -f "$ROOT/data/schemes/wubi86.scheme" ] || [ ! -f "$ROOT/data/schemes/wubi98.scheme" ]; then
-    "$ROOT/scripts/fetch-wubi.sh"
-    if [ ! -f "$ROOT/data/schemes/wubi86.scheme" ]; then
-        "$ROOT/target/release/rstype-dict" build-wubi \
-            --dict "$ROOT/.cache/wubi/wubi86.dict.yaml" --id wubi86 --name 五笔86 \
-            --out "$ROOT/data/schemes/wubi86.scheme"
-    fi
-    if [ ! -f "$ROOT/data/schemes/wubi98.scheme" ]; then
-        "$ROOT/target/release/rstype-dict" build-wubi \
-            --dict "$ROOT/.cache/wubi98/wubi98.dict.yaml" --id wubi98 --name 五笔98 \
-            --out "$ROOT/data/schemes/wubi98.scheme"
-    fi
-fi
 # 托盘图标由 ninja install 安装：多尺寸 PNG（主）+ 无 mask 的兼容 SVG（覆盖旧版同路径文件，兼容已缓存旧路径的面板）
 mkdir -p "$PREFIX/share/rstype/schemes"
 install -m644 "$ROOT"/data/schemes/*.scheme "$PREFIX/share/rstype/schemes/"
@@ -87,11 +36,7 @@ mkdir -p "$PREFIX/share/doc/rstype/licenses"
 install -m644 "$ROOT"/packaging/deb/licenses/*.txt "$PREFIX/share/doc/rstype/licenses/"
 install -m644 "$ROOT/packaging/deb/licenses/README.md" "$PREFIX/share/doc/rstype/licenses/README.md"
 # 联想 top_words 旁路缓存（避免首次上屏后按键卡 100ms+）
-if [ -f "$ROOT/data/lexicon.bin.topwords" ]; then
-    cp -f "$ROOT/data/lexicon.bin.topwords" "$PREFIX/share/rstype/lexicon.bin.topwords"
-else
-    "$ROOT/target/release/rstype-cli" --lexicon "$PREFIX/share/rstype/lexicon.bin" top-words || true
-fi
+[ -f "$ROOT/data/lexicon.bin.topwords" ] && cp -f "$ROOT/data/lexicon.bin.topwords" "$PREFIX/share/rstype/lexicon.bin.topwords"
 
 echo "==> 2/3 构建并安装 fcitx5 插件与主题到 $PREFIX"
 if ! pkg-config --exists Fcitx5Core; then
@@ -109,6 +54,9 @@ ninja -C "$ROOT/.cache/build-addon" install >/dev/null
 # 命令行工具（输入/演示/基准 / 自检 / 一键配置 / 重载 / 打开设置）
 install -Dm755 "$ROOT/target/release/rstype-cli" "$PREFIX/bin/rstype-cli"
 install -Dm755 "$ROOT/target/release/rstype-config" "$PREFIX/bin/rstype-config"
+if [ -x "$ROOT/target/release/rstype-assist" ]; then
+    install -Dm755 "$ROOT/target/release/rstype-assist" "$PREFIX/bin/rstype-assist"
+fi
 # 会话启动器（R-84：按用户模式接管/退出，开发安装放 $PREFIX/bin 以自动发现同目录 rstype-config/fcitx5）
 install -Dm755 "$ROOT/packaging/deb/rstype-fcitx5-autostart" "$PREFIX/bin/rstype-session-start"
 

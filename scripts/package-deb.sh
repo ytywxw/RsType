@@ -16,8 +16,10 @@
 #
 # 前置条件（与 scripts/install-dev.sh 相同）：
 #   1) 已运行 scripts/build-fcitx5-dev.sh 从源码构建并安装带补丁的 fcitx5 5.1.12 到 ~/.local
-#      （提供 pkg-config Fcitx5Core 与修改后的 candidatelist.h 等开发文件）；
-#   2) 本机已安装 rust/cargo、cmake、ninja、dpkg-deb、patchelf、python3。
+#      （提供 pkg-config Fcitx5Core、依赖 sysroot 与修改后的 candidatelist.h 等开发文件）；
+#   2) 本机已安装 rust/cargo、cmake、ninja、dpkg-deb、patchelf、python3；
+#   3) 构建 fcitx5-qt Qt5 前端插件（VM-FIX-03 方案 A）需要 Qt5 开发包：
+#      qtbase5-dev qtbase5-private-dev qtbase5-dev-tools（Debian/Ubuntu）。
 #      arm64 包请在 arm64 机器上执行本脚本（Architecture 自动取本机架构）。
 #
 # 用法：
@@ -55,13 +57,19 @@ command -v dpkg-deb >/dev/null || die "缺少 dpkg-deb（请安装 dpkg-dev）"
 command -v patchelf >/dev/null || die "缺少 patchelf（用于清理构建期 RPATH，请安装 patchelf）"
 command -v readelf >/dev/null || die "缺少 readelf（用于计算 ELF 直接依赖，请安装 binutils）"
 command -v python3 >/dev/null || die "缺少 python3"
+if ! PKG_CONFIG_PATH="$HOME/.local/lib/$MULTIARCH/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" \
+    pkg-config --exists Fcitx5Core; then
+    die "pkg-config 找不到 Fcitx5Core：请先运行 scripts/build-fcitx5-dev.sh（默认安装到 ~/.local）"
+fi
 
 # ---------------------------------------------------------------------------
 # 1) Rust 组件
 # ---------------------------------------------------------------------------
 log "1/7 构建 Rust 组件（rstype-ffi / rstype-cli / rstype-config / rstype-clipboardd）"
 cd "$ROOT"
-cargo build --release -p rstype-ffi -p rstype-cli -p rstype-dict -p rstype-config -p rstype-clipboardd -p rstype-inputd
+cargo build --release -p rstype-ffi -p rstype-cli -p rstype-dict -p rstype-config -p rstype-clipboardd -p rstype-inputd -p rstype-assist
+# 数据自检/补齐（VM-FIX-05）：缺少 lexicon/trad/glyph/schemes 时自动构建，不再隐式依赖先跑 install-dev.sh
+bash "$ROOT/scripts/build-data.sh"
 
 # ---------------------------------------------------------------------------
 # 2) fcitx5 插件（使用带补丁的 Fcitx5Core 头文件）
@@ -97,7 +105,7 @@ log "3/7 构建 fcitx5 5.1.12 运行时（/usr 前缀，仅 X11/D-Bus/classicui�
 if [ ! -d "$FCITX5_SRC/src/lib/fcitx" ]; then
     [ -f "$FCITX5_TARBALL" ] || die "找不到 fcitx5 源码 $FCITX5_SRC 与 $FCITX5_TARBALL"
     log "解压 $FCITX5_TARBALL 并应用补丁"
-    tar xzf "$FCITX5_TARBALL" -C "$ROOT/.cache"
+    tar --touch -xzf "$FCITX5_TARBALL" -C "$ROOT/.cache"
     for p in classicui-grid classicui-menu-grab frontend-commit-flush notificationitem-menu-update classicui-dpi-dark tray-menu-clean tray-status-fallback fcitx4-handover-queue; do
         patch -d "$FCITX5_SRC" -p1 --batch < "$ROOT/patches/fcitx5-5.1.12-$p.patch"
     done
@@ -169,6 +177,10 @@ if [ ! -f "$FCITX5_BUILD/build.ninja" ] || [ "${RSTYPE_DEB_RECONFIGURE_FCITX5:-0
 fi
 ninja -C "$FCITX5_BUILD" -j"$JOBS"
 
+# fcitx5-qt Qt5 platforminputcontext 插件（VM-FIX-03 方案 A：随包携带，GTK3 仍走 XIM）
+log "3b/7 构建 fcitx5-qt 5.1.12 Qt5 前端插件（随包携带）"
+RSTYPE_CACHE="$ROOT/.cache" bash "$ROOT/scripts/build-fcitx5-qt5.sh"
+
 # ---------------------------------------------------------------------------
 # 4) 组装安装根目录（先装到临时目录，只拷贝运行时文件，不打包开发文件）
 # ---------------------------------------------------------------------------
@@ -207,7 +219,7 @@ if readelf -d "$STAGE/usr/bin/fcitx5" 2>/dev/null | grep -q 'libjson-c\.so\.4'; 
         done
     fi
     [ -n "$JSONC_SO" ] && [ -f "$JSONC_SO" ] || die "fcitx5 需要 libjson-c.so.4 但未找到该库（可用 JSONC_SO 指定路径）"
-    log "随包内置 libjson-c.so.4（来源: $JSONC_SO），兼容只提供 libjson-c.so.5 的发行版"
+    log "随包内置 libjson-c.so.4（来源: ${JSONC_SO}），兼容只提供 libjson-c.so.5 的发行版"
     cp -L "$JSONC_SO" "$STAGE/usr/lib/$MULTIARCH/fcitx5/libjson-c.so.4"
     chmod 644 "$STAGE/usr/lib/$MULTIARCH/fcitx5/libjson-c.so.4"
 fi
@@ -249,12 +261,17 @@ install -Dm755 "$ROOT/target/release/rstype-config" "$STAGE/usr/bin/rstype-confi
 install -Dm755 "$ROOT/target/release/rstype-cli" "$STAGE/usr/bin/rstype-cli"
 install -Dm755 "$ROOT/target/release/rstype-clipboardd" "$STAGE/usr/bin/rstype-clipboardd"
 install -Dm755 "$ROOT/target/release/rstype-inputd" "$STAGE/usr/bin/rstype-inputd"
+install -Dm755 "$ROOT/target/release/rstype-assist" "$STAGE/usr/bin/rstype-assist"
 install -Dm755 "$ROOT/settings/rstype-settings.py" "$STAGE/usr/bin/rstype-settings"
 install -Dm755 "$ROOT/packaging/deb/fcitx5-config-qt" "$STAGE/usr/bin/fcitx5-config-qt"
 # fcitx5 classicui 托盘菜单实际调用 fcitx5-configtool（不是 fcitx5-config-qt），
 # 两个名字都提供包装脚本，右键「配置」才能打开 RsType 设置窗口。
 install -Dm755 "$ROOT/packaging/deb/fcitx5-config-qt" "$STAGE/usr/bin/fcitx5-configtool"
 install -Dm755 "$ADDON_BUILD/librstype.so" "$STAGE/usr/lib/$MULTIARCH/fcitx5/librstype.so"
+# Qt5 前端插件（fcitx5-qt 5.1.12；与系统 fcitx5-frontend-qt5 互斥，替代其提供）
+QT5_PLUGIN_SRC="$ROOT/.cache/fcitx5-qt5/root/usr/lib/$MULTIARCH/qt5/plugins/platforminputcontexts/libfcitx5platforminputcontextplugin.so"
+[ -f "$QT5_PLUGIN_SRC" ] || die "缺少 fcitx5-qt Qt5 插件：${QT5_PLUGIN_SRC}（请检查 scripts/build-fcitx5-qt5.sh）"
+install -Dm644 "$QT5_PLUGIN_SRC" "$STAGE/usr/lib/$MULTIARCH/qt5/plugins/platforminputcontexts/libfcitx5platforminputcontextplugin.so"
 
 install -Dm644 "$ROOT/addon/data/rstype-addon.conf" "$STAGE/usr/share/fcitx5/addon/rstype.conf"
 install -Dm644 "$ROOT/addon/data/rstype-inputmethod.conf" "$STAGE/usr/share/fcitx5/inputmethod/rstype.conf"
@@ -283,6 +300,7 @@ chmod 644 "$STAGE/usr/share/applications/rstype-settings.desktop"
 
 install -Dm644 "$ROOT/themes/palette.json" "$STAGE/usr/share/rstype/palette.json"
 install -Dm644 "$ROOT/data/lexicon.bin" "$STAGE/usr/share/rstype/lexicon.bin"
+install -Dm644 "$ROOT/data/model-catalog.json" "$STAGE/usr/share/rstype/model-catalog.json"
 if [ ! -f "$ROOT/data/lexicon.bin.topwords" ]; then
     log "生成联想缓存 lexicon.bin.topwords"
     "$ROOT/target/release/rstype-cli" --lexicon "$ROOT/data/lexicon.bin" top-words
@@ -416,12 +434,15 @@ EOF
 # 不能依赖构建机 ~/.local（开发安装）或未打包的 .cache 目录，否则目标机启动时
 # 会报「libxxx.so.N: 无法打开共享对象文件」（如 libxim.so → libxcb-imdkit.so.1）。
 log "检查 ELF 动态依赖完整性"
+# 构建机未安装某些系统运行库（如 libxcb-ewmh2）时 ldd 会报 not found，但 deb-deps.py 的
+# soname 表已知对应系统包名：放行并在 collect_deps 中补进 Depends（VM-FIX-09）。
+KNOWN_SONAMES="$(python3 "$ROOT/scripts/deb-deps.py" --list-sonames | tr '\n' ' ')"
 dep_problems="$(find "$STAGE/usr" -type f | sort | while IFS= read -r f; do
     magic="$(head -c 4 "$f" 2>/dev/null | od -An -tx1 | tr -d ' \n')"
     [ "$magic" = "7f454c46" ] || continue
     deps="$(LD_LIBRARY_PATH="$STAGE/usr/lib/$MULTIARCH" ldd "$f" 2>/dev/null || true)"
-    printf '%s\n' "$deps" | awk -v rel="${f#$STAGE}" -v stage="$STAGE" '
-        /=> not found/ { print rel ": 缺少 " $1; next }
+    printf '%s\n' "$deps" | awk -v rel="${f#$STAGE}" -v stage="$STAGE" -v known=" $KNOWN_SONAMES " '
+        /=> not found/ { if (index(known, " " $1 " ")) next; print rel ": 缺少 " $1; next }
         /=> \// {
             if ($3 ~ /^\/(usr\/)?lib/ || index($3, stage) == 1) next
             print rel ": " $1 " 解析到包外路径 " $3
@@ -433,7 +454,7 @@ dep_problems="$(find "$STAGE/usr" -type f | sort | while IFS= read -r f; do
 done || true)"
 if [ -n "$dep_problems" ]; then
     printf '错误: 包内 ELF 存在无法在目标机解析的共享库依赖:\n%s\n' "$dep_problems" >&2
-    die "请把缺失的库打进包（参考 libxcb-imdkit 的处理）"
+    die "请把缺失的库打进包（参考 libxcb-imdkit 的处理），或在构建机安装对应开发/运行库（见 docs/多发行版构建与安装.md §2）"
 fi
 
 # 根据实际动态依赖计算 Depends（跳过包内自带的 fcitx5 库；一次性查询 dpkg 数据库）
@@ -463,15 +484,24 @@ collect_deps() {
             continue
         fi
         path="$(awk -v s="$soname" '$1 == s {print $2; exit}' "$map_file")"
-        if [ -z "$path" ]; then
-            echo "警告: 无法解析直接依赖 $soname（按系统库处理）" >&2
-            continue
+        pkg=""
+        if [ -n "$path" ]; then
+            case "$path" in
+                "$STAGE"/*) continue ;;
+            esac
+            resolved="$(readlink -f "$path" 2>/dev/null || echo "$path")"
+            pkg="$(dpkg-query -S "$resolved" 2>/dev/null | head -1 | cut -d: -f1 || true)"
+            [ -n "$pkg" ] || pkg="$(dpkg-query -S "$path" 2>/dev/null | head -1 | cut -d: -f1 || true)"
         fi
-        case "$path" in "$STAGE"/*) continue ;; esac
-        resolved="$(readlink -f "$path" 2>/dev/null || echo "$path")"
-        pkg="$(dpkg-query -S "$resolved" 2>/dev/null | head -1 | cut -d: -f1 || true)"
-        [ -n "$pkg" ] || pkg="$(dpkg-query -S "$path" 2>/dev/null | head -1 | cut -d: -f1 || true)"
-        [ -n "$pkg" ] && pkgs+=("$pkg")
+        if [ -z "$pkg" ]; then
+            # 构建机未安装该运行库/查询不到时，用 soname 映射兜底（VM-FIX-09）
+            pkg="$(python3 "$ROOT/scripts/deb-deps.py" --soname "$soname" 2>/dev/null || true)"
+        fi
+        if [ -n "$pkg" ]; then
+            pkgs+=("$pkg")
+        else
+            echo "警告: 无法解析直接依赖 ${soname}（按系统库处理；可在 scripts/deb-deps.py 补 soname 映射）" >&2
+        fi
     done < "$need_file"
     rm -f "$elf_list" "$need_file" "$map_file"
     python3 "$ROOT/scripts/deb-deps.py" "${pkgs[@]}"
@@ -490,9 +520,9 @@ Architecture: $ARCH
 Maintainer: $MAINTAINER
 Installed-Size: $INSTALLED_SIZE
 Depends: $DEPS
-Recommends: fonts-noto-cjk, curl
-Conflicts: fcitx5, fcitx5-config-qt, libfcitx5core7, libfcitx5config6, libfcitx5utils2
-Provides: fcitx5, fcitx5-config-qt
+Recommends: fonts-noto-cjk, curl, alsa-utils | pulseaudio-utils
+Conflicts: fcitx5, fcitx5-config-qt, fcitx5-frontend-qt5, libfcitx5core7, libfcitx5config6, libfcitx5utils2
+Provides: fcitx5, fcitx5-config-qt, fcitx5-frontend-qt5
 Description: RsType 中文输入法（fcitx5 + Rust 引擎，内置补丁版 fcitx5 运行时）
  本地优先的拼音输入法：整句解码、简繁/中英混打、模糊音、错键还原、
  候选展开网格、v 工具栏（剪贴板/常用语/表情/符号/计算器）、联想、
@@ -521,7 +551,7 @@ if [ "${RSTYPE_SKIP_CONFLICT_CHECK:-0}" != "1" ] && command -v dpkg-query >/dev/
             for (i = 1; i <= n; i++) {
                 p = arr[i]
                 if (p == "rstype" || p == "fcitx5" || p == "fcitx5-config-qt" ||
-                    p ~ /^libfcitx5(core|config|utils)/) continue
+                    p == "fcitx5-frontend-qt5" || p ~ /^libfcitx5(core|config|utils)/) continue
                 hit = (hit == "" ? p : hit ", " p)
             }
             if (hit != "") print hit ": " path

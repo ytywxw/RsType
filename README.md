@@ -20,7 +20,8 @@ RsType 是一款面向 Linux 桌面的拼音输入法：**Rust 引擎**负责音
 - **u 模式与繁体**：u 模式支持笔画、通配与 2–4 部件拆字；繁体输出为简→繁转换（默认关）；双拼/五笔下用 `Shift+U` / 大写 `V` 进入 u 模式与工具栏。
 - **候选与效率**：候选条宽度自适应、右侧向下箭头展开 6 列网格；`v` 工具栏（计算 / 剪贴板 / 常用语 / 表情 / 符号）、联想（`Tab`）、日期时间与计算器、中文标点与括号引号自动配对。
 - **输入体验**：分音节显示、光标编辑、分号/引号选词、中英/数字自动空格（可选）、短按 `Shift` 切中英、大写混写候选、英文自造词两次确认学习；托盘图标与中英切换提示。
-- **外观与设置**：浅/暗候选窗主题（1x/2x、跟随系统）；七页设置窗口（输入 / 快捷键 / 外观 / 常用语 / 统计 / 高级 / 关于），支持配置导入导出与首次运行向导。
+- **外观与设置**：浅/暗候选窗主题（1x/2x、跟随系统）；八页设置窗口（输入 / 快捷键 / 外观 / 常用语 / 统计 / 智能助手 / 高级 / 关于），支持配置导入导出与首次运行向导。
+- **内置智能助手（默认关）**：输入框/候选条内联互译（中↔英、外文直录、目标语言/正式语气，BYOK 或本地翻译器后端）；本地离线语音转文字（按住语音键说话、松开识别、内联预览，支持离线导入/显式下载模型与模型清单）；语音整理 AI 润色（仅作用于语音转写，BYOK 去口水话/补标点）。全部默认关闭，模型与运行时二进制不随包内置、不静默下载；详见 [`docs/内置智能助手模块.md`](docs/内置智能助手模块.md)。
 - **隐私与扩展**：无账号、不上传输入内容；打字统计默认关（仅按天聚合、物理键位热力图）；开发者模式仅本机 JSONL；输入法环境一键切换（仅当前用户）；GitHub Releases 自动更新可关。
 
 ## 截图
@@ -44,12 +45,12 @@ rstype-settings                            # 打开设置
 rstype-config doctor                       # 环境自检
 ```
 
-- **适用系统**：银河麒麟 V10 SP1（x86_64 / X11）已实机运行验证；Ubuntu 22.04/24.04、Debian 12/13 目前仅提供目标发行版内源码构建说明与依赖元数据核对，尚未实机/容器验证，详见 [`docs/多发行版构建与安装.md`](docs/多发行版构建与安装.md)；Kylin V11 / Wayland 尚未实机验证，暂不宣称支持（见 [`docs/兼容性矩阵.md`](docs/兼容性矩阵.md)）。
+- **适用系统**：银河麒麟 V10 SP1（x86_64 / X11）已实机运行验证；Ubuntu 22.04/24.04、Debian 12/13 已在虚拟机中验证目标发行版内构建、安装/升级/卸载与依赖解析（x86_64）；针对 VM 发现的构建脚本缺陷与 Qt5 前端缺失已补齐修复（含随包构建 fcitx5-qt Qt5 前端插件、自动补齐数据/依赖，待干净 VM 复跑确认），复跑通过前仍暂不宣称开箱可用，详见 [`docs/多发行版构建与安装.md`](docs/多发行版构建与安装.md)；Kylin V11 / Wayland 与 arm64 尚未实机验证，暂不宣称支持（见 [`docs/兼容性矩阵.md`](docs/兼容性矩阵.md)）。
 - 安装包自包含带补丁的 fcitx5 5.1.12 运行时、插件、主题、词库与设置窗口，**与发行版 `fcitx5` / `fcitx5-data` 等包冲突，请勿混装**；升级或卸载不会删除用户数据（`~/.config/rstype`、`~/.local/share/rstype`）。
 
 ### 从源码构建
 
-依赖 Rust stable、CMake、Ninja、gcc/g++、dpkg-dev、patchelf、python3、PyQt5。首次构建无需 root，会安装带补丁的 fcitx5 5.1.12 与 RsType 到 `~/.local`：
+依赖 Rust stable、CMake、Ninja、gcc/g++、dpkg-dev、patchelf、python3、PyQt5。首次构建无需 root，会安装带补丁的 fcitx5 5.1.12 与 RsType 到 `~/.local`（打包 deb 另需 Qt5 开发包 `qtbase5-dev`、`qtbase5-private-dev`、`qtbase5-dev-tools` 以构建随包 Qt5 前端插件）：
 
 ```bash
 ./scripts/build-fcitx5-dev.sh   # 准备带补丁的 fcitx5 5.1.12 开发环境（已有可跳过）
@@ -79,6 +80,7 @@ rstype-config doctor
 
 ```
 crates/rstype-core/        Rust 输入引擎：切分、词库、整句解码、候选、方案、标点配对、统计、devlog
+crates/rstype-assist/      内置智能助手后端与 CLI（默认关；BYOK 翻译/语音整理、本地离线语音与本地翻译后端、模型存储与模型清单）
 crates/rstype-{config,ffi,cli,dict}/        配置/自检/更新、C ABI、命令行工具、词库构建
 crates/rstype-{clipboardd,inputd,platform-x11,stats}/  独立剪贴板/输入服务、X11 平台辅助、统计存储
 addon/                     fcitx5 C++ 薄适配层（事件转发、候选/预编辑呈现与动作执行）
@@ -98,7 +100,7 @@ cargo test --workspace --release   # 单元测试
 ```
 
 - 贡献流程见 [`CONTRIBUTING.md`](CONTRIBUTING.md)，分支与发布见 [`docs/GitHub协作与发布流程.md`](docs/GitHub协作与发布流程.md)，版本记录见 [`CHANGELOG.md`](CHANGELOG.md)。
-- 其他文档：[`docs/快捷键.md`](docs/快捷键.md)、[`docs/配置说明.md`](docs/配置说明.md)、[`docs/兼容性矩阵.md`](docs/兼容性矩阵.md)、[`docs/多发行版构建与安装.md`](docs/多发行版构建与安装.md)。
+- 其他文档：[`docs/快捷键.md`](docs/快捷键.md)、[`docs/配置说明.md`](docs/配置说明.md)、[`docs/兼容性矩阵.md`](docs/兼容性矩阵.md)、[`docs/多发行版构建与安装.md`](docs/多发行版构建与安装.md)、[`docs/内置智能助手模块.md`](docs/内置智能助手模块.md)。
 
 ## 许可
 

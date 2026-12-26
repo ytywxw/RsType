@@ -431,6 +431,13 @@ panic 在边界捕获；`ABI_VERSION = 8`（不兼容变更递增，`rstype_abi_
   v0.2 审核修正（双拼/五笔 `Shift+U` 复用 `rstype_upper_v_mode`、`con` 前缀、英文回车自造词学习）
   与体验修正（托盘 `subModeIconImpl` 固定浅底圆形镂空图标、中英切换气泡提示、设置窗口入口调整）
   均未新增导出，ABI 仍为 8。
+  v0.4 内置助手导出（互译/语音）只增不改，ABI 保持 8；语音键任意键支持新增 `rstype_voice_key_mods`
+  （带 Ctrl/Alt/Shift/Super 修饰状态位，旧 `rstype_voice_key` 保留），addon 仅改调用条件与参数（行数不变）。
+  v0.4 互译快捷键新增 `rstype_translate_hotkey`（自定义互译键进入/离开「译」模式）与
+  `rstype_translate_shift_enabled`（单按 Shift 是否仍用于互译循环），ABI 仍为 8；
+  addon 仅增按键拦截条件与调用（`rstype.cpp=1599/1600`、`rstype.h=160/160`）。
+  翻译后端可选本地翻译器（`AssistTranslateBackend=Local`）时，互译可用性与后台翻译按配置走本地翻译器，
+  未新增导出，ABI 仍为 8。
 - 后续**内置官方模块**（语音/翻译/AI 润色）与**独立进程插件**（跨屏键鼠、桌宠等）能力
   （`stats.daily`、`text.mode`、`text.commit`、剪贴板、托盘/通知等）**只经本契约和
   `docs/插件能力接口与宿主契约-v0.md` 定义的两套宿主接口**提供（内置模块接口与插件 API 分开），

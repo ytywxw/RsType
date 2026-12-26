@@ -5,7 +5,7 @@
 # 3) e2e D-Bus 端到端（当前基线 40/40）；
 # 4) rstype-config doctor 正常；
 # 5) addon 瘦身审计（scripts/addon-audit.sh）；
-# 6) 版本扩展测试（自动发现 scripts/v02-*-test.sh 与 v03-*-test.sh，只增不减）。
+# 6) 版本扩展测试（自动发现 scripts/v02-*-test.sh、v03-*-test.sh、v04-*-test.sh，只增不减）。
 # 可选 --bench 打印并判定性能基线（--strict-bench 超阈值直接失败），结果汇总写入 .cache/gate/summary.txt。
 # 历史基线说明见 docs/PhaseR-回归基线与门禁.md（v0.2 起性能阈值与下限同步维护在本脚本）。
 # 用法: scripts/phase-r-gate.sh [--bench] [--strict-bench] [--no-e2e]
@@ -14,6 +14,8 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 OUT="$ROOT/.cache/gate"
 mkdir -p "$OUT"
+FAIL="$OUT/failures.txt"
+: > "$FAIL"
 RUN_BENCH=0
 RUN_E2E=1
 STRICT_BENCH="${RSTYPE_STRICT_BENCH:-0}"
@@ -40,6 +42,29 @@ SUMMARY="$OUT/summary.txt"
 summary() { echo "$*" >> "$SUMMARY"; }
 summary "date=$(date '+%F %T')"
 
+# VM-FIX-04：把评测基线绑定到词库快照（tools/eval/baseline.json），快照不同时显式告警，
+# 避免把现场重新拉取语料造成的排序漂移误判为引擎回归。
+BASELINE="$ROOT/tools/eval/baseline.json"
+if [ -s "$ROOT/data/lexicon.bin" ] && [ -f "$BASELINE" ]; then
+    lex_sha="$(sha256sum "$ROOT/data/lexicon.bin" | awk '{print $1}')"
+    base_sha="$(python3 - "$BASELINE" <<'PY'
+import json, sys
+try:
+    print(json.load(open(sys.argv[1], encoding="utf-8")).get("lexicon_sha256", ""))
+except Exception:
+    print("")
+PY
+)"
+    summary "lexicon_sha256=$lex_sha"
+    if [ -n "$base_sha" ] && [ "$base_sha" != "$lex_sha" ]; then
+        echo "WARN: 词库快照与评测基线不同（当前 ${lex_sha:0:12}… ≠ 基线 ${base_sha:0:12}…）"
+        echo "      可能因现场重新拉取语料/重建词库（scripts/fetch-corpus.sh）；请先核对差异再判断是否是引擎回归。"
+        summary "lexicon_snapshot=mismatch"
+    else
+        summary "lexicon_snapshot=match"
+    fi
+fi
+
 echo "== [1/6] cargo test --workspace --release =="
 PATH="$HOME/.cargo/bin:$PATH" cargo test --workspace --release > "$OUT/cargo-test.txt" 2>&1
 if [ $? -ne 0 ]; then
@@ -65,11 +90,12 @@ if [ -z "$eval_ok" ]; then
     fail=1
 elif [ "$eval_ok" -lt "$EVAL_MIN" ]; then
     echo "FAIL: 评测 $eval_ok/$eval_total < 基线 $EVAL_MIN"
-    grep "^X " "$OUT/eval.txt" | head -10
+    grep "^X " "$OUT/eval.txt" >> "$FAIL" || true
+    grep "^X " "$OUT/eval.txt" | head -20
     summary "eval=${eval_ok}/${eval_total}(below_min_${EVAL_MIN})"
     fail=1
 else
-    echo "OK: 评测 $eval_ok/$eval_total（基线 $EVAL_MIN，不退）"
+    echo "OK: 评测 $eval_ok/${eval_total}（基线 ${EVAL_MIN}，不退）"
     summary "eval=${eval_ok}/${eval_total}"
 fi
 
@@ -81,12 +107,14 @@ if [ "$RUN_E2E" = 1 ]; then
     e2e_pass=$(echo "$e2e_line" | sed -n 's/.*结果: \([0-9]*\) 通过.*/\1/p')
     e2e_fail=$(echo "$e2e_line" | sed -n 's/.*通过, \([0-9]*\) 失败.*/\1/p')
     if [ $e2e_rc -ne 0 ] || [ -z "$e2e_pass" ] || [ "$e2e_fail" != 0 ] || [ "$e2e_pass" -lt "$E2E_MIN" ]; then
-        echo "FAIL: e2e rc=$e2e_rc pass=${e2e_pass:-?} fail=${e2e_fail:-?}（下限 $E2E_MIN）"
+        echo "FAIL: e2e rc=$e2e_rc pass=${e2e_pass:-?} fail=${e2e_fail:-?}（下限 ${E2E_MIN}）"
+        { echo "== e2e 失败用例"; grep -E '^  ✗' "$OUT/e2e.txt" || true; } >> "$FAIL"
+        grep -E '^  ✗' "$OUT/e2e.txt" | head -20
         tail -15 "$OUT/e2e.txt"
         summary "e2e=FAIL(pass=${e2e_pass:-?},fail=${e2e_fail:-?},min=${E2E_MIN})"
         fail=1
     else
-        echo "OK: e2e $e2e_pass 通过 / $e2e_fail 失败（下限 $E2E_MIN）"
+        echo "OK: e2e $e2e_pass 通过 / $e2e_fail 失败（下限 ${E2E_MIN}）"
         summary "e2e=${e2e_pass}/${e2e_fail}"
     fi
 else
@@ -121,15 +149,16 @@ else
     summary "addon_audit=ok"
 fi
 
-echo "== [6/6] 版本扩展测试（scripts/v02-*-test.sh、scripts/v03-*-test.sh）=="
+echo "== [6/6] 版本扩展测试（scripts/v02-*-test.sh、scripts/v03-*-test.sh、scripts/v04-*-test.sh）=="
 shopt -s nullglob
-EXTRA_TESTS=("$ROOT"/scripts/v02-*-test.sh "$ROOT"/scripts/v03-*-test.sh)
+EXTRA_TESTS=("$ROOT"/scripts/v02-*-test.sh "$ROOT"/scripts/v03-*-test.sh "$ROOT"/scripts/v04-*-test.sh)
 shopt -u nullglob
 v02_count=0
 v03_count=0
+v04_count=0
 v02_failed=0
 if [ ${#EXTRA_TESTS[@]} -eq 0 ]; then
-    echo "SKIP: 暂无版本扩展测试脚本（新增 scripts/v02-*-test.sh / v03-*-test.sh 后自动纳入）"
+    echo "SKIP: 暂无版本扩展测试脚本（新增 scripts/v02-*-test.sh / v03-*-test.sh / v04-*-test.sh 后自动纳入）"
 else
     v02_skipped=""
     for t in "${EXTRA_TESTS[@]}"; do
@@ -137,19 +166,21 @@ else
         case "$name" in
             v02-*) v02_count=$((v02_count + 1)) ;;
             v03-*) v03_count=$((v03_count + 1)) ;;
+            v04-*) v04_count=$((v04_count + 1)) ;;
         esac
         log="$OUT/${name}.txt"
         if timeout 300 bash "$t" > "$log" 2>&1; then
-            echo "OK: $name（$(tail -1 "$log" | cut -c1-80)）"
+            echo "OK: ${name}（$(tail -1 "$log" | cut -c1-80)）"
             # VR-06：脚本缺依赖时会打印 SKIP 并以 0 退出，必须显式暴露，避免误以为真实验证通过
             if grep -qE '^SKIP:|（跳过）' "$log"; then
                 reason="$(grep -E '^SKIP:|（跳过）' "$log" | head -1 | cut -c1-100)"
-                echo "WARN: $name SKIP（$reason）"
+                echo "WARN: $name SKIP（${reason}）"
                 v02_skipped="${v02_skipped:+$v02_skipped,}$name"
             fi
         else
             echo "FAIL: $name"
             tail -8 "$log" | sed 's/^/    /'
+            { echo "== 脚本 $name 失败（完整日志 ${log}）"; tail -40 "$log" || true; } >> "$FAIL"
             v02_failed=$((v02_failed + 1))
             fail=1
         fi
@@ -157,6 +188,7 @@ else
 fi
 summary "v02_extra_scripts=${v02_count}"
 summary "v03_extra_scripts=${v03_count}"
+summary "v04_extra_scripts=${v04_count}"
 [ "$v02_failed" != 0 ] && summary "extra_failed=${v02_failed}"
 [ -n "${v02_skipped:-}" ] && summary "skipped=${v02_skipped}"
 
@@ -194,7 +226,7 @@ if [ "$RUN_BENCH" = 1 ]; then
             summary "bench=fail"
             fail=1
         else
-            echo "WARN: 性能超基线:$over（默认仅告警；加 --strict-bench 或 RSTYPE_STRICT_BENCH=1 直接判定失败）"
+            echo "WARN: 性能超基线:${over}（默认仅告警；加 --strict-bench 或 RSTYPE_STRICT_BENCH=1 直接判定失败）"
             summary "bench=warn"
         fi
     fi
@@ -208,5 +240,7 @@ if [ "$fail" = 0 ]; then
     echo "== 门禁通过 =="
 else
     echo "== 门禁失败 =="
+    echo "== 失败明细（${FAIL}）=="
+    cat "$FAIL"
 fi
 exit "$fail"

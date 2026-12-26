@@ -18,3 +18,4 @@
 | `Conway-ranking-CC0-1.0.txt` | Conway 常用度排名（CC0-1.0） |
 | `hanzi_chaizi-Apache-2.0.txt` | hanzi_chaizi 拆字数据（Apache-2.0） |
 | `libjson-c-Expat.txt` | 随包 libjson-c.so.4（仅 V10 构建的 fcitx5 需要时内置；Expat/MIT 风格许可） |
+| `fcitx5-qt-BSD-3-Clause.txt` | fcitx5-qt 5.1.12 Qt5 platforminputcontext 插件（BSD-3-Clause；随包内置，见 `scripts/build-fcitx5-qt5.sh`） |

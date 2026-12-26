@@ -154,6 +154,8 @@ struct WordMatch {
     breaks: Vec<usize>,
     /// 覆盖输入的全部音节且每个 token 都是完整音节（没有简拼/半成品）。
     all_full: bool,
+    /// 该匹配已计入的用户学习加成（按读音权重缩放后），模糊音/内部路径扣回时按同值扣。
+    user_boost: f64,
 }
 
 /// 一次解码的结果。
@@ -247,6 +249,44 @@ fn pinyin_prefix_cover(s: &str) -> bool {
 /// - 整个输入本身是英文词时不切（hello 保持英文整词）；
 /// - 前缀必须是完整拼音音节；后缀不能是完整拼音；
 /// - 后缀是词库里的英文词，或前缀至少 2 个音节（允许 vscode 这类未收录的英文词）。
+/// norm 能否切成「若干完整音节 + 末尾声母/半成品前缀」并命中词库中的某个词条
+/// （如 meiwent = mei'wen't 命中「没问题」mei'wen'ti）。用于区分「中文还没打完」
+/// 与真正的「拼音 + 英文词」混输（如 fasongemail 的 emai'l 在词库无对应词）。
+fn partial_tail_hits_word(lex: &Lexicon, norm: &str) -> bool {
+    fn dfs(lex: &Lexicon, norm: &str, pos: usize, node: u32) -> bool {
+        if pos == norm.len() {
+            return false;
+        }
+        for t in tokens_at(norm, pos, norm.len(), None) {
+            match t.kind {
+                TokenKind::Full(id) => {
+                    let Some(child) = lex.child_exact(node, id) else { continue };
+                    if t.end == norm.len() {
+                        if lex.node_entry_count(child) > 0 {
+                            return true;
+                        }
+                    } else if dfs(lex, norm, t.end, child) {
+                        return true;
+                    }
+                }
+                TokenKind::Prefix(ref p) => {
+                    if t.end == norm.len()
+                        && lex
+                            .children_with_prefix(node, p)
+                            .iter()
+                            .any(|(_, child)| lex.node_entry_count(*child) > 0)
+                    {
+                        return true;
+                    }
+                }
+                TokenKind::Fuzzy(_) => {}
+            }
+        }
+        false
+    }
+    dfs(lex, norm, 0, lex.root())
+}
+
 fn mixed_split<'a>(norm: &'a str, lex: &Lexicon) -> Option<(&'a str, &'a str)> {
     if lex.en_exact(norm).is_some() {
         return None;
@@ -278,6 +318,11 @@ fn mixed_split<'a>(norm: &'a str, lex: &Lexicon) -> Option<(&'a str, &'a str)> {
             // 两字母英文词（is/it/in…）不能抢走拼音候选（否则出「哈is/咯is」）；
             // log 等 3 字母词仍按英文后缀混合（chakanlog → 查看log）。
             if suffix.len() <= 2 && has_partial_tail(norm) {
+                continue;
+            }
+            // 整串是「完整音节 + 末尾简拼/半成品」且能在词库命中中文词（如 meiwent = mei'wen't → 没问题）
+            // 时优先按中文未打完处理，不把末尾恰为英文词的后缀当混输（否则会丢掉整句中文候选）。
+            if has_partial_tail(norm) && partial_tail_hits_word(lex, norm) {
                 continue;
             }
             return Some((prefix, suffix));
@@ -494,6 +539,26 @@ pub struct Engine {
     devlog_password: bool,
     /// 最近一次上屏的开发者日志记录（由 FFI 取出写入文件；关闭或密码框时为 None）。
     last_devlog: Option<DevlogRecord>,
+    /// v0.4 互译模式（「译」）：输入的原文先攒在这里不上屏，停顿后由 FFI 异步翻译。
+    translate_mode: bool,
+    /// 攒着的原文（已选中文/符号等；不含尚未选词的拼音）。
+    translate_source: String,
+    /// 当前展示的译文（新原文等待译文期间保留上一句，避免闪烁）。
+    translate_shown: String,
+    /// 当前展示的译文对应的原文。
+    translate_shown_for: String,
+    /// 最近一次翻译错误（显示在候选条下方，回车重试）。
+    translate_error: String,
+    /// 原文版本号（每次原文变化/清空递增，用于丢弃过期异步结果）。
+    translate_version: u64,
+    /// 已发出请求的原文版本号（避免同一原文重复请求；出错后可重试）。
+    translate_requested_version: Option<u64>,
+    /// 停顿后触发翻译的时间点（句末标点立即）。
+    translate_due_at: Option<std::time::Instant>,
+    /// 按过回车/空格但译文未就绪：译好后自动上屏。
+    translate_auto_commit: bool,
+    /// 互译「译」模式：外文直录（Tab 切换；直接键入外文，不经过拼音选词）。
+    translate_foreign: bool,
 }
 
 /// N-06 上屏瞬间的快照（在状态清空前采集，避免后续清空组合导致数据丢失）。
@@ -694,6 +759,16 @@ impl Engine {
             devlog_app: String::new(),
             devlog_password: false,
             last_devlog: None,
+            translate_mode: false,
+            translate_source: String::new(),
+            translate_shown: String::new(),
+            translate_shown_for: String::new(),
+            translate_error: String::new(),
+            translate_version: 0,
+            translate_requested_version: None,
+            translate_due_at: None,
+            translate_auto_commit: false,
+            translate_foreign: false,
         }
     }
 
@@ -884,7 +959,9 @@ impl Engine {
 
     /// R-32：当前输入是否处于 v 工具栏/计算器模式（方案下仅大写 `V` 前缀算）。
     fn v_prefix(&self) -> bool {
-        self.input.starts_with('v') && (self.scheme.is_none() || self.v_prefix_active)
+        !self.translate_mode
+            && self.input.starts_with('v')
+            && (self.scheme.is_none() || self.v_prefix_active)
     }
 
     /// R-32/WP-08：当前输入归一化后的拼音文本（双拼转换；码表临时拼音去掉前导 z）。
@@ -1036,6 +1113,345 @@ impl Engine {
     fn replace_input(&mut self, input: String) {
         self.input = input;
         self.input_cursor = self.input.len();
+    }
+
+    // -----------------------------------------------------------------------
+    // v0.4 互译（输入框/候选条内联「译」模式）
+    // -----------------------------------------------------------------------
+
+    /// 是否处于互译「译」模式。
+    pub fn translate_active(&self) -> bool {
+        self.translate_mode
+    }
+
+    /// 当前攒着的原文（不含尚未选词的拼音）。
+    pub fn translate_source(&self) -> &str {
+        &self.translate_source
+    }
+
+    /// 当前展示的译文（客户端内联预编辑/候选窗下方显示）。
+    pub fn translate_shown(&self) -> &str {
+        &self.translate_shown
+    }
+
+    /// 互译方向标签（候选窗上方）。
+    pub fn translate_title(&self) -> String {
+        if self.translate_foreign && self.translate_source.is_empty() {
+            return "外文→中 互译：".to_string();
+        }
+        let cjk = self.translate_source.chars().any(is_han) || self.translate_source.is_empty();
+        if cjk {
+            "中→英 互译：".to_string()
+        } else {
+            "英→中 互译：".to_string()
+        }
+    }
+
+    /// 互译「译」模式是否处于外文直录状态（直接键入外文，译成中文）。
+    pub fn translate_foreign_active(&self) -> bool {
+        self.translate_foreign
+    }
+
+    /// 在「译」模式内切换 拼音选词 ↔ 外文直录（无拼音输入时由适配层 Tab 触发）。
+    pub fn translate_toggle_foreign(&mut self) -> Action {
+        if !self.translate_mode {
+            return Action::NotHandled;
+        }
+        self.translate_foreign = !self.translate_foreign;
+        self.clear_state();
+        self.candidates.clear();
+        self.breaks.clear();
+        Action::Update
+    }
+
+    fn translate_is_fresh_done(&self) -> bool {
+        !self.translate_source.is_empty()
+            && !self.translate_shown.is_empty()
+            && self.translate_shown_for == self.translate_source
+            && self.translate_error.is_empty()
+    }
+
+    /// 进入「译」模式：清空普通拼音组合与互译缓冲。
+    pub fn translate_enter(&mut self) -> Action {
+        if self.translate_mode {
+            return Action::Update;
+        }
+        self.clear_state();
+        self.candidates.clear();
+        self.breaks.clear();
+        self.translate_mode = true;
+        self.translate_source.clear();
+        self.translate_shown.clear();
+        self.translate_shown_for.clear();
+        self.translate_error.clear();
+        self.translate_due_at = None;
+        self.translate_auto_commit = false;
+        self.translate_foreign = false;
+        self.translate_version = self.translate_version.wrapping_add(1);
+        self.translate_requested_version = None;
+        Action::Update
+    }
+
+    /// 退出「译」模式：有原文则原文原样上屏（离开时的默认行为）。
+    pub fn translate_leave(&mut self) -> Action {
+        if !self.translate_mode {
+            return Action::NotHandled;
+        }
+        let source = std::mem::take(&mut self.translate_source);
+        self.translate_mode = false;
+        self.clear_state();
+        self.candidates.clear();
+        self.breaks.clear();
+        self.translate_shown.clear();
+        self.translate_shown_for.clear();
+        self.translate_error.clear();
+        self.translate_due_at = None;
+        self.translate_auto_commit = false;
+        self.translate_foreign = false;
+        self.translate_version = self.translate_version.wrapping_add(1);
+        self.translate_requested_version = None;
+        if source.is_empty() {
+            Action::Update
+        } else {
+            Action::Commit(source)
+        }
+    }
+
+    /// 丢弃「译」模式（失焦/重置/重载配置时；不上屏原文）。
+    pub fn translate_abort(&mut self) -> Action {
+        if !self.translate_mode && self.translate_source.is_empty() && self.translate_shown.is_empty() {
+            return Action::NotHandled;
+        }
+        self.translate_mode = false;
+        self.clear_state();
+        self.candidates.clear();
+        self.breaks.clear();
+        self.translate_source.clear();
+        self.translate_shown.clear();
+        self.translate_shown_for.clear();
+        self.translate_error.clear();
+        self.translate_due_at = None;
+        self.translate_auto_commit = false;
+        self.translate_foreign = false;
+        self.translate_version = self.translate_version.wrapping_add(1);
+        self.translate_requested_version = None;
+        Action::Update
+    }
+
+    fn translate_source_changed(&mut self, sentence_end: bool) {
+        self.translate_version = self.translate_version.wrapping_add(1);
+        self.translate_requested_version = None;
+        self.translate_error.clear();
+        self.translate_auto_commit = false;
+        if self.translate_source.is_empty() {
+            self.translate_shown.clear();
+            self.translate_shown_for.clear();
+            self.translate_due_at = None;
+        } else {
+            let delay = if sentence_end { 0 } else { 500 };
+            self.translate_due_at = Some(
+                std::time::Instant::now() + std::time::Duration::from_millis(delay),
+            );
+        }
+    }
+
+    fn sentence_end_text(text: &str) -> bool {
+        text.chars()
+            .last()
+            .map(|c| matches!(c, '。' | '！' | '？' | '!' | '?' | '.' | '…' | '\n'))
+            .unwrap_or(false)
+    }
+
+    /// 互译时把一段已生成文本攒进原文（候选选择/标点/直出文本统一走这里），不上屏。
+    pub fn translate_emit(&mut self, text: &str) -> Action {
+        if !self.translate_mode || text.is_empty() {
+            return Action::NotHandled;
+        }
+        let sentence_end = Self::sentence_end_text(text);
+        self.translate_source.push_str(text);
+        self.translate_source_changed(sentence_end);
+        Action::Update
+    }
+
+    /// 定时轮询用：到达停顿时间且原文版本尚未请求时，返回 (版本, 原文)。
+    pub fn translate_take_request(&mut self) -> Option<(u64, String)> {
+        if !self.translate_mode || self.translate_source.is_empty() {
+            return None;
+        }
+        if self.translate_requested_version == Some(self.translate_version) {
+            return None;
+        }
+        let Some(due) = self.translate_due_at else {
+            return None;
+        };
+        if std::time::Instant::now() < due {
+            return None;
+        }
+        self.translate_due_at = None;
+        self.translate_requested_version = Some(self.translate_version);
+        Some((self.translate_version, self.translate_source.clone()))
+    }
+
+    /// 应用异步翻译结果；过期版本忽略。返回提交/刷新动作。
+    pub fn translate_apply_result(&mut self, version: u64, result: Result<String, String>) -> Action {
+        if !self.translate_mode || version != self.translate_version || self.translate_source.is_empty() {
+            return Action::NotHandled;
+        }
+        self.translate_due_at = None;
+        match result {
+            Ok(text) => {
+                let trimmed = text.trim().to_string();
+                if trimmed.is_empty() {
+                    self.translate_error = "接口返回空内容".to_string();
+                    self.translate_shown.clear();
+                    self.translate_shown_for.clear();
+                    self.translate_auto_commit = false;
+                    self.translate_requested_version = None;
+                    return Action::Update;
+                }
+                self.translate_error.clear();
+                self.translate_shown = trimmed;
+                self.translate_shown_for = self.translate_source.clone();
+                if self.translate_auto_commit {
+                    let commit = std::mem::take(&mut self.translate_shown);
+                    self.translate_shown_for.clear();
+                    self.translate_source.clear();
+                    self.translate_auto_commit = false;
+                    self.translate_due_at = None;
+                    self.translate_version = self.translate_version.wrapping_add(1);
+                    self.translate_requested_version = None;
+                    return Action::Commit(commit);
+                }
+                Action::Update
+            }
+            Err(err) => {
+                self.translate_error = err.chars().take(200).collect();
+                self.translate_shown.clear();
+                self.translate_shown_for.clear();
+                self.translate_auto_commit = false;
+                self.translate_due_at = None;
+                self.translate_requested_version = None;
+                Action::Update
+            }
+        }
+    }
+
+    /// 回车/空格：译文已就绪则上屏译文（保留在「译」模式继续下一句）；
+    /// 未就绪则先发/等请求，好了自动上屏；出错时按回车立即重试。
+    pub fn translate_confirm(&mut self) -> Action {
+        if !self.translate_mode || self.translate_source.is_empty() {
+            return Action::NotHandled;
+        }
+        if self.translate_is_fresh_done() {
+            let text = std::mem::take(&mut self.translate_shown);
+            self.translate_shown_for.clear();
+            self.translate_source.clear();
+            self.translate_error.clear();
+            self.translate_due_at = None;
+            self.translate_auto_commit = false;
+            self.translate_version = self.translate_version.wrapping_add(1);
+            self.translate_requested_version = None;
+            Action::Commit(text)
+        } else {
+            self.translate_auto_commit = true;
+            self.translate_due_at = Some(std::time::Instant::now());
+            self.translate_requested_version = None;
+            Action::Update
+        }
+    }
+
+    /// Shift+回车 / 离开「译」：上屏原文并退出「译」模式。
+    pub fn translate_confirm_original(&mut self) -> Action {
+        if !self.translate_mode {
+            return Action::NotHandled;
+        }
+        if self.translate_source.is_empty() {
+            return self.translate_leave();
+        }
+        let source = std::mem::take(&mut self.translate_source);
+        self.translate_mode = false;
+        self.clear_state();
+        self.candidates.clear();
+        self.breaks.clear();
+        self.translate_shown.clear();
+        self.translate_shown_for.clear();
+        self.translate_error.clear();
+        self.translate_due_at = None;
+        self.translate_auto_commit = false;
+        self.translate_foreign = false;
+        self.translate_version = self.translate_version.wrapping_add(1);
+        self.translate_requested_version = None;
+        Action::Commit(source)
+    }
+
+    /// 「译」里的 Esc：有拼音先清拼音；否则清原文/译文/错误；已经为空再退出「译」。
+    pub fn translate_escape(&mut self) -> Action {
+        if !self.translate_mode {
+            return Action::NotHandled;
+        }
+        if !self.input.is_empty() {
+            self.clear_state();
+            self.candidates.clear();
+            self.breaks.clear();
+            return Action::Update;
+        }
+        if !self.translate_source.is_empty()
+            || !self.translate_shown.is_empty()
+            || !self.translate_error.is_empty()
+        {
+            self.translate_source.clear();
+            self.translate_shown.clear();
+            self.translate_shown_for.clear();
+            self.translate_error.clear();
+            self.translate_due_at = None;
+            self.translate_auto_commit = false;
+            self.translate_version = self.translate_version.wrapping_add(1);
+            self.translate_requested_version = None;
+            return Action::Update;
+        }
+        self.translate_abort()
+    }
+
+    /// 「译」里无拼音时的退格：删除原文最后一个字符并重新计时翻译。
+    pub fn translate_backspace(&mut self) -> Action {
+        if !self.translate_mode || self.translate_source.is_empty() {
+            return Action::NotHandled;
+        }
+        self.translate_source.pop();
+        self.translate_source_changed(false);
+        Action::Update
+    }
+
+    /// 候选窗下方状态/操作提示（互译时由 hint_text 返回）。
+    fn translate_status_text(&self) -> String {
+        if !self.translate_error.is_empty() {
+            return format!("翻译失败：{}（回车重试）", self.translate_error);
+        }
+        if self.translate_source.is_empty() {
+            if self.input.is_empty() {
+                if self.translate_foreign {
+                    return "外文直录：直接输入外文，停顿后译成中文\n回车 上屏译文 · Shift+回车 上屏原文 · Tab 切回拼音 · Esc 清空"
+                        .to_string();
+                }
+                return "照常输入中文，停顿后自动翻译\n回车/空格上屏译文 · Shift+回车 上屏原文 · Tab 外文直录 · Esc 清空"
+                    .to_string();
+            }
+            return String::new();
+        }
+        if self.translate_auto_commit {
+            return "翻译中…好了就上屏".to_string();
+        }
+        if self.translate_is_fresh_done() {
+            if self.input.is_empty() {
+                if self.translate_foreign {
+                    return "回车 上屏译文 · Shift+回车 上屏原文 · Tab 切回拼音 · Esc 清空"
+                        .to_string();
+                }
+                return "回车上屏 · Shift+回车上屏原文 · Esc 清空".to_string();
+            }
+            return String::new();
+        }
+        "翻译中…".to_string()
     }
 
     pub fn input(&self) -> &str {
@@ -1248,6 +1664,20 @@ impl Engine {
     }
 
     fn preedit_with_cursor(&self) -> (String, usize) {
+        if self.translate_mode {
+            // 互译：候选窗顶部/原文框显示攒着的原文 + 当前未选词的拼音；译文走客户端预编辑
+            let mut out = self.translate_source.clone();
+            if !self.input.is_empty() {
+                let (tail, _) = self.normal_preedit_with_cursor();
+                out.push_str(&tail);
+            }
+            let cur = out.len();
+            return (out, cur);
+        }
+        self.normal_preedit_with_cursor()
+    }
+
+    fn normal_preedit_with_cursor(&self) -> (String, usize) {
         if self.input.is_empty() {
             return (String::new(), 0);
         }
@@ -1657,6 +2087,10 @@ impl Engine {
 
     /// auxDown 提示框文字（计算器使用说明 / 空面板提示 / u 模式简短用法）；无提示返回 None。
     pub fn hint_text(&self) -> Option<String> {
+        if self.translate_mode {
+            let st = self.translate_status_text();
+            return if st.is_empty() { None } else { Some(st) };
+        }
         if self.umode_active {
             if self.candidates.is_empty() {
                 if self.input.len() <= 1 {
@@ -1742,6 +2176,9 @@ impl Engine {
             return Action::Update;
         }
         if self.input.is_empty() {
+            if self.translate_mode {
+                return self.translate_backspace();
+            }
             return Action::NotHandled;
         }
         self.clamp_input_cursor();
@@ -1777,6 +2214,9 @@ impl Engine {
 
     /// 上屏当前选中的候选（空格）。
     pub fn commit_current(&mut self) -> Action {
+        if self.translate_mode && self.input.is_empty() {
+            return self.translate_confirm();
+        }
         // u 模式无候选时（仅触发字母 u / 部件拼音未完成），空格原样上屏输入的字母
         if self.umode_active && self.candidates.is_empty() {
             return self.commit_raw();
@@ -1853,6 +2293,45 @@ impl Engine {
     /// 提交一个候选：整句/完整词清空组合；只覆盖输入前缀的词/单字（如 juzhongdakai 选「居中」）
     /// 上屏后把剩余拼音（dakai）留在组合里继续选词（长句分段上屏基础行为）。
     fn finish_candidate(&mut self, c: Candidate, selected: usize) -> Action {
+        if self.translate_mode {
+            // 「译」模式：选中的中文/符号攒进原文，不上屏、不学习、不影响上文。
+            let piece = self.output_text(&c.text);
+            let norm = self.norm_simple();
+            if c.consumed > 0 && c.consumed < norm.len() {
+                let rest = if let Some(sp) = self.mapping_scheme() {
+                    let conv = sp.convert(&self.input);
+                    let raw_off = conv
+                        .boundaries
+                        .iter()
+                        .zip(conv.raw_bounds.iter())
+                        .find(|(&b, _)| b >= c.consumed)
+                        .map(|(_, &r)| r)
+                        .unwrap_or(self.input.len());
+                    self.input[raw_off.min(self.input.len())..].trim_start_matches('\'').to_string()
+                } else if self.codetable().is_some() && self.input.starts_with('z') {
+                    format!("z{}", &norm[c.consumed..])
+                } else {
+                    norm[c.consumed..].to_string()
+                };
+                self.candidates.clear();
+                self.breaks.clear();
+                self.cursor = 0;
+                self.page = 0;
+                self.expanded = false;
+                self.normal_pages.clear();
+                self.grid_spans.clear();
+                self.grid_pages.clear();
+                self.replace_input(rest);
+                self.recompute();
+            } else {
+                self.clear_state();
+            }
+            let sentence_end = Self::sentence_end_text(&piece);
+            self.translate_source.push_str(&piece);
+            self.translate_source_changed(sentence_end);
+            let _ = selected;
+            return Action::Update;
+        }
         let devlog_snap = self.devlog_snapshot();
         let norm = self.norm_simple();
         // u 模式 / v 模式 / 码表型方案（五笔等）的查询串不是拼音学习输入：
@@ -1946,6 +2425,18 @@ impl Engine {
             // 原样上屏保留用户输入的大小写（Shift 混写英文词如 RsType），去掉隔音符
             self.input.chars().filter(|c| c.is_ascii_alphabetic()).collect()
         };
+        if self.translate_mode {
+            // 「译」模式里回车把当前拼音原样并入原文（不上屏），等译文就绪后由回车/空格上屏译文。
+            self.clear_state();
+            self.candidates.clear();
+            self.breaks.clear();
+            if !text.is_empty() {
+                let sentence_end = Self::sentence_end_text(&text);
+                self.translate_source.push_str(&text);
+                self.translate_source_changed(sentence_end);
+            }
+            return Action::Update;
+        }
         // 中文模式回车原样上屏的英文词：非拼音串且词库未收录时按两次确认学习为英文自造词，
         // 后续输入时作为候选推荐（不改变本次上屏结果）。
         if self.options.user_learning
@@ -1975,6 +2466,9 @@ impl Engine {
 
     /// Esc：清空组合。
     pub fn cancel(&mut self) -> Action {
+        if self.translate_mode {
+            return self.translate_escape();
+        }
         if self.assoc_active {
             self.assoc_active = false;
             self.candidates.clear();
@@ -3131,9 +3625,12 @@ impl Engine {
                 if w <= 0.0 || word.chars().count() < 2 {
                     continue;
                 }
+                // 输入本身已能完整切成拼音音节时，不再把多音节学习词按声母缩写匹配：
+                // 如 he（完整音节）不应因 huang+e 的歧义缩写匹配出「换个」。
+                let norm_is_full = full_pinyin_syllables(&norm).is_some();
                 let (score_base, exact) = if py == norm {
                     (20.0, true)
-                } else if initials_match(py, &norm) {
+                } else if !norm_is_full && initials_match(py, &norm) {
                     (11.0, false)
                 } else {
                     continue;
@@ -3410,7 +3907,8 @@ impl Engine {
             for s in decoded.sentences {
                 let mut score = s.score;
                 // 之前选过的整句优先（用户习惯）。
-                if self.options.user_learning {
+                // 单字整句的加成已按读音权重在 base_score 内缩放计入，这里不重复加。
+                if self.options.user_learning && s.text.chars().count() > 1 {
                     score += self.user.boost(&s.text, self.options.user_boost);
                 }
                 merged.push((s.text, score, s.words, s.end));
@@ -3467,7 +3965,10 @@ impl Engine {
         // （表现：nihao 只剩 9 个候选）。
         let raw_score = |c: &Candidate| -> f64 {
             let mut s = c.score;
-            if self.options.user_learning && matches!(c.kind, CandidateKind::Word | CandidateKind::Char) {
+            if self.options.user_learning
+                && matches!(c.kind, CandidateKind::Word | CandidateKind::Char)
+                && c.text.chars().count() > 1
+            {
                 s -= self.user.boost(&c.text, self.options.user_boost);
             }
             s
@@ -3796,11 +4297,21 @@ impl Engine {
         self.lexicon.bigram_bonus(&self.prev_word, text) + bos * CONTEXT_BOS_WEIGHT
     }
 
+    /// 用户学习加成（单字按该字在当前读音节点的权重占比缩放）。
+    fn user_boost_scaled(&self, text: &str, weight: u32) -> f64 {
+        if !self.options.user_learning {
+            return 0.0;
+        }
+        let b = self.user.boost(text, self.options.user_boost);
+        if b == 0.0 {
+            return 0.0;
+        }
+        b * self.lexicon.char_boost_scale(text, weight)
+    }
+
     fn base_score(&self, e: &Entry, text: &str, full_input: bool) -> f64 {
         let mut s = (e.weight as f64 + 1.0).ln() - LN_TOTAL;
-        if self.options.user_learning {
-            s += self.user.boost(text, self.options.user_boost);
-        }
+        s += self.user_boost_scaled(text, e.weight);
         if full_input {
             s += EXACT_WORD_BONUS;
         }
@@ -3892,7 +4403,7 @@ impl Engine {
                     let single_char = m.text.chars().count() <= 1;
                     let whole_input = m.end == n && st.path.is_none();
                     let mut add = if single_char && !whole_input && self.options.user_learning {
-                        m.score - self.user.boost(&m.text, self.options.user_boost)
+                        m.score - m.user_boost
                     } else {
                         m.score
                     };
@@ -4039,11 +4550,12 @@ impl Engine {
                     let e = self.lexicon.node_entry(node, ei);
                     let text = self.lexicon.entry_text(e);
                     let half_char = !last_is_full && text.chars().count() <= 1;
+                    let ub = self.user_boost_scaled(text, e.weight);
                     let mut score = self.base_score(&e, text, false);
                     // 模糊音匹配不叠加用户学习加成：否则曾误选过的模糊候选（如 直接/zhijie）
                     // 会靠学习加分长期压过精确拼音的候选（字节/zijie），即使增加模糊扣分也救不回来。
                     if fuzzy_pen > 0.0 && self.options.user_learning {
-                        score -= self.user.boost(text, self.options.user_boost);
+                        score -= ub;
                     }
                     let score = score
                         - PREFIX_PENALTY * prefix_n as f64
@@ -4061,6 +4573,7 @@ impl Engine {
                                     text: Rc::from(text),
                                     breaks: brk.clone(),
                                     all_full,
+                                    user_boost: ub,
                                 },
                             );
                         }
@@ -7011,4 +7524,198 @@ mod tests {
         assert_eq!(top(&e)[0], "你好");
         assert_eq!(e.preedit(), "ni'hao");
     }
+    #[test]
+    fn translate_foreign_mode_toggles_title_and_emits() {
+        let mut e = test_engine();
+        assert_eq!(e.translate_enter(), Action::Update);
+        assert!(!e.translate_foreign_active());
+        assert_eq!(e.translate_title(), "中→英 互译：");
+        assert!(e.hint_text().unwrap_or_default().contains("Tab 外文直录"));
+        // Tab 切到外文直录：标题/提示切换，直接攒外文原文并触发翻译
+        assert_eq!(e.translate_toggle_foreign(), Action::Update);
+        assert!(e.translate_foreign_active());
+        assert_eq!(e.translate_title(), "外文→中 互译：");
+        let hint = e.hint_text().unwrap_or_default();
+        assert!(hint.contains("外文直录") && hint.contains("Tab 切回拼音"), "{hint}");
+        assert_eq!(e.translate_emit("Hello world."), Action::Update);
+        assert_eq!(e.translate_source(), "Hello world.");
+        assert_eq!(e.translate_title(), "英→中 互译：");
+        let (v, src) = e.translate_take_request().expect("句末标点应立即请求");
+        assert_eq!(src, "Hello world.");
+        assert_eq!(e.translate_apply_result(v, Ok("你好世界。".into())), Action::Update);
+        assert_eq!(e.translate_shown(), "你好世界。");
+        let hint_done = e.hint_text().unwrap_or_default();
+        assert!(hint_done.contains("上屏译文") && hint_done.contains("Tab 切回拼音"), "{hint_done}");
+        // 切回拼音模式后回车提交译文
+        assert_eq!(e.translate_toggle_foreign(), Action::Update);
+        assert!(!e.translate_foreign_active());
+        assert_eq!(e.translate_confirm(), Action::Commit("你好世界。".into()));
+        assert!(e.translate_active());
+        // 离开「译」会复位外文直录状态
+        assert_eq!(e.translate_toggle_foreign(), Action::Update);
+        assert!(e.translate_foreign_active());
+        let _ = e.translate_leave();
+        assert!(!e.translate_foreign_active());
+        e.translate_enter();
+        assert!(!e.translate_foreign_active());
+        assert_eq!(e.translate_title(), "中→英 互译：");
+    }
+
+    #[test]
+    fn translate_mode_collects_candidates_and_commits_preview() {
+        let mut e = test_engine();
+        assert_eq!(e.translate_enter(), Action::Update);
+        assert!(e.translate_active());
+        type_str(&mut e, "nihao");
+        assert_eq!(top(&e)[0], "你好");
+        assert_eq!(e.preedit(), "ni'hao");
+        // 选词只攒进原文，不上屏、不学习
+        assert_eq!(e.select(0), Action::Update);
+        assert_eq!(e.translate_source(), "你好");
+        assert_eq!(e.preedit(), "你好");
+        assert!(!e.is_composing());
+        assert!(e.hint_text().unwrap_or_default().contains("翻译中"));
+        // 未到 0.5s 停顿：不请求
+        assert!(e.translate_take_request().is_none());
+        // 句末标点立即请求
+        assert_eq!(e.translate_emit("！"), Action::Update);
+        let (v, src) = e.translate_take_request().expect("句末标点应立即请求");
+        assert_eq!(src, "你好！");
+        // 请求未返回前重复取请求：不重复
+        assert!(e.translate_take_request().is_none());
+        assert_eq!(e.translate_apply_result(v, Ok("Hello!".into())), Action::Update);
+        assert_eq!(e.translate_shown(), "Hello!");
+        assert!(e.hint_text().unwrap_or_default().contains("回车上屏"));
+        // 回车/空格上屏译文，仍留在「译」模式
+        assert_eq!(e.translate_confirm(), Action::Commit("Hello!".into()));
+        assert!(e.translate_active());
+        assert_eq!(e.translate_source(), "");
+        assert_eq!(e.translate_shown(), "");
+    }
+
+    #[test]
+    fn translate_auto_commit_error_retry_original_and_escape() {
+        let mut e = test_engine();
+        e.translate_enter();
+        type_str(&mut e, "nihao");
+        e.select(0);
+        // 回车时译文未就绪：记下自动上屏，发出请求；结果回来后直接提交译文
+        assert_eq!(e.translate_confirm(), Action::Update);
+        let (v, src) = e.translate_take_request().expect("回车应立即请求");
+        assert_eq!(src, "你好");
+        assert_eq!(e.translate_apply_result(v, Ok("Hi".into())), Action::Commit("Hi".into()));
+        assert!(e.translate_active());
+
+        // 失败展示错误，回车重试并在成功后自动上屏
+        type_str(&mut e, "nihao");
+        e.select(0);
+        e.translate_emit("？");
+        let (v2, _) = e.translate_take_request().unwrap();
+        assert_eq!(e.translate_apply_result(v2, Err("网络错误".into())), Action::Update);
+        assert!(e.hint_text().unwrap_or_default().contains("网络错误"));
+        assert_eq!(e.translate_confirm(), Action::Update);
+        let (v3, src3) = e.translate_take_request().expect("错误后回车应重试");
+        assert_eq!(src3, "你好？");
+        assert_eq!(e.translate_apply_result(v3, Ok("Yes?".into())), Action::Commit("Yes?".into()));
+
+        // Shift+回车：原文原样上屏并退出「译」
+        type_str(&mut e, "nihao");
+        e.select(0);
+        assert_eq!(e.translate_confirm_original(), Action::Commit("你好".into()));
+        assert!(!e.translate_active());
+
+        // 离开「译」上屏原文；Esc 先清原文，再退出
+        e.translate_enter();
+        type_str(&mut e, "nihao");
+        e.select(0);
+        e.translate_emit("。");
+        assert_eq!(e.translate_leave(), Action::Commit("你好。".into()));
+        assert!(!e.translate_active());
+        e.translate_enter();
+        type_str(&mut e, "nihao");
+        e.select(0);
+        assert_eq!(e.translate_backspace(), Action::Update);
+        assert_eq!(e.translate_source(), "你");
+        assert_eq!(e.translate_escape(), Action::Update);
+        assert_eq!(e.translate_source(), "");
+        assert!(e.translate_active());
+        assert_eq!(e.translate_escape(), Action::Update);
+        assert!(!e.translate_active());
+    }
+
+    #[test]
+    fn translate_ignores_stale_results_and_raw_enter_goes_to_source() {
+        let mut e = test_engine();
+        e.translate_enter();
+        type_str(&mut e, "nihao");
+        e.select(0);
+        e.translate_emit("。");
+        let (v1, _) = e.translate_take_request().unwrap();
+        // 原文变化后旧版本结果被忽略
+        e.translate_emit("！");
+        assert_eq!(e.translate_apply_result(v1, Ok("old".into())), Action::NotHandled);
+        let (v2, src2) = e.translate_take_request().unwrap();
+        assert_eq!(src2, "你好。！");
+        assert_eq!(e.translate_apply_result(v2, Ok("new".into())), Action::Update);
+        assert_eq!(e.translate_shown(), "new");
+        // 「译」模式里拼音中回车：原始字母进原文，不上屏
+        type_str(&mut e, "ni");
+        assert_eq!(e.commit_raw(), Action::Update);
+        assert_eq!(e.translate_source(), "你好。！ni");
+    }
+
+    #[test]
+    fn full_syllable_input_does_not_use_learned_abbrev() {
+        use crate::lexicon::Builder;
+        let mut b = Builder::new();
+        b.insert("和", &s("he"), 297_978);
+        b.insert("喝", &s("he"), 16_893);
+        b.insert("换", &s("huan"), 27_099);
+        b.insert("个", &s("ge"), 90_000);
+        b.insert("换个", &s("huan ge"), 5_853);
+        let mut e = Engine::new(Arc::new(b.finish()), Options::default());
+        for _ in 0..5 {
+            e.user_mut().record_with_pinyin("换个", "huan ge");
+        }
+        type_str(&mut e, "he");
+        let texts = top(&e);
+        assert_eq!(texts[0], "和", "完整音节输入应优先单字正选: {texts:?}");
+        assert!(!texts.iter().any(|t| t == "换个"), "完整音节输入不应被歧义缩写带走: {texts:?}");
+    }
+
+    #[test]
+    fn polyphonic_user_boost_scales_with_reading_weight() {
+        use crate::lexicon::Builder;
+        let mut b = Builder::new();
+        b.insert("和", &s("he"), 297_978);
+        b.insert("和", &s("huo"), 197);
+        b.insert("或", &s("huo"), 99_188);
+        b.insert("火", &s("huo"), 9_113);
+        let mut e = Engine::new(Arc::new(b.finish()), Options::default());
+        for _ in 0..30 {
+            e.user_mut().record("和");
+        }
+        type_str(&mut e, "huo");
+        let huo_top = top(&e);
+        assert_eq!(huo_top[0], "或", "多音字低频读音不应靠学习加成反超常用字: {huo_top:?}");
+        e.cancel();
+        type_str(&mut e, "he");
+        assert_eq!(e.candidates()[0].text, "和", "主读音仍应享受学习加成: {:?}", top(&e));
+    }
+
+    #[test]
+    fn partial_tail_word_beats_mixed_english_suffix() {
+        use crate::lexicon::Builder;
+        let mut b = Builder::new();
+        b.insert("没", &s("mei"), 196_467);
+        b.insert("问题", &s("wen ti"), 50_000);
+        b.insert("没问题", &s("mei wen ti"), 8_049);
+        b.insert_en("went", 1_000);
+        let mut e = Engine::new(Arc::new(b.finish()), Options::default());
+        type_str(&mut e, "meiwent");
+        let texts = top(&e);
+        assert_eq!(texts[0], "没问题", "中文未打完简拼应优先于拼音+英文混输: {texts:?}");
+        assert!(!texts.iter().any(|t| t == "没went"), "{texts:?}");
+    }
+
 }

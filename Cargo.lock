@@ -3,6 +3,14 @@
 version = 4
 
 [[package]]
+name = "rstype-assist"
+version = "0.3.0"
+dependencies = [
+ "rstype-config",
+ "rstype-core",
+]
+
+[[package]]
 name = "rstype-cli"
 version = "0.3.0"
 dependencies = [
@@ -41,6 +49,8 @@ dependencies = [
 name = "rstype-ffi"
 version = "0.3.0"
 dependencies = [
+ "rstype-assist",
+ "rstype-clipboardd",
  "rstype-config",
  "rstype-core",
  "rstype-platform-x11",

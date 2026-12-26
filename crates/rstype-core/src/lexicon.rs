@@ -164,6 +164,8 @@ pub struct Lexicon {
     path: Option<std::path::PathBuf>,
     /// 常用词缓存（按权重排序，供联想按 bigram 扫描）。
     top_words: OnceLock<Vec<String>>,
+    /// 单字在各读音节点里的最大权重（惰性构建，用于多音字用户学习加成按读音缩放）。
+    char_max_weight: OnceLock<HashMap<char, u32>>,
 }
 
 /// 句首（BOS）的占位词：词对 (BOS, w) 表示 w 出现在句首的概率，
@@ -388,6 +390,7 @@ impl Lexicon {
                             layout,
                             path: Some(path.to_path_buf()),
                             top_words,
+                            char_max_weight: OnceLock::new(),
                         });
                     }
                 }
@@ -403,7 +406,13 @@ impl Lexicon {
 
     fn from_owned_with_path(bytes: Vec<u8>, path: Option<std::path::PathBuf>) -> io::Result<Self> {
         let layout = Layout::parse(&bytes)?;
-        Ok(Self { data: Data::Owned(bytes), layout, path, top_words: OnceLock::new() })
+        Ok(Self {
+            data: Data::Owned(bytes),
+            layout,
+            path,
+            top_words: OnceLock::new(),
+            char_max_weight: OnceLock::new(),
+        })
     }
 
     pub fn from_bytes(data: &[u8]) -> io::Result<Self> {
@@ -792,6 +801,47 @@ impl Lexicon {
     }
 
     /// 供评测/自检用：按精确音节序列查词条（返回 (text, weight)，按权重降序）。
+    fn ensure_char_max_weight(&self) -> &HashMap<char, u32> {
+        self.char_max_weight.get_or_init(|| {
+            let mut map: HashMap<char, u32> = HashMap::new();
+            for node in 0..self.node_count() as u32 {
+                let cnt = self.node_entry_count(node);
+                for i in 0..cnt {
+                    let e = self.node_entry(node, i);
+                    // 单字 UTF-8 长度 2–4 字节，先快速过滤多字词条
+                    if e.text_len < 2 || e.text_len > 4 {
+                        continue;
+                    }
+                    let mut it = self.entry_text(e).chars();
+                    let Some(ch) = it.next() else { continue };
+                    if it.next().is_some() {
+                        continue;
+                    }
+                    let slot = map.entry(ch).or_insert(0);
+                    if e.weight > *slot {
+                        *slot = e.weight;
+                    }
+                }
+            }
+            map
+        })
+    }
+
+    /// 单字用户学习加成的读音缩放：多音字在权重较低的读音节点上只按比例拿一部分加成，
+    /// 避免「和」这类高频字在罕见读音（huo）上靠学习加成压过该读音真正的常用字（或）。
+    /// 非单字或权重未知时返回 1.0（全额）。
+    pub fn char_boost_scale(&self, text: &str, weight: u32) -> f64 {
+        let mut it = text.chars();
+        let Some(ch) = it.next() else { return 1.0 };
+        if it.next().is_some() {
+            return 1.0;
+        }
+        match self.ensure_char_max_weight().get(&ch) {
+            Some(&max) if max > 0 => (weight as f64 / max as f64).clamp(0.0, 1.0),
+            _ => 1.0,
+        }
+    }
+
     pub fn lookup_exact(&self, syllables: &[u16]) -> Vec<(&str, u32)> {
         let mut node = self.root();
         for &s in syllables {

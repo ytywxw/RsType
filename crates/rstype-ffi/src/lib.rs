@@ -12,6 +12,22 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use rstype_config::Config;
+
+fn translate_title_with_config(base: String, cfg: &Config) -> String {
+    let mut title = match cfg.assist_translate_target {
+        rstype_config::TranslateTarget::Auto => base,
+        rstype_config::TranslateTarget::English => "译为英文 互译：".to_string(),
+        rstype_config::TranslateTarget::Chinese => "译为简体中文 互译：".to_string(),
+    };
+    if cfg.assist_translate_formal {
+        if let Some(pos) = title.rfind('：') {
+            title.insert_str(pos, "（正式）");
+        } else {
+            title.push_str("（正式）");
+        }
+    }
+    title
+}
 use rstype_core::lexicon::Lexicon;
 use rstype_core::paths;
 use rstype_core::syllable;
@@ -62,6 +78,209 @@ pub struct RsEngine {
     devlog_enabled: bool,
     devlog_path: PathBuf,
     devlog_password: bool,
+    /// 当前输入框是否密码框（每键由适配层透传；密码框不进入/不保留「译」）。
+    password_box: bool,
+    /// v0.4 互译：候选窗内联视图缓存与异步翻译结果槽。
+    translate_shown_cache: CString,
+    translate_title_cache: CString,
+    translate_slot: Arc<Mutex<TranslateSlot>>,
+    /// v0.4 语音转文字（输入法内联）：录音会话 / 异步识别 / 预览状态。
+    voice: Mutex<VoicePhase>,
+    voice_result: Arc<Mutex<Option<(u64, Result<rstype_assist::voice::VoiceResult, String>)>>>,
+    voice_gen: u64,
+    voice_preview_cache: CString,
+    voice_text_cache: CString,
+}
+
+enum VoicePhase {
+    Idle,
+    Recording(rstype_assist::voice::RecorderSession),
+    Recognizing(u64),
+    Preview { raw: String, polished: Option<String>, error: Option<String> },
+    Notice(String),
+}
+
+fn voice_texts(phase: &VoicePhase) -> (String, String) {
+    match phase {
+        VoicePhase::Idle => (String::new(), String::new()),
+        VoicePhase::Recording(_) => (
+            String::new(),
+            "正在听… 松开 Alt 结束 · Esc 取消（本地离线识别）".to_string(),
+        ),
+        VoicePhase::Recognizing(_) => {
+            (String::new(), "识别中…（本地离线）· Esc 取消".to_string())
+        }
+        VoicePhase::Preview { raw, polished, error } => {
+            let preview = polished
+                .as_ref()
+                .filter(|s| !s.trim().is_empty())
+                .cloned()
+                .unwrap_or_else(|| raw.clone());
+            let text = if preview.trim().is_empty() {
+                match error {
+                    Some(e) => format!("{e}（按 Esc 关闭）"),
+                    None => "按 Esc 关闭".to_string(),
+                }
+            } else if let Some(e) = error {
+                format!("{e}（回车/空格上屏识别原文 · Esc 取消）")
+            } else if polished.is_some() {
+                "回车/空格上屏整理结果 · Esc 取消".to_string()
+            } else {
+                "回车/空格上屏 · Esc 取消".to_string()
+            };
+            (preview, text)
+        }
+        VoicePhase::Notice(msg) => (String::new(), msg.clone()),
+    }
+}
+
+fn voice_ready_now(rs: &RsEngine) -> bool {
+    if rs.password_box {
+        return false;
+    }
+    let cfg = Config::load(&rs.config_path);
+    if !cfg.assist_voice_enabled || !cfg.assist_voice_consent {
+        return false;
+    }
+    rstype_assist::voice::load(&rstype_assist::voice::default_config_path())
+        .ok()
+        .flatten()
+        .map(|v| rstype_assist::voice::config_usable(&v))
+        .unwrap_or(false)
+}
+
+fn voice_copy_result_on() -> bool {
+    rstype_assist::voice::load(&rstype_assist::voice::default_config_path())
+        .ok()
+        .flatten()
+        .map(|v| v.copy_result)
+        .unwrap_or(false)
+}
+
+fn spawn_clipboard_copy(text: String) {
+    std::thread::spawn(move || {
+        let req = rstype_clipboardd::protocol::Request::CopyText(text).encode();
+        let _ = rstype_clipboardd::client::request(&rstype_clipboardd::socket_path(), &req);
+    });
+}
+
+fn voice_key_matches(sym: u32, modifiers: u32) -> bool {
+    const CTRL: u32 = 1;
+    const ALT: u32 = 2;
+    const SUPER: u32 = 8;
+    let v = rstype_assist::voice::load(&rstype_assist::voice::default_config_path())
+        .ok()
+        .flatten()
+        .unwrap_or_else(rstype_assist::voice::VoiceConfig::default);
+    if !rstype_assist::voice::key_allows(&v, sym) {
+        return false;
+    }
+    let is_modifier = (0xffe1..=0xffee).contains(&sym);
+    let blocked = if is_modifier {
+        match sym {
+            0xffe3 | 0xffe4 => ALT | SUPER,
+            0xffe9 | 0xffea => CTRL | SUPER,
+            0xffeb | 0xffec => CTRL | ALT,
+            0xffe7 | 0xffe8 => CTRL,
+            _ => CTRL | ALT | SUPER,
+        }
+    } else {
+        CTRL | ALT | SUPER
+    };
+    modifiers & blocked == 0
+}
+
+/// 互译可用性：模块开启+同意+对应后端有效（默认 BYOK；`AssistTranslateBackend=Local` 时
+/// 本地翻译器与模型目录可用），且当前不是密码框。
+fn translate_ready_now(rs: &RsEngine) -> bool {
+    if rs.password_box {
+        return false;
+    }
+    let cfg = Config::load(&rs.config_path);
+    if !cfg.assist_translate_enabled || !cfg.assist_translate_consent {
+        return false;
+    }
+    match cfg.assist_translate_backend {
+        rstype_config::TranslateBackend::Local => rstype_assist::local_translate::load(
+            &rstype_assist::local_translate::default_config_path(),
+        )
+        .ok()
+        .flatten()
+        .map(|v| rstype_assist::local_translate::config_usable(&v).0)
+        .unwrap_or(false),
+        rstype_config::TranslateBackend::Byok => matches!(
+            rstype_assist::byok::load(&rstype_assist::byok::default_path()),
+            Ok(Some(_))
+        ),
+    }
+}
+
+/// 自定义互译快捷键匹配：键名命中且未叠加冲突修饰键（修饰键自身不与其他主修饰键同按）。
+fn translate_key_matches(key: &str, sym: u32, modifiers: u32) -> bool {
+    if rstype_config::keys::translate_key_sym(key) != Some(sym) {
+        return false;
+    }
+    const CTRL: u32 = 1;
+    const ALT: u32 = 2;
+    const SHIFT: u32 = 4;
+    const SUPER: u32 = 8;
+    let is_modifier = (0xffe1..=0xffee).contains(&sym);
+    let blocked = if is_modifier {
+        match sym {
+            0xffe3 | 0xffe4 => ALT | SHIFT | SUPER,
+            0xffe9 | 0xffea => CTRL | SHIFT | SUPER,
+            0xffeb | 0xffec => CTRL | ALT | SHIFT,
+            0xffe7 | 0xffe8 => CTRL | ALT | SHIFT,
+            _ => CTRL | ALT | SHIFT | SUPER,
+        }
+    } else {
+        CTRL | ALT | SHIFT | SUPER
+    };
+    modifiers & blocked == 0
+}
+
+fn translate_enter_impl(rs: &mut RsEngine) -> u32 {
+    if !translate_ready_now(rs) {
+        return ACTION_NOT_HANDLED;
+    }
+    rs.voice_abort_inner();
+    if let Ok(mut slot) = rs.translate_slot.lock() {
+        slot.result = None;
+    }
+    let a = rs.engine.translate_enter();
+    rs.apply_action(a)
+}
+
+fn translate_leave_impl(rs: &mut RsEngine) -> u32 {
+    if let Ok(mut slot) = rs.translate_slot.lock() {
+        slot.result = None;
+    }
+    let a = rs.engine.translate_leave();
+    rs.apply_action(a)
+}
+
+fn spawn_voice_recognition(
+    slot: Arc<Mutex<Option<(u64, Result<rstype_assist::voice::VoiceResult, String>)>>>,
+    config_path: PathBuf,
+    gen: u64,
+    wav: PathBuf,
+) {
+    let byok_path = rstype_assist::byok::default_path();
+    let curl = rstype_assist::service::curl_bin();
+    std::thread::spawn(move || {
+        let cfg = Config::load(&config_path);
+        let res = rstype_assist::voice::transcribe_wav(&wav, &cfg, &byok_path, &curl);
+        let _ = std::fs::remove_file(&wav);
+        if let Ok(mut s) = slot.lock() {
+            *s = Some((gen, res));
+        }
+    });
+}
+
+#[derive(Default)]
+struct TranslateSlot {
+    /// 最近完成的翻译结果（版本号，结果）；只保留版本不比已有结果旧的一条。
+    result: Option<(u64, Result<String, String>)>,
 }
 
 fn shift_toggle_mode(cfg: &Config) -> u32 {
@@ -322,11 +541,43 @@ fn save_recent_emojis(rs: &RsEngine) -> std::io::Result<()> {
 }
 
 impl RsEngine {
+    fn voice_abort_inner(&mut self) {
+        if let Ok(mut ph) = self.voice.lock() {
+            let old = std::mem::replace(&mut *ph, VoicePhase::Idle);
+            if let VoicePhase::Recording(sess) = old {
+                sess.cancel();
+            }
+        }
+        self.voice_gen = self.voice_gen.wrapping_add(1);
+        if let Ok(mut slot) = self.voice_result.lock() {
+            *slot = None;
+        }
+        self.voice_preview_cache = CString::new("").unwrap();
+        self.voice_text_cache = CString::new("").unwrap();
+    }
+
+    fn voice_refresh_caches(&mut self) {
+        let (preview, text) = match self.voice.lock() {
+            Ok(ph) => voice_texts(&ph),
+            Err(_) => (String::new(), String::new()),
+        };
+        self.voice_preview_cache = cstring(&preview);
+        self.voice_text_cache = cstring(&text);
+    }
+
     fn refresh(&mut self) {
         self.preedit_cache = cstring(&self.engine.preedit());
         self.preedit_cursor_cache = self.engine.preedit_cursor() as u32;
         self.hint_cache = cstring(self.engine.hint_text().as_deref().unwrap_or(""));
         self.context_cache = cstring(self.engine.context_word());
+        self.translate_shown_cache = cstring(self.engine.translate_shown());
+        let title = if self.engine.translate_active() {
+            let cfg = Config::load(&self.config_path);
+            translate_title_with_config(self.engine.translate_title(), &cfg)
+        } else {
+            String::new()
+        };
+        self.translate_title_cache = cstring(&title);
         self.candidate_cache = self
             .engine
             .candidates()
@@ -426,6 +677,14 @@ impl RsEngine {
         let lexicon = load_lexicon(self.data_dir.as_deref());
         self.lexicon = lexicon.clone();
         self.engine.set_lexicon(lexicon);
+        // 配置重载/切回输入上下文时丢弃未完成的互译原文与译文，避免旧模式残留
+        if self.engine.translate_active() {
+            self.engine.translate_abort();
+        }
+        if let Ok(mut slot) = self.translate_slot.lock() {
+            slot.result = None;
+        }
+        self.voice_abort_inner();
         // 设置窗口「刷新」会触发 ReloadAddonConfig：顺带把运行中尚未落盘的统计写入磁盘
         stats_mgr::flush();
     }
@@ -528,6 +787,15 @@ pub unsafe extern "C" fn rstype_engine_new(
             devlog_enabled,
             devlog_path,
             devlog_password: false,
+            password_box: false,
+            translate_shown_cache: CString::new("").unwrap(),
+            translate_title_cache: CString::new("").unwrap(),
+            translate_slot: Arc::new(Mutex::new(TranslateSlot::default())),
+            voice: Mutex::new(VoicePhase::Idle),
+            voice_result: Arc::new(Mutex::new(None)),
+            voice_gen: 0,
+            voice_preview_cache: CString::new("").unwrap(),
+            voice_text_cache: CString::new("").unwrap(),
         };
         rs.refresh();
         Box::into_raw(Box::new(rs))
@@ -550,11 +818,18 @@ pub unsafe extern "C" fn rstype_set_context_info(
     }
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let rs = unsafe { &mut *e };
+        let pwd = password != 0;
+        rs.password_box = pwd;
+        if pwd && rs.engine.translate_active() {
+            let _ = rs.engine.translate_abort();
+        }
+        if pwd {
+            rs.voice_abort_inner();
+        }
         if !rs.devlog_enabled {
             return;
         }
         let app = unsafe { CStr::from_ptr(program) }.to_string_lossy();
-        let pwd = password != 0;
         rs.devlog_password = pwd;
         rs.engine.set_devlog_context(&app, pwd);
     }));
@@ -728,6 +1003,579 @@ pub unsafe extern "C" fn rstype_engine_reload(e: *mut RsEngine, config_path: *co
     }));
 }
 
+macro_rules! engine_mut {
+    ($e:expr) => {{
+        if $e.is_null() {
+            return ACTION_NOT_HANDLED;
+        }
+        unsafe { &mut *$e }
+    }};
+}
+
+/// v0.4 互译：模块可用（开启+同意+BYOK 有效，且当前不是密码框）。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_translate_ready(e: *mut RsEngine) -> u32 {
+    if e.is_null() {
+        return 0;
+    }
+    ffi_guard!(0, {
+        let rs = unsafe { &*e };
+        translate_ready_now(rs) as u32
+    })
+}
+
+/// v0.4 互译：是否处于「译」模式。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_translate_active(e: *mut RsEngine) -> u32 {
+    if e.is_null() {
+        return 0;
+    }
+    unsafe { &*e }.engine.translate_active() as u32
+}
+
+/// v0.4 互译：进入「译」模式（需 ready 且非密码框）。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_translate_enter(e: *mut RsEngine) -> u32 {
+    let rs = engine_mut!(e);
+    ffi_guard!(ACTION_NOT_HANDLED, translate_enter_impl(rs))
+}
+
+/// v0.4 互译：离开「译」模式，有原文则原文原样上屏。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_translate_leave(e: *mut RsEngine) -> u32 {
+    let rs = engine_mut!(e);
+    ffi_guard!(ACTION_NOT_HANDLED, translate_leave_impl(rs))
+}
+
+/// v0.4 互译：自定义互译快捷键处理（`AssistTranslateKey` 非 Shift/off 时生效）。
+/// 按下匹配键：处于「译」模式则离开并上屏原文，否则可用时进入「译」模式；
+/// 返回 `NOT_HANDLED` 表示不处理，`UPDATE` 表示按键释放已消费（无需动作），其余为动作码。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_translate_hotkey(
+    e: *mut RsEngine,
+    sym: u32,
+    release: u32,
+    modifiers: u32,
+) -> u32 {
+    let rs = engine_mut!(e);
+    ffi_guard!(ACTION_NOT_HANDLED, {
+        let cfg = Config::load(&rs.config_path);
+        if !translate_key_matches(&cfg.assist_translate_key, sym, modifiers) {
+            return ACTION_NOT_HANDLED;
+        }
+        let active = rs.engine.translate_active();
+        if release != 0 {
+            return if active || translate_ready_now(rs) {
+                ACTION_UPDATE
+            } else {
+                ACTION_NOT_HANDLED
+            };
+        }
+        if active {
+            return translate_leave_impl(rs);
+        }
+        if !translate_ready_now(rs) {
+            return ACTION_NOT_HANDLED;
+        }
+        translate_enter_impl(rs)
+    })
+}
+
+/// v0.4 互译：单按 Shift 是否仍用于 中→英→译→中 循环（`AssistTranslateKey=Shift` 时为 1）。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_translate_shift_enabled(e: *mut RsEngine) -> u32 {
+    if e.is_null() {
+        return 1;
+    }
+    ffi_guard!(1, {
+        let rs = unsafe { &*e };
+        let cfg = Config::load(&rs.config_path);
+        (cfg.assist_translate_key == "Shift") as u32
+    })
+}
+
+/// v0.4 互译：丢弃「译」模式与原文（失焦/重置/重载）。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_translate_abort(e: *mut RsEngine) -> u32 {
+    let rs = engine_mut!(e);
+    ffi_guard!(ACTION_NOT_HANDLED, {
+        if let Ok(mut slot) = rs.translate_slot.lock() {
+            slot.result = None;
+        }
+        let a = rs.engine.translate_abort();
+        rs.apply_action(a)
+    })
+}
+
+/// v0.4 互译：把适配层直接输出的文本/标点攒入原文（不上屏）。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_translate_emit(e: *mut RsEngine, text: *const c_char) -> u32 {
+    let rs = engine_mut!(e);
+    ffi_guard!(ACTION_NOT_HANDLED, {
+        if text.is_null() {
+            return ACTION_NOT_HANDLED;
+        }
+        let t = unsafe { CStr::from_ptr(text) }.to_string_lossy();
+        let a = rs.engine.translate_emit(&t);
+        rs.apply_action(a)
+    })
+}
+
+/// v0.4 互译：无拼音输入时的专用按键（回车/空格/Esc/退格/方向键/数字符号）；
+/// 有拼音输入或普通字母返回 NOT_HANDLED 走常规拼音/候选逻辑。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_translate_key(e: *mut RsEngine, sym: u32, shift: u32) -> u32 {
+    let rs = engine_mut!(e);
+    ffi_guard!(ACTION_NOT_HANDLED, {
+        if !rs.engine.translate_active() || !rs.engine.input().is_empty() {
+            return ACTION_NOT_HANDLED;
+        }
+        let foreign = rs.engine.translate_foreign_active();
+        const XK_RETURN: u32 = 0xff0d;
+        const XK_KP_ENTER: u32 = 0xff8d;
+        const XK_ESCAPE: u32 = 0xff1b;
+        const XK_BACKSPACE: u32 = 0xff08;
+        let action = match sym {
+            XK_RETURN | XK_KP_ENTER => {
+                if shift != 0 {
+                    rs.engine.translate_confirm_original()
+                } else {
+                    rs.engine.translate_confirm()
+                }
+            }
+            0x20 => {
+                if foreign {
+                    if rs.engine.translate_source().is_empty() {
+                        Action::Update
+                    } else {
+                        rs.engine.translate_emit(" ")
+                    }
+                } else {
+                    rs.engine.translate_confirm()
+                }
+            }
+            XK_ESCAPE => rs.engine.translate_escape(),
+            XK_BACKSPACE => rs.engine.translate_backspace(),
+            0xff09 => rs.engine.translate_toggle_foreign(),
+            0xff51..=0xff58 | 0xff60 | 0xff61 | 0xffe1 => {
+                // 左右上下/Home/End/PageUp/PageDown：原文没有光标，吞掉不挪应用光标
+                Action::Update
+            }
+            0x21..=0x7e => {
+                let b = sym as u8;
+                if b.is_ascii_alphabetic() {
+                    if !foreign {
+                        Action::NotHandled
+                    } else {
+                        let c = if b.is_ascii_lowercase() && shift != 0 {
+                            b.to_ascii_uppercase()
+                        } else {
+                            b
+                        };
+                        rs.engine.translate_emit(&(c as char).to_string())
+                    }
+                } else if foreign {
+                    // 外文直录：数字与符号按原样进入原文（不做中文标点转换）
+                    rs.engine.translate_emit(&(b as char).to_string())
+                } else {
+                    // 数字与符号作为原文；中文标点样式下按全/半角转换常见标点
+                    let mut out = String::new();
+                    if let Some(pk) = PunctKey::from_code(sym) {
+                        if rs.punctuation_style == 0 {
+                            if let Some(z) = pk.zh() {
+                                out.push_str(z);
+                            } else {
+                                out.push(b as char);
+                            }
+                        } else if let Some(h) = pk.half() {
+                            out.push_str(h);
+                        } else {
+                            out.push(b as char);
+                        }
+                    } else {
+                        out.push(b as char);
+                    }
+                    rs.engine.translate_emit(&out)
+                }
+            }
+            _ => Action::NotHandled,
+        };
+        rs.apply_action(action)
+    })
+}
+
+/// v0.4 互译：定时轮询（取回异步译文 + 停顿 0.5 秒后发请求）；有提交/刷新时返回动作码。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_translate_tick(e: *mut RsEngine) -> u32 {
+    let rs = engine_mut!(e);
+    ffi_guard!(ACTION_NOT_HANDLED, {
+        if !rs.engine.translate_active() {
+            return ACTION_NOT_HANDLED;
+        }
+        let finished = rs.translate_slot.lock().ok().and_then(|mut slot| slot.result.take());
+        if let Some((ver, res)) = finished {
+            let action = rs.engine.translate_apply_result(ver, res);
+            if action != Action::NotHandled {
+                return rs.apply_action(action);
+            }
+        }
+        if let Some((ver, source)) = rs.engine.translate_take_request() {
+            let cfg = Config::load(&rs.config_path);
+            let slot = rs.translate_slot.clone();
+            std::thread::spawn(move || {
+                let byok_path = rstype_assist::byok::default_path();
+                let local_path = rstype_assist::local_translate::default_config_path();
+                let curl = rstype_assist::service::curl_bin();
+                let res = rstype_assist::service::translate_with(
+                    &source,
+                    &cfg,
+                    &byok_path,
+                    &local_path,
+                    &curl,
+                );
+                if let Ok(mut s) = slot.lock() {
+                    let newer = s.result.as_ref().map(|(v, _)| ver >= *v).unwrap_or(true);
+                    if newer {
+                        s.result = Some((ver, res));
+                    }
+                }
+            });
+            return ACTION_UPDATE;
+        }
+        ACTION_NOT_HANDLED
+    })
+}
+
+/// v0.4 互译：客户端预编辑显示的译文（新译文到达前保留上一句）。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_translate_shown(e: *mut RsEngine) -> *const c_char {
+    if e.is_null() {
+        return std::ptr::null();
+    }
+    unsafe { &*e }.translate_shown_cache.as_ptr()
+}
+
+/// v0.4 互译：候选窗上方方向标签（如「中→英 互译：」）。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_translate_title(e: *mut RsEngine) -> *const c_char {
+    if e.is_null() {
+        return std::ptr::null();
+    }
+    unsafe { &*e }.translate_title_cache.as_ptr()
+}
+
+/// v0.4 语音转文字：当前输入框可启动语音（已开启+已同意+本地识别器/模型可用，且非密码框）。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_voice_ready(e: *mut RsEngine) -> u32 {
+    if e.is_null() {
+        return 0;
+    }
+    ffi_guard!(0, {
+        let rs = unsafe { &*e };
+        voice_ready_now(rs) as u32
+    })
+}
+
+/// v0.4 语音转文字：是否有正在进行的语音状态（录音/识别/预览/提示）。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_voice_active(e: *mut RsEngine) -> u32 {
+    if e.is_null() {
+        return 0;
+    }
+    ffi_guard!(0, {
+        let rs = unsafe { &*e };
+        match rs.voice.lock() {
+            Ok(ph) => (!matches!(*ph, VoicePhase::Idle)) as u32,
+            Err(_) => 0,
+        }
+    })
+}
+
+/// v0.4 语音转文字：按键处理（按住语音键说话松开识别，默认左右 Alt 均可、可配任意键；Esc 取消；预览时回车/空格上屏）。
+unsafe fn voice_key_impl(e: *mut RsEngine, sym: u32, release: u32, modifiers: u32) -> u32 {
+    let rs = engine_mut!(e);
+    ffi_guard!(ACTION_NOT_HANDLED, {
+        const XK_ESCAPE: u32 = 0xff1b;
+        const XK_RETURN: u32 = 0xff0d;
+        const XK_KP_ENTER: u32 = 0xff8d;
+        let press = release == 0;
+        let key_match = voice_key_matches(sym, modifiers);
+        let active = match rs.voice.lock() {
+            Ok(ph) => !matches!(*ph, VoicePhase::Idle),
+            Err(_) => false,
+        };
+        if !active {
+            if !(key_match && press) || !voice_ready_now(rs) {
+                return ACTION_NOT_HANDLED;
+            }
+        }
+        let cfg_opt = if !active { Some(Config::load(&rs.config_path)) } else { None };
+        let slot_arc = rs.voice_result.clone();
+        let config_path = rs.config_path.clone();
+        let mut action = Action::NotHandled;
+        let mut changed = false;
+        let mut pass_through = false;
+        let mut committed_text: Option<String> = None;
+        {
+            let mut ph = match rs.voice.lock() {
+                Ok(g) => g,
+                Err(_) => return ACTION_NOT_HANDLED,
+            };
+            match &mut *ph {
+                VoicePhase::Idle => {
+                    if key_match && press {
+                        if let Some(cfg) = cfg_opt {
+                            if rs.engine.translate_active() {
+                                let _ = rs.engine.translate_abort();
+                            }
+                            match rstype_assist::voice::RecorderSession::start(&cfg) {
+                                Ok(sess) => {
+                                    *ph = VoicePhase::Recording(sess);
+                                    changed = true;
+                                }
+                                Err(err) => {
+                                    *ph = VoicePhase::Notice(format!(
+                                        "语音不可用：{err}（按 Esc 关闭）"
+                                    ));
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                VoicePhase::Recording(_) => {
+                    if key_match && !press {
+                        let old = std::mem::replace(&mut *ph, VoicePhase::Idle);
+                        if let VoicePhase::Recording(sess) = old {
+                            // 短按语音键（<200ms，常见为菜单键/切换键）不触发识别，静默取消。
+                            if sess.elapsed() < std::time::Duration::from_millis(200) {
+                                sess.cancel();
+                            } else {
+                                match sess.stop() {
+                                    Ok(wav) => {
+                                        rs.voice_gen = rs.voice_gen.wrapping_add(1);
+                                        let gen = rs.voice_gen;
+                                        if let Ok(mut slot) = slot_arc.lock() {
+                                            *slot = None;
+                                        }
+                                        spawn_voice_recognition(
+                                            slot_arc.clone(),
+                                            config_path.clone(),
+                                            gen,
+                                            wav,
+                                        );
+                                        *ph = VoicePhase::Recognizing(gen);
+                                    }
+                                    Err(err) => {
+                                        *ph = VoicePhase::Notice(format!("{err}（按 Esc 关闭）"));
+                                    }
+                                }
+                            }
+                        }
+                        changed = true;
+                    } else if sym == XK_ESCAPE && press {
+                        let old = std::mem::replace(&mut *ph, VoicePhase::Idle);
+                        if let VoicePhase::Recording(sess) = old {
+                            sess.cancel();
+                        }
+                        changed = true;
+                    } else if press && !key_match {
+                        // 按住语音键期间又按下其它键：视为组合键（如菜单快捷键），取消录音并把按键还给应用。
+                        let old = std::mem::replace(&mut *ph, VoicePhase::Idle);
+                        if let VoicePhase::Recording(sess) = old {
+                            sess.cancel();
+                        }
+                        changed = true;
+                        pass_through = true;
+                    } else {
+                        changed = true;
+                    }
+                }
+                VoicePhase::Recognizing(_) => {
+                    if sym == XK_ESCAPE && press {
+                        *ph = VoicePhase::Idle;
+                        rs.voice_gen = rs.voice_gen.wrapping_add(1);
+                        if let Ok(mut slot) = slot_arc.lock() {
+                            *slot = None;
+                        }
+                    }
+                    changed = true;
+                }
+                VoicePhase::Preview { raw, polished, error: _ } => {
+                    if sym == XK_ESCAPE && press {
+                        *ph = VoicePhase::Idle;
+                        changed = true;
+                    } else if (sym == XK_RETURN || sym == XK_KP_ENTER || sym == 0x20) && press {
+                        let text = polished
+                            .clone()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| raw.clone());
+                        *ph = VoicePhase::Idle;
+                        changed = true;
+                        if !text.trim().is_empty() {
+                            committed_text = Some(text.clone());
+                            action = Action::Commit(text);
+                        }
+                    } else {
+                        changed = true;
+                    }
+                }
+                VoicePhase::Notice(_) => {
+                    if press {
+                        *ph = VoicePhase::Idle;
+                    }
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            rs.voice_refresh_caches();
+            if pass_through {
+                return ACTION_NOT_HANDLED;
+            }
+            if let Some(t) = committed_text {
+                // 可选：上屏同时把结果写入剪贴板（由剪贴板服务持有所有权，不写历史；失败静默不影响上屏）。
+                if voice_copy_result_on() {
+                    spawn_clipboard_copy(t);
+                }
+            }
+            if !matches!(action, Action::NotHandled) {
+                return rs.apply_action(action);
+            }
+            return ACTION_UPDATE;
+        }
+        ACTION_NOT_HANDLED
+    })
+}
+
+/// v0.4 语音转文字：按键处理（旧版无修饰键参数；等价于 modifiers=0，保留以兼容已编译调用方）。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_voice_key(e: *mut RsEngine, sym: u32, release: u32) -> u32 {
+    voice_key_impl(e, sym, release, 0)
+}
+
+/// v0.4 语音转文字：带修饰键状态的按键处理（modifiers 位：1 Ctrl / 2 Alt / 4 Shift / 8 Super；
+/// 非修饰键语音键在 Ctrl/Alt/Super 组合下不触发，修饰键语音键不与其他主修饰键组合）。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_voice_key_mods(
+    e: *mut RsEngine,
+    sym: u32,
+    release: u32,
+    modifiers: u32,
+) -> u32 {
+    voice_key_impl(e, sym, release, modifiers)
+}
+
+/// v0.4 语音转文字：定时轮询（录音进程状态 / 异步识别完成）。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_voice_tick(e: *mut RsEngine) -> u32 {
+    let rs = engine_mut!(e);
+    ffi_guard!(ACTION_NOT_HANDLED, {
+        let slot_arc = rs.voice_result.clone();
+        let config_path = rs.config_path.clone();
+        let mut changed = false;
+        {
+            let mut ph = match rs.voice.lock() {
+                Ok(g) => g,
+                Err(_) => return ACTION_NOT_HANDLED,
+            };
+            match &mut *ph {
+                VoicePhase::Recording(sess) => {
+                    let polled = sess.poll();
+                    if let Some(res) = polled {
+                        let old = std::mem::replace(&mut *ph, VoicePhase::Idle);
+                        drop(old);
+                        match res {
+                            Ok(wav) => {
+                                rs.voice_gen = rs.voice_gen.wrapping_add(1);
+                                let gen = rs.voice_gen;
+                                if let Ok(mut slot) = slot_arc.lock() {
+                                    *slot = None;
+                                }
+                                spawn_voice_recognition(
+                                    slot_arc.clone(),
+                                    config_path.clone(),
+                                    gen,
+                                    wav,
+                                );
+                                *ph = VoicePhase::Recognizing(gen);
+                            }
+                            Err(err) => {
+                                *ph = VoicePhase::Notice(format!("{err}（按 Esc 关闭）"));
+                            }
+                        }
+                        changed = true;
+                    }
+                }
+                VoicePhase::Recognizing(gen) => {
+                    let g = *gen;
+                    let got = slot_arc.lock().ok().and_then(|mut s| s.take());
+                    if let Some((rg, res)) = got {
+                        if rg == g {
+                            *ph = match res {
+                                Ok(vr) => VoicePhase::Preview {
+                                    raw: vr.raw,
+                                    polished: vr.polished,
+                                    error: vr.polish_error,
+                                },
+                                Err(err) => VoicePhase::Preview {
+                                    raw: String::new(),
+                                    polished: None,
+                                    error: Some(err),
+                                },
+                            };
+                            changed = true;
+                        } else if let Ok(mut s) = slot_arc.lock() {
+                            *s = Some((rg, res));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if changed {
+            rs.voice_refresh_caches();
+            return ACTION_UPDATE;
+        }
+        ACTION_NOT_HANDLED
+    })
+}
+
+/// v0.4 语音转文字：内联预览文本（整理后结果或识别原文；录音/识别中为空）。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_voice_preview(e: *mut RsEngine) -> *const c_char {
+    if e.is_null() {
+        return std::ptr::null();
+    }
+    unsafe { &*e }.voice_preview_cache.as_ptr()
+}
+
+/// v0.4 语音转文字：状态/提示文本（正在听/识别中/整理中/操作提示/错误）。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_voice_text(e: *mut RsEngine) -> *const c_char {
+    if e.is_null() {
+        return std::ptr::null();
+    }
+    unsafe { &*e }.voice_text_cache.as_ptr()
+}
+
+/// v0.4 语音转文字：中止并清理（失焦/切到密码框/重置）。
+#[no_mangle]
+pub unsafe extern "C" fn rstype_voice_abort(e: *mut RsEngine) -> u32 {
+    let rs = engine_mut!(e);
+    ffi_guard!(ACTION_NOT_HANDLED, {
+        let was_active = match rs.voice.lock() {
+            Ok(ph) => !matches!(*ph, VoicePhase::Idle),
+            Err(_) => false,
+        };
+        if !was_active {
+            return ACTION_NOT_HANDLED;
+        }
+        rs.voice_abort_inner();
+        ACTION_UPDATE
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn rstype_abi_version() -> u32 {
     rstype_core::ABI_VERSION
@@ -746,15 +1594,6 @@ pub extern "C" fn rstype_lexicon_size(e: *const RsEngine) -> u32 {
     }
     let rs = unsafe { &*e };
     rs.lexicon.entry_count() as u32
-}
-
-macro_rules! engine_mut {
-    ($e:expr) => {{
-        if $e.is_null() {
-            return ACTION_NOT_HANDLED;
-        }
-        unsafe { &mut *$e }
-    }};
 }
 
 /// 输入一个 Unicode 字符（字母 / 隔音符）。返回动作码。
@@ -802,7 +1641,11 @@ pub unsafe extern "C" fn rstype_space(e: *mut RsEngine) -> u32 {
 pub unsafe extern "C" fn rstype_enter(e: *mut RsEngine) -> u32 {
     let rs = engine_mut!(e);
     ffi_guard!(ACTION_NOT_HANDLED, {
-        let a = rs.engine.commit_raw();
+        let a = if rs.engine.translate_active() && rs.engine.input().is_empty() {
+            rs.engine.translate_confirm()
+        } else {
+            rs.engine.commit_raw()
+        };
         rs.apply_action(a)
     })
 }
@@ -854,11 +1697,16 @@ pub unsafe extern "C" fn rstype_reset(e: *mut RsEngine) {
     }
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let rs = unsafe { &mut *e };
-        let _ = rs.engine.cancel();
-        rs.preedit_cache = CString::new("").unwrap();
-        rs.preedit_cursor_cache = 0;
-        rs.hint_cache = CString::new("").unwrap();
-        rs.candidate_cache.clear();
+        rs.voice_abort_inner();
+        if rs.engine.translate_active() {
+            let _ = rs.engine.translate_abort();
+            if let Ok(mut slot) = rs.translate_slot.lock() {
+                slot.result = None;
+            }
+        } else {
+            let _ = rs.engine.cancel();
+        }
+        rs.refresh();
     }));
 }
 
@@ -1718,6 +2566,53 @@ mod tests {
 
     fn test_guard() -> std::sync::MutexGuard<'static, ()> {
         TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn translate_title_reflects_target_and_formal() {
+        let mut cfg = Config::default();
+        assert_eq!(
+            translate_title_with_config("中→英 互译：".to_string(), &cfg),
+            "中→英 互译："
+        );
+        assert_eq!(
+            translate_title_with_config("英→中 互译：".to_string(), &cfg),
+            "英→中 互译："
+        );
+        cfg.assist_translate_formal = true;
+        assert_eq!(
+            translate_title_with_config("中→英 互译：".to_string(), &cfg),
+            "中→英 互译（正式）："
+        );
+        cfg.assist_translate_target = rstype_config::TranslateTarget::English;
+        assert_eq!(
+            translate_title_with_config("英→中 互译：".to_string(), &cfg),
+            "译为英文 互译（正式）："
+        );
+        cfg.assist_translate_formal = false;
+        cfg.assist_translate_target = rstype_config::TranslateTarget::Chinese;
+        assert_eq!(
+            translate_title_with_config("中→英 互译：".to_string(), &cfg),
+            "译为简体中文 互译："
+        );
+    }
+
+    #[test]
+    fn translate_hotkey_matching_respects_key_and_modifiers() {
+        assert!(!translate_key_matches("Shift", 0xffe1, 0));
+        assert!(!translate_key_matches("off", 0xffc6, 0));
+        assert!(translate_key_matches("F9", 0xffc6, 0));
+        assert!(!translate_key_matches("F9", 0xffc7, 0));
+        // 非修饰键在 Ctrl/Alt/Shift/Super 组合下不触发
+        assert!(!translate_key_matches("F9", 0xffc6, 1));
+        assert!(!translate_key_matches("F9", 0xffc6, 2));
+        assert!(!translate_key_matches("F9", 0xffc6, 4));
+        assert!(!translate_key_matches("F9", 0xffc6, 8));
+        // 修饰键自身匹配，不与其它主修饰键组合（Ctrl 状态不阻止 Control_R）
+        assert!(translate_key_matches("Control_R", 0xffe4, 1));
+        assert!(!translate_key_matches("Control_R", 0xffe4, 2));
+        assert!(translate_key_matches("Control_R", 0xffe4, 0));
+        assert!(!translate_key_matches("Control_R", 0xffe3, 0));
     }
 
     #[test]

@@ -94,6 +94,8 @@ pub enum Request {
     CopyImage(String),
     /// 把图片设为 CLIPBOARD 所有者并异步触发 Ctrl+V 粘贴。
     PasteImage(String),
+    /// 把文本设为 CLIPBOARD 所有者（不写入剪贴板历史；供语音结果可选复制/预设文本写入）。
+    CopyText(String),
     Shutdown,
 }
 
@@ -112,6 +114,7 @@ impl Request {
             Request::Clear => "CLEAR".to_string(),
             Request::CopyImage(s) => format!("COPY_IMAGE\t{}", hex_str_encode(s)),
             Request::PasteImage(s) => format!("PASTE_IMAGE\t{}", hex_str_encode(s)),
+            Request::CopyText(s) => format!("COPY_TEXT\t{}", hex_str_encode(s)),
             Request::Shutdown => "SHUTDOWN".to_string(),
         }
     }
@@ -136,6 +139,7 @@ impl Request {
             "CLEAR" => Request::Clear,
             "COPY_IMAGE" => Request::CopyImage(need_arg(arg)?),
             "PASTE_IMAGE" => Request::PasteImage(need_arg(arg)?),
+            "COPY_TEXT" => Request::CopyText(need_arg(arg)?),
             "SHUTDOWN" => Request::Shutdown,
             _ => return None,
         })
@@ -267,6 +271,7 @@ mod tests {
             Request::Clear,
             Request::CopyImage("/tmp/b.png".to_string()),
             Request::PasteImage("/tmp/c.png".to_string()),
+            Request::CopyText("语音结果\n第二行".to_string()),
             Request::Shutdown,
         ];
         for r in reqs {
@@ -276,6 +281,7 @@ mod tests {
         }
         assert!(Request::decode("NOPE").is_none());
         assert!(Request::decode("DELETE").is_none());
+        assert!(Request::decode("COPY_TEXT").is_none());
     }
 
     #[test]
